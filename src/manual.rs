@@ -186,6 +186,13 @@ impl Store {
             .cloned()
             .unwrap_or_else(|| self.active_actor());
         let mut capture = fields.capture(&detail.capture.document_number, &registered_by);
+        // Never before the version it edits (a clock behind the one that
+        // wrote it, here or on another device): the current version follows
+        // the moment of capture, and an edit stamped before the version it
+        // replaces would be kept in the history while the old one stays
+        // current, on every device. At an equal moment the version stored
+        // after the current one is current everywhere.
+        capture.captured_at = not_before(&capture.captured_at, &detail.capture.captured_at);
         // Where the record came from stays with every version: an e-mail's
         // identity and digest let a later import of it be recognized.
         for (key, value) in &detail.capture.metadata {
@@ -244,6 +251,19 @@ impl Store {
             "O registro editado não corresponde ao documento aberto."
         );
         Ok(receipt)
+    }
+}
+
+/// `now`, or `edited` when that is a later moment: the moment of capture of
+/// an edit, never before the version it edits. Both are RFC 3339; an
+/// unreadable `edited` leaves `now`.
+fn not_before(now: &str, edited: &str) -> String {
+    let parse = |at: &str| chrono::DateTime::parse_from_rfc3339(at.trim()).ok();
+    match (parse(now), parse(edited)) {
+        (Some(now_at), Some(edited_at)) if edited_at > now_at => edited_at
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        _ => now.to_owned(),
     }
 }
 
