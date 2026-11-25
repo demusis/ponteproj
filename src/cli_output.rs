@@ -107,9 +107,10 @@ pub struct Output {
     pub private: bool,
 }
 
-fn same_folder(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
+/// Whether `folder` is `place` or anywhere under it.
+fn inside(folder: &Path, place: &Path) -> bool {
+    match (folder.canonicalize(), place.canonicalize()) {
+        (Ok(folder), Ok(place)) => folder.starts_with(place),
         _ => false,
     }
 }
@@ -129,11 +130,11 @@ pub fn create(path: &str, refused: &[PathBuf], nothing_done: &str) -> Result<Out
         "A pasta do arquivo de saída ({}) não existe. {nothing_done}",
         folder.display()
     );
-    if refused.iter().any(|place| same_folder(folder, place)) {
+    if refused.iter().any(|place| inside(folder, place)) {
         return Err(refusal(
             "saida_invalida",
             format!(
-                "O arquivo de saída não pode ficar na pasta do acervo nem na pasta principal do Ponte ({}): o que está ali é do Ponte. Informe um arquivo em outra pasta. {nothing_done}",
+                "O arquivo de saída não pode ficar na pasta do acervo nem na pasta principal do Ponte, nem dentro delas ({}): o que está ali é do Ponte. Informe um arquivo em outra pasta. {nothing_done}",
                 folder.display()
             ),
         ));
@@ -316,6 +317,11 @@ mod tests {
         // A spelling of the same folder through `..` is the same folder.
         let around = data.join("..").join("dados").join("x.json");
         assert!(create(around.to_str().unwrap(), std::slice::from_ref(&data), "").is_err());
+        // Nor anywhere under it.
+        std::fs::create_dir_all(data.join("temp")).unwrap();
+        let under = data.join("temp").join("x.json");
+        assert!(create(under.to_str().unwrap(), std::slice::from_ref(&data), "").is_err());
+        assert!(!under.exists());
         assert!(create(dir.path().join("x.json").to_str().unwrap(), &[data], "").is_ok());
     }
 }

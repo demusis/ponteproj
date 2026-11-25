@@ -495,33 +495,13 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    /// The creation of the record `id` and its reference on every device.
-    /// The creation is the request of its earliest version (by the moment it
-    /// was captured, which travels with the version; the request id breaks a
-    /// tie), never a row number.
+    /// The creation of the record `id` ([`Store::record_creation`]) and its
+    /// reference on every device.
     fn record_key(&self, id: i64) -> Result<std::rc::Rc<RecordKey>> {
         if let Some(found) = self.records.borrow().get(&id) {
             return Ok(found.clone());
         }
-        let rows: Vec<(String, Vec<u8>)> = self
-            .store
-            .conn
-            .prepare("SELECT r.request_id,c.payload FROM requests r JOIN captures c ON c.id=r.capture_id WHERE r.document_id=?1")?
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut versions = Vec::new();
-        for (request, blob) in rows {
-            let Ok(capture) = crate::protection::unseal(&blob)
-                .and_then(|plain| Ok(serde_json::from_slice::<Capture>(&plain)?))
-            else {
-                continue;
-            };
-            let at = chrono::DateTime::parse_from_rfc3339(&capture.captured_at).ok();
-            // Unreadable moments count as the latest.
-            versions.push((at.is_none(), at, request));
-        }
-        versions.sort();
-        let creation = versions.into_iter().next().map(|(_, _, r)| r);
+        let creation = self.store.record_creation(id)?;
         let latest: Option<Vec<u8>> = self
             .store
             .conn
@@ -1303,6 +1283,29 @@ mod tests {
                 "{who}, promote {promote}"
             );
         }
+        // The record edited on the second computer (in the same second as
+        // another edit there), then exchanged: the reference and the plan's
+        // digests stay, on both computers.
+        let id_b = b
+            .list_documents("")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.title == "Solicitação de informações")
+            .unwrap()
+            .id;
+        for title in ["Solicitação revista em B", "Solicitação de informações"] {
+            b.update_manual_document(id_b, &revised(title)).unwrap();
+        }
+        sync(&mut b);
+        sync(&mut a);
+        for (who, db) in [("a", &db_a), ("b", &db_b)] {
+            let now = read(db, Filter::Request(REQUEST.into()));
+            assert_eq!(
+                now["documents"][0]["reference"], reference,
+                "{who} after an edit"
+            );
+            assert_eq!(plan_digests(&now), digests, "{who} after an edit");
+        }
         if promote {
             // In format 9 the identity is the same on both computers.
             let ident = |db: &Path| {
@@ -1372,5 +1375,101 @@ mod tests {
         assert_eq!(answer["idents_stable"], json!(false));
         // The digests do not depend on it.
         assert!(answer["documents"][0]["tasks"][0]["content_sha256"].is_string());
+    }
+
+    // ---- the reference of a record never moves --------------------------------
+
+    /// The fields of the example plan's record with another title.
+    fn revised(title: &str) -> crate::manual::ManualFields {
+        crate::manual::ManualFields {
+            kind: "email".into(),
+            title: title.into(),
+            origin: "Secretaria".into(),
+            document_date: "2026-11-22".into(),
+            text: "Verificar os dados recebidos e preparar a resposta.".into(),
+        }
+    }
+    fn record_id(store: &Store) -> i64 {
+        store.list_documents("").unwrap()[0].id
+    }
+    fn reference(db: &Path) -> Value {
+        read(db, Filter::All)["documents"][0]["reference"].clone()
+    }
+    fn first_reference() -> Value {
+        json!(format!("pedido:{REQUEST}"))
+    }
+
+    #[test]
+    fn edits_in_the_same_second_never_move_the_reference() {
+        for _ in 0..12 {
+            let (_dir, db, mut store) = library();
+            let id = record_id(&store);
+            assert_eq!(reference(&db), first_reference());
+            store
+                .update_manual_document(id, &revised("Outro título"))
+                .unwrap();
+            assert_eq!(reference(&db), first_reference());
+        }
+    }
+
+    #[test]
+    fn returning_to_the_first_content_never_moves_the_reference() {
+        let (_dir, db, mut store) = library();
+        let id = record_id(&store);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        for _ in 0..20 {
+            store.update_manual_document(id, &revised("Outro")).unwrap();
+            store
+                .update_manual_document(id, &revised("Solicitação de informações"))
+                .unwrap();
+            assert_eq!(reference(&db), first_reference());
+        }
+    }
+
+    #[test]
+    fn an_edit_from_a_clock_behind_never_moves_the_reference() {
+        let (_dir, db, mut store) = library();
+        let id = record_id(&store);
+        let number = store.load_document(id).unwrap().capture.document_number;
+        let mut edit = revised("Editado com o relógio atrasado").capture(&number, "");
+        edit.captured_at = (chrono::Utc::now() - chrono::Duration::minutes(10))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let target = crate::idrefs::ManualTarget::here(&store.conn, id).unwrap();
+        store.import_capture_to(&edit, Some(&target)).unwrap();
+        assert_eq!(reference(&db), first_reference());
+    }
+
+    #[test]
+    fn purging_the_first_version_never_moves_the_reference() {
+        let (_dir, db, mut store) = library();
+        let id = record_id(&store);
+        let first: i64 = store
+            .conn
+            .query_row(
+                "SELECT min(id) FROM captures WHERE document_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store
+            .update_manual_document(id, &revised("Segunda versão"))
+            .unwrap();
+        let target = Target {
+            kind: Kind::Capture,
+            id: first,
+        };
+        store
+            .trash_item(Target {
+                kind: Kind::Capture,
+                id: first,
+            })
+            .unwrap();
+        store.purge_trash_item(target).unwrap();
+        assert_eq!(reference(&db), first_reference());
+        // And a later edit keeps it too.
+        store
+            .update_manual_document(id, &revised("Terceira versão"))
+            .unwrap();
+        assert_eq!(reference(&db), first_reference());
     }
 }

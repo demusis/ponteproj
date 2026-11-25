@@ -90,7 +90,7 @@ pub fn acquire(data_dir: &Path) -> Window {
 /// one whose lock could not be used, the pictures of the screens). A
 /// command that does the window's work (`--sync`) opens it without sharing:
 /// it cannot while any window lives, and no window can while it runs.
-const PRESENCE_FILE: &str = "janelas.lock";
+const PRESENCE_FILE: &str = crate::recovery::PRESENCE_LOCK;
 /// Held by such a command, beside the other two; it carries who the command
 /// is (process, start, deadline), which a window can read while it runs.
 const COMMAND_LOCK: &str = "comando-sincronizar.lock";
@@ -99,7 +99,7 @@ const COMMAND_LOCK: &str = "comando-sincronizar.lock";
 pub const COMMAND_WAIT: Duration = Duration::from_secs(30);
 /// A lock found busy is tried again this many times, this far apart, before
 /// the answer is given: another process may only be looking at it.
-const BUSY_TRIES: u32 = 4;
+const BUSY_TRIES: u32 = 10;
 const BUSY_PAUSE: Duration = Duration::from_millis(100);
 
 const FILE_SHARE_READ: u32 = 1;
@@ -145,8 +145,23 @@ pub fn hold_presence(data_dir: &Path) -> PresenceStart {
         FILE_SHARE_READ | FILE_SHARE_WRITE,
     ) {
         Ok(file) => PresenceStart::Held(Presence { _file: file }),
-        Err(error) if taken(&error) => PresenceStart::Command,
+        // Only a command that really holds its own lock: anything else that
+        // holds the file (a cloud client, an antivirus) lets the window open
+        // without presence, as `janela.lock` does.
+        Err(error) if taken(&error) && command_lock_held(data_dir) => PresenceStart::Command,
         Err(_) => PresenceStart::Unknown,
+    }
+}
+
+/// Whether a command holds `comando-sincronizar.lock` now: it keeps the file
+/// open to writing for nobody else, so opening it to write fails.
+fn command_lock_held(data_dir: &Path) -> bool {
+    match OpenOptions::new()
+        .write(true)
+        .open(data_dir.join(COMMAND_LOCK))
+    {
+        Ok(_) => false,
+        Err(error) => taken(&error),
     }
 }
 
@@ -206,10 +221,15 @@ impl CommandInfo {
     }
 }
 
-/// What the running command wrote of itself (`None` when nothing runs or
-/// nothing could be read).
+/// What the running command wrote of itself: `None` when no command holds
+/// its lock now (what a finished one left is never named) or nothing could be
+/// read.
 pub fn command_info(data_dir: &Path) -> Option<CommandInfo> {
-    CommandInfo::decode(&std::fs::read_to_string(data_dir.join(COMMAND_LOCK)).ok()?)
+    let text = std::fs::read_to_string(data_dir.join(COMMAND_LOCK)).ok()?;
+    if !command_lock_held(data_dir) {
+        return None;
+    }
+    CommandInfo::decode(&text)
 }
 
 /// What a window says when a command still holds the library after
@@ -288,10 +308,15 @@ fn try_command(data_dir: &Path, info: &CommandInfo) -> CommandStart {
             return CommandStart::Unknown(error.to_string());
         }
     }
+    // A command that does not get the library leaves no name behind.
+    let give_up = |command: File, answer: CommandStart| {
+        let _ = command.set_len(0);
+        answer
+    };
     let presence = match open_exclusive(&data_dir.join(PRESENCE_FILE)) {
         Ok(file) => file,
-        Err(error) if taken(&error) => return CommandStart::WindowOpen,
-        Err(error) => return CommandStart::Unknown(error.to_string()),
+        Err(error) if taken(&error) => return give_up(command, CommandStart::WindowOpen),
+        Err(error) => return give_up(command, CommandStart::Unknown(error.to_string())),
     };
     match open_exclusive(&data_dir.join(LOCK_FILE)) {
         Ok(window) => CommandStart::Ready(CommandGuard {
@@ -299,8 +324,8 @@ fn try_command(data_dir: &Path, info: &CommandInfo) -> CommandStart {
             _presence: presence,
             _command: command,
         }),
-        Err(error) if taken(&error) => CommandStart::WindowOpen,
-        Err(error) => CommandStart::Unknown(error.to_string()),
+        Err(error) if taken(&error) => give_up(command, CommandStart::WindowOpen),
+        Err(error) => give_up(command, CommandStart::Unknown(error.to_string())),
     }
 }
 

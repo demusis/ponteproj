@@ -43,6 +43,10 @@ pub const MARKER_FILE: &str = paths::RECOVERY_MARKER;
 /// Held by every window of the Ponte in the folder of its library
 /// (`single_instance`).
 const WINDOW_LOCK: &str = "janela.lock";
+/// Held, shared, by every window of a library for its whole life (with or
+/// without `janela.lock`), and without sharing by `ponteproj --sync` while it
+/// runs (see `single_instance`).
+pub const PRESENCE_LOCK: &str = "janelas.lock";
 /// Held by `ponteproj --serve` in the folder of the library it serves.
 pub const SERVER_LOCK: &str = "servidor.lock";
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
@@ -976,6 +980,13 @@ fn ensure_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Re
                 folder.display()
             );
         }
+        // A window that runs without `janela.lock`, or `ponteproj --sync`.
+        if !mine && held_by_another(folder, PRESENCE_LOCK) {
+            bail!(
+                "Feche a outra janela do Ponte, ou espere terminar a sincronização por linha de comando (ponteproj --sync), para trocar de acervo (ela usa o acervo em {}). Nada foi trocado.",
+                folder.display()
+            );
+        }
         if held_by_another(folder, SERVER_LOCK) {
             bail!(
                 "Feche o Ponte que está servindo como computador principal sem janela (ponteproj --serve, no acervo em {}) para trocar de acervo. Nada foi trocado.",
@@ -1751,6 +1762,25 @@ mod tests {
             .to_string();
         assert!(error.contains("--serve"), "{error}");
         drop(server);
+        // A window of the main library that runs without `janela.lock`
+        // (only its shared presence), or `--sync` there: refused too.
+        let presence = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(1 | 2)
+                .open(home.join(PRESENCE_LOCK))
+                .unwrap()
+        };
+        let error = adopt(&home, &built.folder, Some(&built.folder))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ponteproj --sync"), "{error}");
+        assert_eq!(paths::follow_pointer(&home).data_dir, home);
+        drop(presence);
         // Alone: the window's own lock is its own.
         adopt(&home, &built.folder, Some(&built.folder)).unwrap();
         drop(own_window);

@@ -51,6 +51,31 @@ pub const EXIT_WINDOW_OPEN: i32 = 6;
 pub const EXIT_DEADLINE: i32 = 7;
 
 const NOTHING_SYNCED: &str = "Nada foi sincronizado.";
+/// What is known once the exchange itself started: the folder may have been
+/// written, the library here was not replaced.
+const STOPPED: &str = "O acervo deste computador não foi substituído; o que a sincronização já tinha gravado na pasta compartilhada fica lá, e a próxima sincronização parte dele.";
+
+/// Removes the temporary libraries an exchange builds
+/// (`temp\sync-<32 hex>.sqlite3` and its `-wal` and `-shm`) that an exchange
+/// ended by its deadline left. Called with the command's locks held: no
+/// window lives and no other command runs, so none of them is in use.
+fn sweep_temporary_libraries(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("temp")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stem = ["", "-wal", "-shm"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(&format!(".sqlite3{suffix}")));
+        let ours = stem
+            .and_then(|stem| stem.strip_prefix("sync-"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// What follows `--sync` on the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +158,9 @@ fn execute_within(
             ));
         }
         guard = Some(take_library(data_dir, deadline)?);
+        // What an exchange ended by its deadline left behind; with the
+        // locks held no other exchange of this library can be using it.
+        sweep_temporary_libraries(data_dir);
         let config = read_config(&db)?;
         if config.mode != IntranetMode::SharedFolder {
             return Ok(json!({
@@ -161,14 +189,21 @@ fn execute_within(
             .map_err(|e| anyhow!("Não foi possível começar a sincronização: {e}. {NOTHING_SYNCED}"))?;
         match receiver.recv_timeout(deadline) {
             Ok(result) => result,
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(refusal(
+                "erro_interno",
+                format!("A sincronização parou por um erro interno do Ponte. {STOPPED}"),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 ended_by_deadline = true;
                 Err(Refusal {
                     motivo: "prazo_esgotado",
                     exit_code: EXIT_DEADLINE,
                     message: format!(
-                        "A sincronização passou de {} minutos e foi encerrada. O que ela já tinha gravado fica como numa sincronização interrompida (cada etapa grava em transação, e os arquivos da pasta são trocados inteiros); a próxima sincronização continua. Confira a pasta compartilhada e a rede e sincronize de novo, pela janela ou por comando.",
-                        deadline.as_secs().div_ceil(60)
+                        "A sincronização passou de {} e foi encerrada. {STOPPED} Confira a pasta compartilhada e a rede. Uma sincronização que precisa de mais tempo que isso não termina por comando: use Sincronizar na janela, que não tem esse prazo.",
+                        match deadline.as_secs().div_ceil(60) {
+                            1 => "1 minuto".to_owned(),
+                            n => format!("{n} minutos"),
+                        }
                     ),
                 }
                 .into())
@@ -289,7 +324,14 @@ fn exchange(db: &Path) -> Result<Value> {
                     ),
                 }
                 .into(),
-                None => crate::cli_output::friendly(error, NOTHING_SYNCED),
+                None => {
+                    let error = crate::cli_output::friendly(error, STOPPED);
+                    if error.downcast_ref::<Refusal>().is_some() {
+                        error
+                    } else {
+                        anyhow!("A sincronização parou antes de terminar: {error:#}. {STOPPED}")
+                    }
+                }
             });
         }
     };
@@ -671,5 +713,105 @@ mod tests {
             .map(|d| d.document_number)
             .collect();
         assert_eq!(numbers, ["SEFAZ-PRO-2026/00777"], "nothing replaced here");
+    }
+
+    #[test]
+    fn a_panic_in_the_exchange_is_an_internal_error_not_the_deadline() {
+        let (dir, data, _file) = library(KEY);
+        let out = dir.path().join("p.json");
+        let started = std::time::Instant::now();
+        let error = execute_within(
+            &options(&out),
+            &Place::folder(&data),
+            Duration::from_secs(60),
+            &mut Vec::new(),
+            |_| panic!("sonda"),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(motivo_of(&error), "erro_interno", "{error}");
+        assert_eq!(exit_code(&error), 1);
+        assert_eq!(written(&out)["motivo"], json!("erro_interno"));
+        // The locks were given back.
+        assert!(matches!(
+            single_instance::hold_presence(&data),
+            single_instance::PresenceStart::Held(_)
+        ));
+    }
+
+    #[test]
+    fn the_temporary_libraries_of_an_ended_exchange_are_swept() {
+        let (dir, data, _file) = library(KEY);
+        let temp = data.join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let left = format!("sync-{}", "ab12".repeat(8));
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::write(temp.join(format!("{left}.sqlite3{suffix}")), b"x").unwrap();
+        }
+        // Other names there are not the exchange's.
+        std::fs::write(temp.join("sync-curto.sqlite3"), b"x").unwrap();
+        std::fs::write(temp.join("12-anexo.pdf"), b"x").unwrap();
+        run(&data, &dir.path().join("s.json")).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            assert!(!temp.join(format!("{left}.sqlite3{suffix}")).exists());
+        }
+        assert!(temp.join("sync-curto.sqlite3").exists());
+        assert!(temp.join("12-anexo.pdf").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_command_that_holds_its_lock_keeps_a_window_out_and_is_named() {
+        let (_dir, data, _file) = library(KEY);
+        // Something else holds `janelas.lock` (a cloud client): the window
+        // opens without presence, as with `janela.lock`; no process is named.
+        let foreign = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(data.join(crate::recovery::PRESENCE_LOCK))
+                .unwrap()
+        };
+        assert!(matches!(
+            single_instance::hold_presence(&data),
+            single_instance::PresenceStart::Unknown
+        ));
+        // A command that did not get the library left no name behind.
+        assert!(matches!(
+            single_instance::acquire_for_command(&data, &CommandInfo::now(DEADLINE)),
+            CommandStart::WindowOpen
+        ));
+        assert_eq!(single_instance::command_info(&data), None);
+        assert!(!single_instance::command_message(&data).contains("taskkill"));
+        drop(foreign);
+        // A finished command is never named either.
+        let CommandStart::Ready(held) =
+            single_instance::acquire_for_command(&data, &CommandInfo::now(DEADLINE))
+        else {
+            panic!("free");
+        };
+        assert!(single_instance::command_info(&data).is_some());
+        drop(held);
+        assert_eq!(single_instance::command_info(&data), None);
+    }
+
+    #[test]
+    fn an_exchange_that_stops_never_claims_that_nothing_was_synchronised() {
+        let (dir, data, _file) = library(KEY);
+        run(&data, &dir.path().join("primeira.json")).unwrap();
+        // The password stored here no longer opens the folder's file.
+        let db = crate::paths::db_path_in(&data);
+        let mut store = Store::open(&db).unwrap();
+        let mut config = store.load_intranet_config().unwrap();
+        config.folder_key = "outra-senha-999".into();
+        store.save_intranet_config(&config).unwrap();
+        drop(store);
+        let error = run(&data, &dir.path().join("s.json")).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("não foi substituído"), "{text}");
+        assert!(!text.contains("Nada foi sincronizado"), "{text}");
     }
 }

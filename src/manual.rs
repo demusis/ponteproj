@@ -23,6 +23,20 @@ pub const KINDS: &[(&str, &str)] = &[
     ("outro", "Outro"),
 ];
 
+/// Metadata key of every later version of a manual record: the request id
+/// of the record's creation, carried forward by each edit. It travels with
+/// the versions, so the creation stays known when the first version is
+/// purged, whatever the clocks of the devices said (see
+/// [`Store::record_creation`]).
+pub const CREATION_KEY: &str = "creation_request";
+
+/// A request id as the library keeps it: lowercase and hyphenated.
+fn request_key(request: &str) -> String {
+    uuid::Uuid::parse_str(request.trim())
+        .map(|u| u.hyphenated().to_string())
+        .unwrap_or_else(|_| request.trim().to_owned())
+}
+
 pub fn kind_label(key: &str) -> &str {
     KINDS
         .iter()
@@ -229,6 +243,18 @@ impl Store {
                 }
             }
         }
+        // The creation travels with every later version, from the first one
+        // that changes something (a save that changes nothing stays a save
+        // that changes nothing).
+        if let Some(carried) = detail.capture.metadata.get(CREATION_KEY) {
+            capture
+                .metadata
+                .insert(CREATION_KEY.to_owned(), carried.clone());
+        } else if Self::fields_as_saved(&detail.capture) != Self::fields_as_saved(&capture) {
+            if let Some(creation) = self.record_creation(id)? {
+                capture.metadata.insert(CREATION_KEY.to_owned(), creation);
+            }
+        }
         // Written only to the record opened, found by its identity inside
         // the import's transaction, under the number it has then (adendo
         // §9): never to whatever holds the number by then.
@@ -244,6 +270,70 @@ impl Store {
             "O registro editado não corresponde ao documento aberto."
         );
         Ok(receipt)
+    }
+}
+
+impl Store {
+    /// The request id of a record's creation: the one its later versions
+    /// carry ([`CREATION_KEY`], the first version that carries it in the
+    /// order the versions were stored), or else the request id inside the
+    /// payload of its first stored version (`captures.created_at`, which
+    /// each library sets after the current version whatever the clock says,
+    /// and which travels with the version). Never a request that a later
+    /// save only attached to an older version, nor the moment of capture,
+    /// which is the clock of the device. `None` for a document without
+    /// versions.
+    pub(crate) fn record_creation(&self, id: i64) -> Result<Option<String>> {
+        let rows: Vec<(i64, String, Vec<u8>)> = self
+            .conn
+            .prepare("SELECT id,created_at,payload FROM captures WHERE document_id=?1")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut versions: Vec<(
+            Option<chrono::DateTime<chrono::FixedOffset>>,
+            String,
+            i64,
+            Capture,
+        )> = Vec::new();
+        for (row, stored, blob) in rows {
+            let Ok(capture) = crate::protection::unseal(&blob)
+                .and_then(|plain| Ok(serde_json::from_slice::<Capture>(&plain)?))
+            else {
+                continue;
+            };
+            versions.push((
+                chrono::DateTime::parse_from_rfc3339(&stored).ok(),
+                stored,
+                row,
+                capture,
+            ));
+        }
+        // Unreadable moments last.
+        versions
+            .sort_by(|a, b| (a.0.is_none(), a.0, &a.1, a.2).cmp(&(b.0.is_none(), b.0, &b.1, b.2)));
+        if let Some(carried) = versions.iter().find_map(|v| {
+            v.3.metadata
+                .get(CREATION_KEY)
+                .filter(|value| !value.trim().is_empty())
+        }) {
+            return Ok(Some(request_key(carried)));
+        }
+        Ok(versions
+            .first()
+            .map(|v| request_key(&v.3.request_id))
+            .filter(|request| !request.is_empty()))
+    }
+
+    /// What the record form edits, as a version stores it.
+    fn fields_as_saved(capture: &Capture) -> (String, String, String, String, String) {
+        let fields = ManualFields::from_capture(capture);
+        (
+            fields.kind,
+            fields.title.trim().to_owned(),
+            fields.origin.trim().to_owned(),
+            fields.document_date.trim().to_owned(),
+            fields.text.trim_end().to_owned(),
+        )
     }
 }
 
