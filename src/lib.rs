@@ -131,6 +131,10 @@ mod f31b1_tests;
 /// same-epoch adoption and of the library space (tests only).
 #[cfg(test)]
 mod f31b2_tests;
+/// F3.2 of Frente F: acceptance tests of the tasks addressed by identity
+/// (tests only).
+#[cfg(test)]
+mod f32_tests;
 /// F3.0a1 of Frente F: acceptance tests of the level barrier, the floor
 /// observed and the refs of every producer (tests only).
 #[cfg(test)]
