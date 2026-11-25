@@ -1094,17 +1094,15 @@ impl Store {
         }))
     }
     fn task_row(&self, uid: &str) -> Result<Option<TaskRow>> {
-        let row: Option<(i64, Option<i64>, Vec<u8>)> = self
-            .conn
-            .query_row(
-                "SELECT id,document_id,payload FROM tasks WHERE uid=?1 ORDER BY id LIMIT 1",
-                [uid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((id, document_id, blob)) = row else {
+        // Two rows with the uid: neither is the plan's task (v2 §2.9).
+        let Some((id, blob)) = crate::tasks::task_by_uid(&self.conn, uid)? else {
             return Ok(None);
         };
+        let document_id: Option<i64> =
+            self.conn
+                .query_row("SELECT document_id FROM tasks WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
         let task: Task = serde_json::from_slice(&crate::protection::unseal(&blob)?)
             .context("O conteúdo da tarefa está danificado ou em formato incompatível.")?;
         let trashed = crate::trash::contains(&self.conn, Kind::Task, id)?

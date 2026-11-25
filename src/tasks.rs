@@ -97,6 +97,16 @@ pub struct Task {
     pub project_uid: String,
 }
 impl Task {
+    /// What a screen that read this task sends back with its save (the
+    /// phone): its fingerprint ([`crate::edit_check::fingerprint`]). The
+    /// moment of a conclusion is the store's stamp, left out as the form of
+    /// the computer leaves it out (`same_task_read`): two concluded tasks
+    /// that differ only in it say the same, and any other difference of
+    /// situation shows in `status`.
+    pub fn read_mark(&self) -> String {
+        crate::edit_check::fingerprint(self, &["completed_at"])
+    }
+
     pub fn new(document_id: i64) -> Self {
         Self::blank(Some(document_id))
     }
@@ -790,14 +800,7 @@ impl Store {
         let mut ids = Vec::with_capacity(tasks.len());
         let mut created = 0;
         for (index, task) in tasks.iter().enumerate() {
-            let existing: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM tasks WHERE uid=?1 ORDER BY id LIMIT 1",
-                    [&task.uid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = existing {
+            if let Some((id, _)) = task_by_uid(&tx, &task.uid)? {
                 ids.push(id);
                 continue;
             }
@@ -832,6 +835,23 @@ pub(crate) fn write_task(
     expected_version: Option<i64>,
 ) -> Result<Task> {
     write_task_with_graph(tx, actor, task, expected_version, None, false)
+}
+
+/// What a write by uid says when two rows hold the uid it looks for: it
+/// writes neither (`desenho-f3-v2.md` §2.9).
+pub(crate) const DUPLICATED: &str = "Há duas tarefas com a mesma identidade (tarefa duplicada): nada foi gravado. Abra a lista de tarefas, confira as duas e apague a que sobra antes de tentar de novo.";
+
+/// The one row whose uid is `uid` (number and payload), `None` when none
+/// is; refused with [`DUPLICATED`] when two are. A write that finds its
+/// task by uid never picks one of two by its number here: the numbers of
+/// tasks differ between devices (F3.2).
+pub(crate) fn task_by_uid(conn: &Connection, uid: &str) -> Result<Option<(i64, Vec<u8>)>> {
+    let rows = conn
+        .prepare("SELECT id,payload FROM tasks WHERE uid=?1 ORDER BY id LIMIT 2")?
+        .query_map([uid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, Vec<u8>)>>>()?;
+    ensure!(rows.len() < 2, DUPLICATED);
+    Ok(rows.into_iter().next())
 }
 
 type TaskGraph = std::collections::BTreeMap<i64, Task>;
@@ -880,14 +900,7 @@ fn write_task_with_graph(
     // A project that does not exist is dropped, as an unknown category is.
     saved.project_uid = crate::projects::retain_known(tx, &saved.project_uid)?;
     if task.id == 0 && !task.uid.is_empty() {
-        let found: Option<(i64, Vec<u8>)> = tx
-            .query_row(
-                "SELECT id,payload FROM tasks WHERE uid=?1 ORDER BY id LIMIT 1",
-                [&task.uid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, bytes)) = found {
+        if let Some((id, bytes)) = task_by_uid(tx, &task.uid)? {
             let mut existing: Task = serde_json::from_slice(&protection::unseal(&bytes)?)?;
             ensure!(
                 crate::trash::require_active_task(tx, id).is_ok(),

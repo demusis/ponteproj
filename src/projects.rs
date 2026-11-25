@@ -130,6 +130,15 @@ pub struct Project {
     pub updated_at: String,
 }
 
+impl Project {
+    /// What a screen that read this project sends back with its save (the
+    /// phone): its fingerprint without the store's stamps, as the form of
+    /// the computer compares it (`edit_check::STAMPS`).
+    pub fn read_mark(&self) -> String {
+        crate::edit_check::fingerprint(self, crate::edit_check::STAMPS)
+    }
+}
+
 fn valid_uid(uid: &str) -> bool {
     uid.len() == 32
         && uid

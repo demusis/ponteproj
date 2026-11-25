@@ -20,9 +20,11 @@
 //! - what a replay in this very exchange made of it (the slots `created` of
 //!   the replayed change: an import's triage task and atendimento, a new
 //!   record, task or atendimento);
+//! - a task, by its identity (F3.2);
 //! - in the same numbering only (a copy whose changes the result all has,
-//!   or this library): an atendimento by number and creation time, a task
-//!   without uid (from a copy written before task uids) by number and title;
+//!   or this library while it numbers that kind as the copies do): an
+//!   atendimento by number and creation time, a task without uid (from a
+//!   copy written before task uids) by number and title;
 //! - a triage task without uid, by its document's request id and its action
 //!   (a task with a uid is found by its uid or by the replay's `triage`
 //!   slot, never by this key: one document may have two triage tasks).
@@ -95,6 +97,13 @@ fn with_idents(items: &mut [Item], here: bool, ident_of: impl Fn(&str, i64) -> O
         item.here = here;
         if item.id > 0 {
             item.ident = ident_of(item.kind, item.id);
+        }
+        // A task is found by its identity whatever the numbering (F3.2):
+        // the same identity is the same task on every device.
+        if item.kind == "task" {
+            if let Some(ident) = &item.ident {
+                item.keys.push(format!("identidade-tarefa:{ident}"));
+            }
         }
         item.parent_ident = match &item.parent {
             Some(Parent::Document(doc)) => ident_of("document", *doc),
@@ -778,6 +787,7 @@ pub(crate) fn dropped(holder: &dyn Holder, check: &Check) -> Result<Vec<String>>
     let found = |item: &Item| {
         item.keys.iter().any(|k| check.result.keys.contains(k))
             || (check.same_numbering
+                && !(item.here && crate::mapper::addressed(item.kind))
                 && item
                     .frame_keys
                     .iter()

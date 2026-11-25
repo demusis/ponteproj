@@ -4239,9 +4239,13 @@ impl Store {
                 no_project,
             } => (|| -> Result<MutationReply> {
                 let existing = if task.id == 0 && !task.uid.is_empty() {
-                    self.list_tasks()?
-                        .into_iter()
-                        .find(|value| value.uid == task.uid)
+                    // Two rows with the uid: neither is the task (v2 §2.9).
+                    match crate::tasks::task_by_uid(&self.conn, &task.uid)? {
+                        Some((id, _)) => {
+                            self.list_tasks()?.into_iter().find(|value| value.id == id)
+                        }
+                        None => None,
+                    }
                 } else {
                     None
                 };

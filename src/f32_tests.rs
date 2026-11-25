@@ -522,3 +522,47 @@ fn f3_2_coverage_finds_a_task_here_by_identity_not_by_a_copy_s_number() {
     }
     assert!(lost(&result).is_empty(), "{:?}", lost(&result));
 }
+
+// ------------------------------------------- the phone's content check --
+
+/// What the phone's screens send back with a save (`read`): a task's mark
+/// leaves out only the moment of a conclusion (the store's stamp, as the
+/// computer's form compares), a project's only the stamps of every save;
+/// any other field changes it.
+#[test]
+fn f3_2_read_marks_leave_out_only_the_store_s_stamps() {
+    let mut task = loose("Marca");
+    task.status = "concluida".into();
+    task.completed_at = Some("2026-01-02T03:04:05+00:00".into());
+    let mark = task.read_mark();
+    assert_eq!(mark.len(), 32);
+    let mut stamped = task.clone();
+    stamped.completed_at = Some("2026-02-03T04:05:06+00:00".into());
+    assert_eq!(stamped.read_mark(), mark);
+    for edit in [
+        |t: &mut Task| t.notes = "outra".into(),
+        |t: &mut Task| t.status = "pendente".into(),
+        |t: &mut Task| t.dependencies = vec![7],
+        |t: &mut Task| t.document_id = Some(3),
+    ] {
+        let mut other = task.clone();
+        edit(&mut other);
+        assert_ne!(other.read_mark(), mark);
+    }
+    let project = crate::projects::Project {
+        name: "Sede".into(),
+        created_at: "2026-01-01".into(),
+        updated_at: "2026-01-02".into(),
+        ..Default::default()
+    };
+    let replayed = crate::projects::Project {
+        updated_at: "2026-03-04".into(),
+        ..project.clone()
+    };
+    assert_eq!(replayed.read_mark(), project.read_mark());
+    let edited = crate::projects::Project {
+        objective: "Levar tudo".into(),
+        ..project.clone()
+    };
+    assert_ne!(edited.read_mark(), project.read_mark());
+}

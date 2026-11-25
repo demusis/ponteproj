@@ -1293,7 +1293,8 @@ fn f3_1a_the_copy_s_journal_keeps_the_kinds_numbered_as_the_copy() {
         entry("u1", all.clone()),
         entry("u2", vec![CreatedId::new(IdKind::Draft, "", 11)]),
     ];
-    let unmapped_kinds = vec![all[2].clone(), all[3].clone()];
+    // The tasks are mapped since F3.2: only the file stays.
+    let unmapped_kinds = vec![all[2].clone()];
     save_frame_journal(&a.conn, &journal).unwrap();
     assert_eq!(
         load_frame_journal(&a.conn).unwrap(),

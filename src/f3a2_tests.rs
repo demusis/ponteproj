@@ -215,6 +215,15 @@ fn f3_0a2_frame_and_base_never_fall_back_to_number() {
             b"%PDF-1.4 anexo y",
         )
         .unwrap();
+    let a3 = t
+        .host
+        .add_attachment(
+            crate::attachments::Owner::Document(x),
+            "z.pdf",
+            "velha",
+            b"%PDF-1.4 anexo z",
+        )
+        .unwrap();
     t.client.sync_from_host(true).unwrap();
     assert_eq!(task_document(&t.client, task), Some(other));
 
@@ -239,14 +248,33 @@ fn f3_0a2_frame_and_base_never_fall_back_to_number() {
     assert_eq!(task_document(&t.host, task), Some(other), "no task moved");
     assert!(t.client.list_offline_outbox().unwrap().is_empty());
 
-    // (b) At r (nobody wrote since the capture): it applies.
+    // (b) At r (nobody wrote since the capture). Tasks are addressed by
+    // identity since F3.2: a task's number holds in no other library, so
+    // its `Frame` is a card even at r (frozen rule 6, F3.1a obligation
+    // (c)); nothing moves.
     t.offline();
     t.client.relink_task(task, Some(x), None).unwrap();
     edit_last_queued(&t.client, as_frame);
     t.online();
     t.client.sync_from_host(false).unwrap();
-    assert_eq!(t.cards(), 1, "no new card");
-    assert_eq!(task_document(&t.host, task), Some(x), "applied at r");
+    assert_eq!(t.cards(), 2, "a mapped kind's Frame is a card");
+    assert_eq!(task_document(&t.host, task), Some(other), "no task moved");
+    // A kind not mapped yet (an attachment) named by `Frame` at r: it
+    // applies.
+    t.offline();
+    t.client
+        .update_attachment_description(a3, "nova em r")
+        .unwrap();
+    edit_last_queued(&t.client, |entry| {
+        for site in &mut entry.refs.as_mut().expect("refs").mutation {
+            assert_eq!(site.kind, IdKind::Attachment);
+            site.proof = Proof::Frame;
+        }
+    });
+    t.online();
+    t.client.sync_from_host(false).unwrap();
+    assert_eq!(t.cards(), 2, "no new card");
+    assert_eq!(description(&t.host, x, a3), "nova em r", "applied at r");
 
     // (c) A versionless plain edit of X whose base names Y (same old value
     // on both): the base resolves to another item, so a card.
@@ -267,7 +295,7 @@ fn f3_0a2_frame_and_base_never_fall_back_to_number() {
     });
     t.online();
     t.client.sync_from_host(false).unwrap();
-    assert_eq!(t.cards(), 2, "base on another item: a card");
+    assert_eq!(t.cards(), 3, "base on another item: a card");
     assert_eq!(description(&t.host, x, a1), "velha", "X unchanged");
     assert_eq!(description(&t.host, x, a2), "velha", "Y unchanged");
 
@@ -281,7 +309,7 @@ fn f3_0a2_frame_and_base_never_fall_back_to_number() {
     });
     t.online();
     t.client.sync_from_host(false).unwrap();
-    assert_eq!(t.cards(), 3, "wrong site count: a card");
+    assert_eq!(t.cards(), 4, "wrong site count: a card");
     assert_ne!(
         t.host.load_document(x).unwrap().note,
         "Nota com provas a mais"

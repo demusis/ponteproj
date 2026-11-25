@@ -5,7 +5,8 @@
 //! the same for every F3 build (copy numbers plus proofs), and only the
 //! mapper reads the list (v2 §2.4). A family enters it once every place
 //! that names its items is rewritten ([`visit_references`]): the records
-//! (F3.1a); the kinds of the later families are still adopted verbatim.
+//! (F3.1a) and the tasks (F3.2); the kinds of the later families are still
+//! adopted verbatim.
 
 use crate::idents::{IdentRow, KINDS};
 use crate::intranet::CabinetSnapshot;
@@ -13,8 +14,11 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap};
 
-/// The ident kinds the mapper maps on this device: the records (F3.1a).
-pub(crate) const ADDRESSED: &[&str] = &["document", "capture", "note", "draft", "analysis", "link"];
+/// The ident kinds the mapper maps on this device: the records (F3.1a) and
+/// the tasks (F3.2).
+pub(crate) const ADDRESSED: &[&str] = &[
+    "document", "capture", "note", "draft", "analysis", "link", "task",
+];
 
 /// Whether `kind` (an ident kind) is mapped on this device.
 pub(crate) fn addressed(kind: &str) -> bool {
@@ -87,13 +91,21 @@ pub(crate) fn plan(
     let rows = crate::idents::projected_rows(snapshot);
     for (kind, table) in KINDS.iter().filter(|(k, _)| addressed(k)) {
         let high = floor.get(*table).copied().unwrap_or(0);
-        let here: HashMap<String, i64> = if same_epoch {
+        let mut here: HashMap<String, i64> = if same_epoch {
             tx.prepare("SELECT ident,row_id FROM item_ident WHERE kind=?1")?
                 .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?
         } else {
             HashMap::new()
         };
+        // A row here whose identity the main computer bound to the one its
+        // copy of the row kept (a late receipt: `idents::learn_bindings`)
+        // is that row of the copy too: it keeps its number here.
+        if same_epoch {
+            for (there, row) in crate::idents::bound_rows(tx, kind)? {
+                here.entry(there).or_insert(row);
+            }
+        }
         let mut map = BTreeMap::new();
         let mut rest = Vec::new();
         for (_, id) in rows.iter().filter(|(k, _)| k == kind) {

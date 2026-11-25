@@ -1314,6 +1314,26 @@ pub(crate) fn keep_bound(conn: &Connection, bound: &[Bound]) -> Result<()> {
     Ok(())
 }
 
+/// The rows of `kind` here whose identity is bound to another one (a late
+/// receipt), as (the identity bound to, the row).
+pub(crate) fn bound_rows(conn: &Connection, kind: &str) -> Result<Vec<(String, i64)>> {
+    let kept: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ident_alias')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !kept {
+        return Ok(Vec::new());
+    }
+    let rows = conn
+        .prepare(
+            "SELECT a.ident,i.row_id FROM ident_alias a JOIN item_ident i ON i.kind=a.kind AND i.ident=a.alias WHERE a.kind=?1",
+        )?
+        .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 /// The identity `alias` is bound to for `kind`, if any.
 pub(crate) fn alias_of(conn: &Connection, kind: &str, alias: &str) -> Result<Option<String>> {
     let kept: bool = conn.query_row(

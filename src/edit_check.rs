@@ -32,6 +32,20 @@ pub fn fields_of<T: Serialize>(
     }
 }
 
+/// What `value` says (the fields in `skip` aside), as a short fingerprint
+/// (32 hex digits). A screen that does not keep the whole record it read
+/// (the phone) sends the fingerprint back with its save: the save compares
+/// it with the record saved now, as [`same_record`] does, instead of
+/// trusting the version number alone.
+pub fn fingerprint<T: Serialize>(value: &T, skip: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    // Keyed in order whatever the map type of the JSON library.
+    let fields: std::collections::BTreeMap<String, serde_json::Value> =
+        fields_of(value, skip).into_iter().collect();
+    let bytes = serde_json::to_vec(&fields).unwrap_or_default();
+    format!("{:x}", Sha256::digest(&bytes))[..32].to_owned()
+}
+
 /// Whether `a` and `b` say the same thing (the fields in `skip` aside).
 pub fn same_record<T: Serialize>(a: &T, b: &T, skip: &[&str]) -> bool {
     fields_of(a, skip) == fields_of(b, skip)
