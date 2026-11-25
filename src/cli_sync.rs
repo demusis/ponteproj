@@ -6,52 +6,51 @@
 //! - Only in the shared-folder mode, and only with the password stored on
 //!   this computer: the command never asks for anything. In the other
 //!   modes there is nothing for it to exchange.
-//! - It never runs beside a window of the same library. It takes the
-//!   window's own lock (`janela.lock`, see [`crate::single_instance`]) plus
-//!   a lock of its own, before the library is opened, and keeps both until
-//!   it ends: a Ponte already open makes it stop touching nothing, and a
-//!   Ponte opened while it runs waits for it instead of synchronising
-//!   beside it (the window recognises the command by its lock).
+//! - It never runs beside a window of the same library. Before the library
+//!   is opened it takes, without sharing, `janelas.lock` (which every window
+//!   holds shared for its whole life, with or without `janela.lock`), the
+//!   window's own `janela.lock` and its own lock, in which it writes its
+//!   process and deadline (see [`crate::single_instance`]). A Ponte already
+//!   open makes it stop touching nothing; a Ponte opened while it runs waits
+//!   for it, and names the process and how to end it when it takes long.
+//! - It reads the mode and the password without writing, and refuses a
+//!   library that is not in the schema of this build: it never migrates.
 //! - It never replaces the library (`allow_replace = false`): an exchange
-//!   that needs the person's decision (joining a folder with documents of
-//!   this computer, a safety copy that is not a good one) stops with
-//!   nothing replaced and says that the Ponte must be opened.
-//! - The answer is the summary the screen shows, plus the lists behind it:
-//!   folders written and out of reach, edit conflicts created, copies kept
-//!   aside.
+//!   that needs the person's decision stops with nothing replaced and says
+//!   that the Ponte must be opened (exit code 5).
+//! - It ends within [`DEADLINE`]: past it the process answers and ends,
+//!   which leaves the library as an exchange interrupted at that moment
+//!   would (every step writes in transactions, the shared files by
+//!   replacement; the next exchange goes on).
+//! - Every refusal carries a `motivo` a script can read, and some an exit
+//!   code of their own (see [`crate::cli_output::Refusal`]).
+use crate::cli_output::{refusal, Place, Refusal};
 use crate::intranet::IntranetMode;
-use crate::single_instance::{self, CommandStart};
+use crate::single_instance::{self, CommandInfo, CommandStart};
 use crate::storage::Store;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 pub const USAGE: &str = "--sync --saida ARQUIVO.json";
 
 /// What the command says when a window of the library is open.
 pub const WINDOW_OPEN: &str = "Feche o Ponte ou use Sincronizar na janela.";
 
+/// The longest a command exchange may take.
+pub const DEADLINE: Duration = Duration::from_secs(15 * 60);
+
 /// Exit code of an exchange that stopped because it needs a decision of the
 /// person, which only the window asks.
 pub const EXIT_NEEDS_PERSON: i32 = 5;
+/// Exit code of a refusal because the Ponte is open on this library.
+pub const EXIT_WINDOW_OPEN: i32 = 6;
+/// Exit code of an exchange that passed [`DEADLINE`] and was ended.
+pub const EXIT_DEADLINE: i32 = 7;
 
-/// The exchange stopped before replacing anything: the person must decide
-/// in the window.
-#[derive(Debug)]
-pub struct NeedsPerson {
-    pub question: String,
-}
-impl std::fmt::Display for NeedsPerson {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "A sincronização precisa de uma decisão sua; é preciso abrir o Ponte e sincronizar pela janela (Ajustes ▸ Equipe e sincronização). Nada foi substituído. {}",
-            self.question
-        )
-    }
-}
-impl std::error::Error for NeedsPerson {}
+const NOTHING_SYNCED: &str = "Nada foi sincronizado.";
 
 /// What follows `--sync` on the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,7 +92,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliOptions> {
 /// Whether a refusal of the exchange is a question to the person.
 fn question(error: &str) -> Option<&str> {
     // `intranet::CONFIRM_REPLACE` (private there) and `CONFIRM_BAD_COPY`;
-    // the tests below hold the first to the real refusal.
+    // the tests hold the first to the real refusal.
     [
         "[confirmar-substituicao]",
         crate::intranet::CONFIRM_BAD_COPY,
@@ -103,38 +102,106 @@ fn question(error: &str) -> Option<&str> {
     .map(str::trim)
 }
 
-/// The command on the library of `data_dir`: creates the `--saida` file,
-/// takes the library from any window, checks the mode and the password,
-/// exchanges and answers. `notice` is why the library in use is not the
-/// one chosen for this computer, when that happened.
-pub fn execute(
+/// The command on the library of `place`: creates the `--saida` file, takes
+/// the library from any window, checks the schema, the mode and the
+/// password, exchanges within `deadline` and answers. The standard output
+/// gets one short line (the whole answer only when the file could not
+/// take it).
+pub fn execute(options: &CliOptions, place: &Place, stdout: &mut dyn Write) -> Result<()> {
+    execute_within(options, place, DEADLINE, stdout, exchange)
+}
+
+/// [`execute`] with the deadline and the exchange itself given (the tests
+/// make it stall).
+fn execute_within(
     options: &CliOptions,
-    data_dir: &Path,
-    notice: Option<&str>,
+    place: &Place,
+    deadline: Duration,
     stdout: &mut dyn Write,
+    work: impl FnOnce(&Path) -> Result<Value> + Send + 'static,
 ) -> Result<()> {
-    let mut output = crate::cli_output::create(&options.output, "Nada foi sincronizado.")?;
-    // Held until the answer is written.
+    let mut output = crate::cli_output::create(&options.output, &place.refused(), NOTHING_SYNCED)?;
+    let data_dir = place.data_dir;
+    let db = crate::paths::db_path_in(data_dir);
     let mut guard = None;
-    let outcome = exchange(data_dir, &mut guard).map(|mut answer| {
-        answer["library"] = json!(crate::paths::readable(&crate::paths::db_path_in(data_dir))
-            .display()
-            .to_string());
-        answer["library_notice"] = json!(notice);
+    let mut ended_by_deadline = false;
+    let outcome = (|| -> Result<Value> {
+        if !db.is_file() {
+            return Err(refusal(
+                "sem_acervo",
+                "Ainda não há acervo neste computador (abra o Ponte uma vez); não há o que sincronizar.",
+            ));
+        }
+        guard = Some(take_library(data_dir, deadline)?);
+        let config = read_config(&db)?;
+        if config.mode != IntranetMode::SharedFolder {
+            return Ok(json!({
+                "ok": true,
+                "synced": false,
+                "motivo": "sem_pasta_compartilhada",
+                "mensagem": "Este computador não usa pasta compartilhada: não há o que sincronizar por comando. (Conectado a um computador principal, o Ponte envia as alterações sozinho; só neste computador, não há com quem sincronizar.)",
+                "ponte_version": env!("CARGO_PKG_VERSION"),
+            }));
+        }
+        if config.folder_key.is_empty() {
+            return Err(refusal(
+                "sem_senha_guardada",
+                format!("A senha da pasta compartilhada não está guardada neste computador, e a sincronização por comando não a pede: não há o que sincronizar por comando. Use Sincronizar na janela, ou marque para lembrar a senha em Ajustes ▸ Equipe e sincronização. {NOTHING_SYNCED}"),
+            ));
+        }
+        // The exchange runs on a thread of its own so that the deadline can
+        // end the command whatever the exchange waits for.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let db_for_work = db.clone();
+        std::thread::Builder::new()
+            .name("ponte-sync-comando".into())
+            .spawn(move || {
+                let _ = sender.send(work(&db_for_work));
+            })
+            .map_err(|e| anyhow!("Não foi possível começar a sincronização: {e}. {NOTHING_SYNCED}"))?;
+        match receiver.recv_timeout(deadline) {
+            Ok(result) => result,
+            Err(_) => {
+                ended_by_deadline = true;
+                Err(Refusal {
+                    motivo: "prazo_esgotado",
+                    exit_code: EXIT_DEADLINE,
+                    message: format!(
+                        "A sincronização passou de {} minutos e foi encerrada. O que ela já tinha gravado fica como numa sincronização interrompida (cada etapa grava em transação, e os arquivos da pasta são trocados inteiros); a próxima sincronização continua. Confira a pasta compartilhada e a rede e sincronize de novo, pela janela ou por comando.",
+                        deadline.as_secs().div_ceil(60)
+                    ),
+                }
+                .into())
+            }
+        }
+    })()
+    .map(|mut answer| {
+        answer["library"] = json!(crate::paths::readable(&db).display().to_string());
+        answer["library_notice"] = json!(place.notice);
         answer["output_private"] = json!(output.private);
         answer
     });
     let result = match outcome {
         Ok(answer) => {
             let text = serde_json::to_string(&answer)?;
-            let _ = writeln!(stdout, "{text}");
             match output.write_all(text.as_bytes()) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(anyhow!(
-                    "A sincronização {}, mas o resultado não pôde ser gravado em {}: {error}. O resultado completo está na saída padrão. Pode ter ficado um arquivo incompleto nesse caminho; apague-o antes de reutilizar o nome.",
-                    if answer["synced"] == json!(true) { "FOI feita" } else { "não foi feita" },
-                    output.path
-                )),
+                Ok(()) => {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        json!({"ok": true, "synced": answer["synced"], "saida": output.path})
+                    );
+                    Ok(())
+                }
+                Err(error) => {
+                    // The only copy of the answer of an exchange that was done.
+                    let _ = writeln!(stdout, "{text}");
+                    Err(anyhow!(
+                        "A sincronização {}, mas o resultado não pôde ser gravado em {}: {error}. O resultado completo está na saída padrão. Pode ter ficado um arquivo incompleto nesse caminho; apague-o antes de reutilizar o nome.",
+                        if answer["synced"] == json!(true) { "FOI feita" } else { "não foi feita" },
+                        output.path
+                    ))
+                }
             }
         }
         Err(error) => {
@@ -142,56 +209,68 @@ pub fn execute(
             Err(error)
         }
     };
-    drop(guard);
+    if ended_by_deadline {
+        // The exchange may still be writing: the locks stay with the process,
+        // which ends now (the caller exits), never before it.
+        std::mem::forget(guard);
+    } else {
+        drop(guard);
+    }
     result
 }
 
-fn exchange(data_dir: &Path, guard: &mut Option<single_instance::CommandGuard>) -> Result<Value> {
-    let db = crate::paths::db_path_in(data_dir);
-    ensure!(
-        db.is_file(),
-        "Ainda não há acervo neste computador (abra o Ponte uma vez); não há o que sincronizar."
-    );
-    *guard = Some(match single_instance::acquire_for_command(data_dir) {
-        CommandStart::Ready(held) => held,
-        CommandStart::WindowOpen => bail!("O Ponte está aberto neste computador. {WINDOW_OPEN} Nada foi sincronizado."),
-        CommandStart::CommandRunning => bail!(
-            "Já há uma sincronização por linha de comando em andamento neste computador; tente de novo quando ela terminar. Nada foi sincronizado."
-        ),
-        CommandStart::Unknown(error) => bail!(
-            "Não foi possível confirmar que o Ponte está fechado ({error}). {WINDOW_OPEN} Nada foi sincronizado."
-        ),
-    });
-    // The mode and the password are read without changing anything: a
-    // library that does not synchronise by command is not even opened for
-    // writing.
-    let config = {
-        let version: i64 =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .and_then(|conn| conn.pragma_query_value(None, "user_version", |r| r.get(0)))
-                .map_err(|e| {
-                    anyhow!("Não foi possível ler o acervo: {e}. Nada foi sincronizado.")
-                })?;
-        ensure!(
-            version >= crate::storage::SCHEMA_VERSION,
-            "O acervo é de uma versão mais antiga do Ponte; abra o Ponte uma vez para atualizá-lo antes de sincronizar por comando. Nada foi sincronizado."
-        );
-        Store::open_read_only(&db)?.load_intranet_config()?
-    };
-    if config.mode != IntranetMode::SharedFolder {
-        return Ok(json!({
-            "ok": true,
-            "synced": false,
-            "situacao": "sem_pasta_compartilhada",
-            "motivo": "Este computador não usa pasta compartilhada: não há o que sincronizar por comando. (Conectado a um computador principal, o Ponte envia as alterações sozinho; só neste computador, não há com quem sincronizar.)",
-            "ponte_version": env!("CARGO_PKG_VERSION"),
-        }));
+/// The library, taken from every window (see [`single_instance`]).
+fn take_library(data_dir: &Path, deadline: Duration) -> Result<single_instance::CommandGuard> {
+    match single_instance::acquire_for_command(data_dir, &CommandInfo::now(deadline)) {
+        CommandStart::Ready(held) => Ok(held),
+        CommandStart::WindowOpen => Err(Refusal {
+            motivo: "janela_aberta",
+            exit_code: EXIT_WINDOW_OPEN,
+            message: format!("O Ponte está aberto neste computador. {WINDOW_OPEN} {NOTHING_SYNCED}"),
+        }
+        .into()),
+        CommandStart::CommandRunning => Err(refusal(
+            "comando_em_andamento",
+            format!("Já há uma sincronização por linha de comando em andamento neste computador; tente de novo quando ela terminar. {NOTHING_SYNCED}"),
+        )),
+        CommandStart::Unknown(error) => Err(refusal(
+            "trava_indisponivel",
+            format!("Não foi possível confirmar que o Ponte está fechado ({error}). {WINDOW_OPEN} {NOTHING_SYNCED}"),
+        )),
     }
-    ensure!(
-        !config.folder_key.is_empty(),
-        "A senha da pasta compartilhada não está guardada neste computador, e a sincronização por comando não a pede: não há o que sincronizar por comando. Use Sincronizar na janela, ou marque para lembrar a senha em Ajustes ▸ Equipe e sincronização. Nada foi sincronizado."
-    );
-    let mut store = Store::open_service(&db)?;
+}
+
+/// The configuration, read without writing, from a library in the schema of
+/// this build (the command never migrates: the window does).
+fn read_config(db: &Path) -> Result<crate::intranet::IntranetConfig> {
+    let version: i64 =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| {
+                conn.busy_timeout(Duration::from_secs(5))?;
+                conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            })
+            .map_err(|e| crate::cli_output::friendly(e.into(), NOTHING_SYNCED))?;
+    if version > crate::storage::LIBRARY_SCHEMA {
+        return Err(refusal(
+            "versao_do_acervo",
+            format!("Este acervo foi gravado por uma versão mais nova do Ponte; atualize o Ponte deste computador antes de sincronizar. {NOTHING_SYNCED}"),
+        ));
+    }
+    if version < crate::storage::LIBRARY_SCHEMA {
+        return Err(refusal(
+            "versao_do_acervo",
+            format!("O acervo ainda não foi atualizado para esta versão do Ponte; abra o Ponte uma vez para atualizá-lo antes de sincronizar por comando. {NOTHING_SYNCED}"),
+        ));
+    }
+    Store::open_read_only(db)
+        .and_then(|store| store.load_intranet_config())
+        .map_err(|e| crate::cli_output::friendly(e, NOTHING_SYNCED))
+}
+
+/// The exchange itself, on the library at `db` (already checked).
+fn exchange(db: &Path) -> Result<Value> {
+    let mut store =
+        Store::open_service(db).map_err(|e| crate::cli_output::friendly(e, NOTHING_SYNCED))?;
     let config = store.load_intranet_config()?;
     let key = config.folder_key.clone();
     let reporter = crate::ai::Reporter::silent();
@@ -202,16 +281,24 @@ fn exchange(data_dir: &Path, guard: &mut Option<single_instance::CommandGuard>) 
         Err(error) => {
             let text = error.to_string();
             return Err(match question(&text) {
-                Some(question) => NeedsPerson {
-                    question: question.to_owned(),
+                Some(question) => Refusal {
+                    motivo: "precisa_de_decisao",
+                    exit_code: EXIT_NEEDS_PERSON,
+                    message: format!(
+                        "A sincronização precisa de uma decisão sua; é preciso abrir o Ponte e sincronizar pela janela (Ajustes ▸ Equipe e sincronização). Nada foi substituído. {question}"
+                    ),
                 }
                 .into(),
-                None => error,
+                None => crate::cli_output::friendly(error, NOTHING_SYNCED),
             });
         }
     };
     let mut notes = report.notes.clone();
     notes.extend(replacement_notes);
+    // The exchange is done: what is only counted afterwards never makes it
+    // look failed (`null` when it could not be counted).
+    let conflicts_pending = store.list_sync_conflicts().ok().map(|v| v.len());
+    let outbox_pending = store.list_offline_outbox().ok().map(|v| v.len());
     Ok(json!({
         "ok": true,
         "synced": true,
@@ -229,8 +316,8 @@ fn exchange(data_dir: &Path, guard: &mut Option<single_instance::CommandGuard>) 
         "unreachable": report.unreachable,
         "unwritten": report.unwritten,
         "conflicts_created": report.conflicts,
-        "conflicts_pending": store.list_sync_conflicts()?.len(),
-        "outbox_pending": store.list_offline_outbox()?.len(),
+        "conflicts_pending": conflicts_pending,
+        "outbox_pending": outbox_pending,
         "notes": notes,
         "preserve_failed": report.preserve_failed,
         "unsettled": report.unsettled,
@@ -249,8 +336,11 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     crate::paths::ensure_openable(&resolution.data_dir)?;
     execute(
         &options,
-        &resolution.data_dir,
-        resolution.notice.as_deref(),
+        &Place {
+            data_dir: &resolution.data_dir,
+            home: resolution.home.as_deref(),
+            notice: resolution.notice.as_deref(),
+        },
         &mut std::io::stdout(),
     )
 }
@@ -258,6 +348,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_output::motivo_of;
     use crate::intranet::IntranetConfig;
 
     const KEY: &str = "senha-de-teste-123";
@@ -292,15 +383,20 @@ mod tests {
             .unwrap();
         (dir, data, file)
     }
-    fn run(data: &Path, out: &Path) -> Result<Value> {
-        let options = CliOptions {
+    fn options(out: &Path) -> CliOptions {
+        CliOptions {
             output: out.display().to_string(),
-        };
-        execute(&options, data, None, &mut Vec::new())?;
+        }
+    }
+    fn run(data: &Path, out: &Path) -> Result<Value> {
+        execute(&options(out), &Place::folder(data), &mut Vec::new())?;
         Ok(written(out))
     }
     fn written(out: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap()
+    }
+    fn exit_code(error: &anyhow::Error) -> i32 {
+        error.downcast_ref::<Refusal>().map_or(1, |r| r.exit_code)
     }
 
     #[test]
@@ -338,7 +434,9 @@ mod tests {
     fn the_command_writes_the_folder_and_answers_what_the_screen_shows() {
         let (dir, data, file) = library(KEY);
         let out = dir.path().join("sincronizacao.json");
-        let answer = run(&data, &out).unwrap();
+        let mut stdout = Vec::new();
+        execute(&options(&out), &Place::folder(&data), &mut stdout).unwrap();
+        let answer = written(&out);
         assert_eq!(answer["ok"], json!(true), "{answer}");
         assert_eq!(answer["synced"], json!(true));
         assert_eq!(answer["created"], json!(true));
@@ -359,8 +457,17 @@ mod tests {
             "{answer}"
         );
         assert!(file.exists(), "the folder file was written");
+        // The standard output gets one short line, never the answer.
+        let line: Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
+        assert_eq!(
+            line,
+            json!({"ok": true, "synced": true, "saida": out.display().to_string()})
+        );
         // The locks are given back when the command ends.
-        assert!(!single_instance::command_running(&data));
+        assert!(matches!(
+            single_instance::hold_presence(&data),
+            single_instance::PresenceStart::Held(_)
+        ));
         assert!(matches!(
             single_instance::acquire(&data),
             single_instance::Window::Mine(_)
@@ -373,42 +480,99 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn an_open_window_or_another_command_makes_it_stop_touching_nothing() {
+    fn any_window_or_another_command_makes_it_stop_touching_nothing() {
         let (dir, data, file) = library(KEY);
+        // A window with its lock.
         let window = single_instance::acquire(&data);
+        let presence = single_instance::hold_presence(&data);
         assert!(matches!(window, single_instance::Window::Mine(_)));
         let out = dir.path().join("s.json");
-        let error = run(&data, &out).unwrap_err().to_string();
-        assert!(error.contains(WINDOW_OPEN), "{error}");
+        let error = run(&data, &out).unwrap_err();
+        assert_eq!(motivo_of(&error), "janela_aberta");
+        assert_eq!(exit_code(&error), EXIT_WINDOW_OPEN);
+        assert!(error.to_string().contains(WINDOW_OPEN), "{error}");
+        assert_eq!(written(&out)["motivo"], json!("janela_aberta"));
         assert_eq!(written(&out)["ok"], json!(false));
-        assert!(!file.exists(), "nothing was synchronised");
-        // The window is not taken for a command.
-        assert!(!single_instance::command_running(&data));
         drop(window);
-        // While a command holds the library, a window sees that it is a
-        // command (it waits), and a second command stops.
-        let CommandStart::Ready(held) = single_instance::acquire_for_command(&data) else {
+        // A window that opened without `janela.lock` (an unanswered
+        // hand-over, a lock it could not use): still seen.
+        let out = dir.path().join("s-sem-trava.json");
+        let error = run(&data, &out).unwrap_err();
+        assert_eq!(motivo_of(&error), "janela_aberta", "{error}");
+        drop(presence);
+        assert!(!file.exists(), "nothing was synchronised");
+
+        // While a command holds the library, a window cannot be present
+        // (it waits), reads who the command is, and a second command stops.
+        let info = CommandInfo::now(DEADLINE);
+        let CommandStart::Ready(held) = single_instance::acquire_for_command(&data, &info) else {
             panic!("the library is free");
         };
-        assert!(single_instance::command_running(&data));
+        assert!(matches!(
+            single_instance::hold_presence(&data),
+            single_instance::PresenceStart::Command
+        ));
+        assert_eq!(single_instance::command_info(&data), Some(info.clone()));
+        let message = single_instance::command_message(&data);
+        assert!(
+            message.contains(&format!("taskkill /PID {}", info.pid)),
+            "{message}"
+        );
+        let error = run(&data, &dir.path().join("s2.json")).unwrap_err();
+        assert_eq!(motivo_of(&error), "comando_em_andamento", "{error}");
+        assert!(matches!(
+            single_instance::wait_for_presence(&data, Duration::from_millis(300)),
+            single_instance::PresenceStart::Command
+        ));
+        drop(held);
+        // Released (its own lock last): the window comes in and holds both.
+        assert!(matches!(
+            single_instance::wait_for_presence(&data, Duration::from_millis(300)),
+            single_instance::PresenceStart::Held(_)
+        ));
         assert!(matches!(
             single_instance::acquire(&data),
-            single_instance::Window::Other
+            single_instance::Window::Mine(_)
         ));
-        let error = run(&data, &dir.path().join("s2.json"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Já há uma sincronização"), "{error}");
-        assert!(
-            single_instance::wait_for_command(&data, std::time::Duration::from_millis(300))
-                .is_none()
-        );
-        drop(held);
-        assert!(!single_instance::command_running(&data));
-        assert!(
-            single_instance::wait_for_command(&data, std::time::Duration::from_millis(300))
-                .is_some()
-        );
+        assert!(!file.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_only_looked_at_does_not_refuse_the_command() {
+        // Another process opens the lock for an instant (as a probe does):
+        // the command tries again instead of answering "Ponte aberto".
+        let (dir, data, _file) = library(KEY);
+        let held = single_instance::acquire(&data);
+        assert!(matches!(held, single_instance::Window::Mine(_)));
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(held);
+        });
+        let answer = run(&data, &dir.path().join("s.json")).unwrap();
+        releaser.join().unwrap();
+        assert_eq!(answer["synced"], json!(true));
+    }
+
+    #[test]
+    fn an_exchange_past_the_deadline_is_ended_and_says_so() {
+        let (dir, data, file) = library(KEY);
+        let out = dir.path().join("s.json");
+        let error = execute_within(
+            &options(&out),
+            &Place::folder(&data),
+            Duration::from_millis(200),
+            &mut Vec::new(),
+            |_| {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(json!({"ok": true, "synced": true}))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(motivo_of(&error), "prazo_esgotado");
+        assert_eq!(exit_code(&error), EXIT_DEADLINE);
+        assert!(error.to_string().contains("foi encerrada"), "{error}");
+        assert_eq!(written(&out)["motivo"], json!("prazo_esgotado"));
         assert!(!file.exists());
     }
 
@@ -421,24 +585,48 @@ mod tests {
         let answer = run(&data, &dir.path().join("s.json")).unwrap();
         assert_eq!(answer["ok"], json!(true));
         assert_eq!(answer["synced"], json!(false));
-        assert_eq!(answer["situacao"], json!("sem_pasta_compartilhada"));
+        assert_eq!(answer["motivo"], json!("sem_pasta_compartilhada"));
         // The folder without the password kept here: refused, nothing written.
         let (dir, data, file) = library("");
-        let error = run(&data, &dir.path().join("s.json"))
-            .unwrap_err()
-            .to_string();
+        let error = run(&data, &dir.path().join("s.json")).unwrap_err();
+        assert_eq!(motivo_of(&error), "sem_senha_guardada");
         assert!(
-            error.contains("não há o que sincronizar por comando"),
+            error
+                .to_string()
+                .contains("não há o que sincronizar por comando"),
             "{error}"
         );
         assert!(!file.exists());
         // No library at all: nothing is created.
         let empty = tempfile::tempdir().unwrap();
-        let error = run(&empty.path().join("dados"), &empty.path().join("s.json"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Ainda não há acervo"), "{error}");
+        let error = run(&empty.path().join("dados"), &empty.path().join("s.json")).unwrap_err();
+        assert_eq!(motivo_of(&error), "sem_acervo");
         assert!(!empty.path().join("dados").exists());
+        // The output never goes into the folder of the library.
+        let (_dir, data, _file) = library(KEY);
+        let error = run(&data, &data.join("s.json")).unwrap_err();
+        assert_eq!(motivo_of(&error), "saida_invalida");
+    }
+
+    #[test]
+    fn a_library_not_in_this_schema_is_refused_and_never_migrated() {
+        for (version, expected) in [(21, "abra o Ponte uma vez"), (99, "atualize o Ponte")] {
+            let (dir, data, file) = library(KEY);
+            let db = crate::paths::db_path_in(&data);
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            let error = run(&data, &dir.path().join("s.json")).unwrap_err();
+            assert_eq!(motivo_of(&error), "versao_do_acervo");
+            assert!(error.to_string().contains(expected), "{error}");
+            let now: i64 = rusqlite::Connection::open(&db)
+                .unwrap()
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(now, version, "not migrated");
+            assert!(!file.exists());
+        }
     }
 
     #[test]
@@ -461,14 +649,15 @@ mod tests {
         let before = std::fs::read(&file).unwrap();
         let out = dir.path().join("segunda.json");
         let error = run(&other, &out).unwrap_err();
-        assert!(error.downcast_ref::<NeedsPerson>().is_some(), "{error:#}");
+        assert_eq!(motivo_of(&error), "precisa_de_decisao", "{error:#}");
+        assert_eq!(exit_code(&error), EXIT_NEEDS_PERSON);
         let text = error.to_string();
         assert!(
             text.contains("abrir o Ponte") && text.contains("Nada foi substituído"),
             "{text}"
         );
         assert!(!text.contains("[confirmar-"), "{text}");
-        assert_eq!(written(&out)["ok"], json!(false));
+        assert_eq!(written(&out)["motivo"], json!("precisa_de_decisao"));
         assert_eq!(
             std::fs::read(&file).unwrap(),
             before,

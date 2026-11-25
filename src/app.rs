@@ -556,41 +556,41 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     let alone = crate::shots::active();
     #[cfg(not(feature = "shots"))]
     let alone = false;
+    // Every window says it is there, with or without `janela.lock`: a
+    // command that does the window's work (`--sync`) never runs beside it.
+    // While such a command runs, this window waits for it, and says which
+    // process it is and how to end it when it takes too long.
+    let _presence = match crate::single_instance::hold_presence(&data_dir) {
+        crate::single_instance::PresenceStart::Held(presence) => Some(presence),
+        crate::single_instance::PresenceStart::Command => {
+            match crate::single_instance::wait_for_presence(
+                &data_dir,
+                crate::single_instance::COMMAND_WAIT,
+            ) {
+                crate::single_instance::PresenceStart::Held(presence) => Some(presence),
+                crate::single_instance::PresenceStart::Command => {
+                    anyhow::bail!(crate::single_instance::command_message(&data_dir))
+                }
+                crate::single_instance::PresenceStart::Unknown => None,
+            }
+        }
+        crate::single_instance::PresenceStart::Unknown => None,
+    };
     let window = if alone {
         None
     } else {
-        let request = match initial_document {
-            Some(id) => crate::single_instance::Request::Document(id),
-            None if open_templates => crate::single_instance::Request::Templates,
-            None => crate::single_instance::Request::Focus,
-        };
         match crate::single_instance::acquire(&data_dir) {
             crate::single_instance::Window::Mine(guard) => Some(guard),
             crate::single_instance::Window::Other => {
-                // `--sync` holds the library in the window's place and
-                // answers no request: this window waits for it to end rather
-                // than open beside it, and says so when it takes too long.
-                let after_command = if crate::single_instance::command_running(&data_dir) {
-                    let guard = crate::single_instance::wait_for_command(
-                        &data_dir,
-                        crate::single_instance::COMMAND_WAIT,
-                    );
-                    if guard.is_none() && crate::single_instance::command_running(&data_dir) {
-                        anyhow::bail!("O Ponte está sincronizando pela linha de comando (--sync) e ainda não terminou. Abra o Ponte de novo daqui a pouco.");
-                    }
-                    guard
-                } else {
-                    None
+                let request = match initial_document {
+                    Some(id) => crate::single_instance::Request::Document(id),
+                    None if open_templates => crate::single_instance::Request::Templates,
+                    None => crate::single_instance::Request::Focus,
                 };
-                match after_command {
-                    Some(guard) => Some(guard),
-                    None => {
-                        if crate::single_instance::hand_over(&data_dir, request) {
-                            return Ok(());
-                        }
-                        None
-                    }
+                if crate::single_instance::hand_over(&data_dir, request) {
+                    return Ok(());
                 }
+                None
             }
             crate::single_instance::Window::Unknown => None,
         }

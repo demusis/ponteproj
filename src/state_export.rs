@@ -29,6 +29,9 @@ pub const USAGE: &str = "--export-state [--pedido UUID | --documento NUMERO | --
 /// Version of the shape of the answer.
 pub const FORMAT: u32 = 1;
 
+/// What the answer says when it holds a record not exchanged yet.
+pub const PROVISIONAL_NOTICE: &str = "Há registro ainda não sincronizado (provisional): o número dele e o uid da triagem automática (uid_provisional) mudam na próxima sincronização. Rode --sync e exporte de novo antes de usar esses valores.";
+
 /// What the output file says about itself.
 pub const CLEAR_TEXT_NOTICE: &str = "Este arquivo traz conteúdo do acervo em claro (sem a proteção do acervo): quem o tiver pode lê-lo. Apague-o quando não precisar mais dele.";
 
@@ -135,61 +138,69 @@ pub fn parse_cli(args: &[String]) -> Result<CliOptions> {
     })
 }
 
-/// A busy library in words, not as `database is locked`.
-fn friendly(error: anyhow::Error) -> anyhow::Error {
-    let busy = error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(failure, _))
-                if matches!(
-                    failure.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                )
-        )
-    });
-    if busy {
-        anyhow!("O acervo está ocupado (o Ponte provavelmente está gravando). Tente de novo em alguns segundos; nada foi alterado.")
-    } else {
-        error
-    }
-}
+/// What `--export-state` says when nothing could be read.
+const NOTHING_READ: &str = "Nada foi alterado no acervo.";
 
-/// The command: creates the `--saida` file (before the library is opened),
-/// reads the library at `db` without writing, prints the answer to
-/// `stdout` and writes it to the file. On failure the file gets
-/// `{"ok":false,"erro":"..."}` and the error is returned. `notice` is why
-/// the library in use is not the one chosen for this computer, when that
-/// happened.
-pub fn execute(
-    options: &CliOptions,
-    db: &Path,
-    notice: Option<&str>,
-    stdout: &mut dyn Write,
-) -> Result<()> {
-    let mut output = crate::cli_output::create(&options.output, "Nada foi lido do acervo.")?;
+pub use crate::cli_output::Place;
+
+/// The command: creates the `--saida` file (before the library is opened,
+/// never in a folder of the Ponte), reads the library without writing and
+/// writes the answer to the file; the standard output gets one line that
+/// says where it went and how much it holds (never the content). On failure
+/// the file gets `{"ok":false,"motivo":"...","erro":"..."}` and the error is
+/// returned.
+pub fn execute(options: &CliOptions, place: &Place, stdout: &mut dyn Write) -> Result<()> {
+    let mut output = crate::cli_output::create(&options.output, &place.refused(), NOTHING_READ)?;
+    let db = crate::paths::db_path_in(place.data_dir);
     let outcome = (|| -> Result<Value> {
-        ensure!(
-            db.is_file(),
-            "Ainda não há acervo neste computador (abra o Ponte uma vez); não há o que exportar."
-        );
-        let store = Store::open_read_only(db).map_err(friendly)?;
-        let mut answer = export(&store, options).map_err(friendly)?;
-        answer["library"] = json!(crate::paths::readable(db).display().to_string());
-        answer["library_notice"] = json!(notice);
+        if !db.is_file() {
+            return Err(crate::cli_output::refusal(
+                "sem_acervo",
+                "Ainda não há acervo neste computador (abra o Ponte uma vez); não há o que exportar.",
+            ));
+        }
+        check_schema(&db)?;
+        let store =
+            Store::open_read_only(&db).map_err(|e| crate::cli_output::friendly(e, NOTHING_READ))?;
+        let mut answer =
+            export(&store, options).map_err(|e| crate::cli_output::friendly(e, NOTHING_READ))?;
+        answer["library"] = json!(crate::paths::readable(&db).display().to_string());
+        answer["library_notice"] = json!(place.notice);
         answer["output_private"] = json!(output.private);
         Ok(answer)
     })();
     match outcome {
         Ok(answer) => {
             let text = serde_json::to_string(&answer)?;
-            // A console that is not there (the release build) is no failure.
-            let _ = writeln!(stdout, "{text}");
             if let Err(error) = output.write_all(text.as_bytes()) {
                 bail!(
-                    "O estado não pôde ser gravado em {}: {error}. Nada foi alterado no acervo. Pode ter ficado um arquivo incompleto nesse caminho; apague-o antes de reutilizar o nome.",
+                    "O estado não pôde ser gravado em {}: {error}. {NOTHING_READ} Pode ter ficado um arquivo incompleto nesse caminho; apague-o antes de reutilizar o nome.",
                     output.path
                 );
             }
+            let tasks = answer["documents"]
+                .as_array()
+                .map(|d| {
+                    d.iter()
+                        .map(|d| d["tasks"].as_array().map_or(0, Vec::len))
+                        .sum::<usize>()
+                })
+                .unwrap_or(0)
+                + answer["tasks_without_document"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+            // A console that is not there (the release build) is no failure.
+            let _ = writeln!(
+                stdout,
+                "{}",
+                json!({
+                    "ok": true,
+                    "saida": output.path,
+                    "documents": answer["documents"].as_array().map_or(0, Vec::len),
+                    "tasks": tasks,
+                    "problems": answer["problems"].as_array().map_or(0, Vec::len),
+                })
+            );
             Ok(())
         }
         Err(error) => {
@@ -199,16 +210,44 @@ pub fn execute(
     }
 }
 
+/// A library this build reads as it is: schema 21 (left there by an
+/// update that could not be done yet) or 22. Older: the window updates it;
+/// newer: this Ponte must be updated.
+fn check_schema(db: &Path) -> Result<()> {
+    let version: i64 =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| {
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            })
+            .map_err(|e| crate::cli_output::friendly(e.into(), NOTHING_READ))?;
+    if version > crate::storage::LIBRARY_SCHEMA {
+        return Err(crate::cli_output::refusal(
+            "versao_do_acervo",
+            format!("Este acervo foi gravado por uma versão mais nova do Ponte; atualize o Ponte deste computador antes de exportar. {NOTHING_READ}"),
+        ));
+    }
+    if version < crate::storage::SCHEMA_VERSION {
+        return Err(crate::cli_output::refusal(
+            "versao_do_acervo",
+            format!("O acervo é de uma versão anterior do Ponte; abra o Ponte uma vez para atualizá-lo antes de exportar. {NOTHING_READ}"),
+        ));
+    }
+    Ok(())
+}
+
 /// `ponteproj.exe --export-state ...` (the arguments after the command).
 pub fn run_cli(args: &[String]) -> Result<()> {
     let options = parse_cli(args)?;
     let resolution = crate::paths::resolution()?;
     crate::paths::ensure_openable(&resolution.data_dir)?;
-    let db = crate::paths::db_path_in(&resolution.data_dir);
     execute(
         &options,
-        &db,
-        resolution.notice.as_deref(),
+        &Place {
+            data_dir: &resolution.data_dir,
+            home: resolution.home.as_deref(),
+            notice: resolution.notice.as_deref(),
+        },
         &mut std::io::stdout(),
     )
 }
@@ -226,16 +265,48 @@ pub fn export(store: &Store, options: &CliOptions) -> Result<Value> {
         .conn
         .execute_batch("BEGIN DEFERRED")
         .context("Não foi possível começar a leitura do acervo.")?;
-    let answer = Reader::new(store, options.with_text).and_then(|r| r.answer(&options.filter));
+    let answer = Reader::new(store, options).and_then(|r| r.answer(&options.filter));
     // A read transaction: ending it writes nothing.
     let _ = store.conn.execute_batch("COMMIT");
     answer
+}
+
+/// Whether the `ident` of the records stays what it is now across the next
+/// exchanges: the library has identities (schema 22) and they are the ones
+/// the team shares. A shared folder shares them once it holds the file of
+/// format 9 at the level of this build (in format 8, and in the exchange
+/// that moves the folder to 9, they are drawn again); a computer connected
+/// to a main computer, once it has exchanged with it. The digests never
+/// depend on it.
+fn idents_stable(store: &Store) -> Result<bool> {
+    let version: i64 = store
+        .conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version < crate::storage::LIBRARY_SCHEMA || !crate::idents::has_idents(&store.conn)? {
+        return Ok(false);
+    }
+    let config = store.load_intranet_config()?;
+    Ok(match config.mode {
+        crate::intranet::IntranetMode::Local | crate::intranet::IntranetMode::Host => true,
+        crate::intranet::IntranetMode::Client => config.synced_revision > 0,
+        crate::intranet::IntranetMode::SharedFolder => {
+            config.synced_level >= crate::sharedfolder::LEVEL
+        }
+    })
 }
 
 /// A task row as stored, before it is shaped.
 struct TaskRow {
     task: Task,
     trashed: bool,
+}
+
+/// What the record of a task is, for the digest and the answer.
+struct RecordKey {
+    /// The record's reference on every device ([`content_digest::record_reference`]).
+    reference: Option<String>,
+    /// Its creation's request id.
+    creation: Option<String>,
 }
 
 struct Reader<'a> {
@@ -247,12 +318,17 @@ struct Reader<'a> {
     uid_rows: HashMap<String, usize>,
     trashed_tasks: BTreeSet<i64>,
     trashed_documents: BTreeSet<i64>,
+    /// Records whose creation still waits in this computer's queue.
+    provisional: BTreeSet<i64>,
     category_names: BTreeMap<String, String>,
     project_names: BTreeMap<String, String>,
+    records: std::cell::RefCell<HashMap<i64, std::rc::Rc<RecordKey>>>,
+    /// Rows that could not be read, said in words (they are left out).
+    problems: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a> Reader<'a> {
-    fn new(store: &'a Store, with_text: bool) -> Result<Self> {
+    fn new(store: &'a Store, options: &CliOptions) -> Result<Self> {
         let rows: Vec<(i64, String)> = store
             .conn
             .prepare("SELECT id,uid FROM tasks")?
@@ -280,11 +356,12 @@ impl<'a> Reader<'a> {
         }
         Ok(Self {
             store,
-            with_text,
+            with_text: options.with_text,
             uids: rows.into_iter().collect(),
             uid_rows,
             trashed_tasks,
             trashed_documents,
+            provisional: store.provisional_documents()?,
             category_names: store
                 .list_categories()?
                 .into_iter()
@@ -295,11 +372,15 @@ impl<'a> Reader<'a> {
                 .into_iter()
                 .map(|p| (p.uid, p.name))
                 .collect(),
+            records: Default::default(),
+            problems: Default::default(),
         })
     }
 
     fn answer(&self, filter: &Filter) -> Result<Value> {
         let mut project = Value::Null;
+        // Under --projeto, only the project's tasks are answered.
+        let mut only_project: Option<String> = None;
         let (documents, loose): (Vec<i64>, Vec<TaskRow>) = match filter {
             Filter::All => (
                 self.store.document_ids()?,
@@ -340,12 +421,13 @@ impl<'a> Reader<'a> {
                     "status": found.status,
                     "version": self.store.project_version(&found.uid)?,
                 });
+                only_project = Some(found.uid);
                 (documents, loose)
             }
         };
         let mut shaped = Vec::with_capacity(documents.len());
         for id in documents {
-            if let Some(document) = self.document(id)? {
+            if let Some(document) = self.document(id, only_project.as_deref())? {
                 shaped.push(document);
             }
         }
@@ -353,40 +435,55 @@ impl<'a> Reader<'a> {
             .iter()
             .map(|row| self.task(row))
             .collect::<Result<_>>()?;
+        let any_provisional = shaped.iter().any(|d| d["provisional"] == json!(true));
         let mode = self.store.load_intranet_config()?.mode;
         Ok(json!({
             "ok": true,
             "format": FORMAT,
+            "digest_version": content_digest::VERSION,
             "content_in_clear": true,
             "aviso": CLEAR_TEXT_NOTICE,
+            "aviso_provisorio": any_provisional.then_some(PROVISIONAL_NOTICE),
             "ponte_version": env!("CARGO_PKG_VERSION"),
             "generated_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "filter": filter_json(filter),
             "with_text": self.with_text,
             "ids_provisional": mode != crate::intranet::IntranetMode::Local,
+            "idents_stable": idents_stable(self.store)?,
             "project": project,
             "documents": shaped,
             "tasks_without_document": loose,
+            "problems": *self.problems.borrow(),
         }))
     }
 
     /// The tasks of the rows `condition` selects (an SQL condition over
     /// `tasks`, with `params`), in the order they were created, as the
     /// screens read them: categories and project that no longer exist are
-    /// not shown.
+    /// not shown. A row that cannot be read is left out and named in
+    /// `problems`.
     fn task_rows(&self, condition: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<TaskRow>> {
-        let rows: Vec<(i64, Option<i64>, Vec<u8>)> = self
+        let rows: Vec<(i64, Option<i64>, String, Vec<u8>)> = self
             .store
             .conn
             .prepare(&format!(
-                "SELECT id,document_id,payload FROM tasks WHERE {condition} ORDER BY id"
+                "SELECT id,document_id,uid,payload FROM tasks WHERE {condition} ORDER BY id"
             ))?
-            .query_map(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut out = Vec::with_capacity(rows.len());
-        for (id, document_id, blob) in rows {
-            let mut task: Task = serde_json::from_slice(&crate::protection::unseal(&blob)?)
-                .context("O conteúdo de uma tarefa está danificado ou em formato incompatível.")?;
+        for (id, document_id, uid, blob) in rows {
+            let decoded = crate::protection::unseal(&blob)
+                .and_then(|plain| Ok(serde_json::from_slice::<Task>(&plain)?));
+            let mut task = match decoded {
+                Ok(task) => task,
+                Err(error) => {
+                    self.problems.borrow_mut().push(format!(
+                        "A tarefa de uid {uid} não pôde ser lida e ficou de fora ({error})."
+                    ));
+                    continue;
+                }
+            };
             task.id = id;
             task.document_id = document_id;
             task.categories = self.store.known_categories_of(&task.categories)?;
@@ -398,34 +495,84 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    /// The identity of a document as a task's content names it: its F3
-    /// identity, or its row number in a library left at schema 21 (which
-    /// has none).
-    fn document_reference(&self, id: i64) -> Result<String> {
-        Ok(crate::idents::ident_of(&self.store.conn, "document", id)?
-            .unwrap_or_else(|| format!("row:{id}")))
+    /// The creation of the record `id` and its reference on every device.
+    /// The creation is the request of its earliest version (by the moment it
+    /// was captured, which travels with the version; the request id breaks a
+    /// tie), never a row number.
+    fn record_key(&self, id: i64) -> Result<std::rc::Rc<RecordKey>> {
+        if let Some(found) = self.records.borrow().get(&id) {
+            return Ok(found.clone());
+        }
+        let rows: Vec<(String, Vec<u8>)> = self
+            .store
+            .conn
+            .prepare("SELECT r.request_id,c.payload FROM requests r JOIN captures c ON c.id=r.capture_id WHERE r.document_id=?1")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut versions = Vec::new();
+        for (request, blob) in rows {
+            let Ok(capture) = crate::protection::unseal(&blob)
+                .and_then(|plain| Ok(serde_json::from_slice::<Capture>(&plain)?))
+            else {
+                continue;
+            };
+            let at = chrono::DateTime::parse_from_rfc3339(&capture.captured_at).ok();
+            // Unreadable moments count as the latest.
+            versions.push((at.is_none(), at, request));
+        }
+        versions.sort();
+        let creation = versions.into_iter().next().map(|(_, _, r)| r);
+        let latest: Option<Vec<u8>> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT c.payload FROM documents d JOIN captures c ON c.id=d.latest_capture_id AND c.document_id=d.id WHERE d.id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let reference = latest
+            .and_then(|blob| crate::protection::unseal(&blob).ok())
+            .and_then(|plain| serde_json::from_slice::<Capture>(&plain).ok())
+            .and_then(|capture| content_digest::record_reference(&capture, creation.as_deref()));
+        let key = std::rc::Rc::new(RecordKey {
+            reference,
+            creation,
+        });
+        self.records.borrow_mut().insert(id, key.clone());
+        Ok(key)
     }
 
-    fn uid_of(&self, id: i64) -> String {
-        self.uids
-            .get(&id)
-            .filter(|uid| !uid.is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("row:{id}"))
+    fn uid_of(&self, id: i64) -> Option<String> {
+        self.uids.get(&id).filter(|uid| !uid.is_empty()).cloned()
     }
 
     fn task(&self, row: &TaskRow) -> Result<Value> {
         let task = &row.task;
-        let document = task
-            .document_id
-            .map(|id| self.document_reference(id))
-            .transpose()?;
+        let document = task.document_id.map(|id| self.record_key(id)).transpose()?;
         let uid_of = |id: i64| self.uid_of(id);
         let name_of = |names: &BTreeMap<String, String>, uid: &str| {
             names.get(uid).cloned().unwrap_or_default()
         };
+        // A record that nothing stable names gives no digest (never one
+        // built on a row number).
+        let digest = match &document {
+            Some(key) => key
+                .reference
+                .as_deref()
+                .and_then(|r| content_digest::task_sha256(task, Some(r), &uid_of)),
+            None => content_digest::task_sha256(task, None, &uid_of),
+        };
+        // The automatic triage of a record whose creation still waits in the
+        // queue is made again where the creation is replayed: its uid here
+        // does not survive the next exchange.
+        let uid_provisional = task.action == "triar"
+            && task
+                .document_id
+                .is_some_and(|d| self.provisional.contains(&d));
         Ok(json!({
             "uid": task.uid,
+            "uid_provisional": uid_provisional,
             "title": task.title,
             "action": task.action,
             "status": task.status,
@@ -434,6 +581,9 @@ impl<'a> Reader<'a> {
             "scheduled_start": task.scheduled_start,
             "scheduled_end": task.scheduled_end,
             "estimate_minutes": task.estimate_minutes,
+            "reminder_offsets_minutes": task.reminder_offsets_minutes,
+            "reminder_date": task.reminder_date,
+            "due_source": task.due_source,
             "assignee": task.assignee,
             "project": name_of(&self.project_names, &task.project_uid),
             "project_uid": task.project_uid,
@@ -442,19 +592,22 @@ impl<'a> Reader<'a> {
             "checklist": task.checklist,
             "notes": task.notes,
             "outcome": task.outcome,
-            "parent_uid": task.parent_task_id.map(uid_of),
+            "proposal_id": task.proposal_id,
+            "document_reference": document.as_ref().and_then(|k| k.reference.clone()),
+            "parent_uid": task.parent_task_id.map(&uid_of),
             "dependencies": task.dependencies.iter().map(|id| uid_of(*id)).collect::<Vec<_>>(),
             "version": self.store.item_version("task", task.id)?.version,
             "completed_at": task.completed_at,
             "state": state(row.trashed),
             "uid_repeated": self.uid_rows.get(&task.uid).copied().unwrap_or(0) > 1,
-            "content_sha256": content_digest::task_sha256(task, document.as_deref(), &uid_of),
+            "content_sha256": digest,
         }))
     }
 
-    /// The document `id` with its tasks; `None` when it has no version (a
-    /// row left without content).
-    fn document(&self, id: i64) -> Result<Option<Value>> {
+    /// The document `id` with its tasks (only those of `project`, when
+    /// given); `None` when it has no version (a row left without content) or
+    /// cannot be read (named in `problems`).
+    fn document(&self, id: i64, project: Option<&str>) -> Result<Option<Value>> {
         let blob: Option<Vec<u8>> = self
             .store
             .conn
@@ -467,27 +620,31 @@ impl<'a> Reader<'a> {
         let Some(blob) = blob else {
             return Ok(None);
         };
-        let capture: Capture = serde_json::from_slice(&crate::protection::unseal(&blob)?)
-            .context("O conteúdo de um documento está danificado ou em formato incompatível.")?;
-        let request: Option<String> = self
-            .store
-            .conn
-            .query_row(
-                "SELECT request_id FROM requests WHERE document_id=?1 ORDER BY capture_id,request_id LIMIT 1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let capture: Capture = match crate::protection::unseal(&blob)
+            .and_then(|plain| Ok(serde_json::from_slice::<Capture>(&plain)?))
+        {
+            Ok(capture) => capture,
+            Err(error) => {
+                self.problems.borrow_mut().push(format!(
+                    "Um documento (número local {id}) não pôde ser lido e ficou de fora, com as tarefas dele ({error})."
+                ));
+                return Ok(None);
+            }
+        };
+        let key = self.record_key(id)?;
         let tasks: Vec<Value> = self
             .task_rows("document_id=?1", &[&id])?
             .iter()
+            .filter(|row| project.is_none_or(|p| row.task.project_uid == p))
             .map(|row| self.task(row))
             .collect::<Result<_>>()?;
         let meta = |key: &str| capture.metadata.get(key).cloned().unwrap_or_default();
         let manual = capture.is_manual();
         let mut out = json!({
             "number": capture.document_number,
-            "request_id": request,
+            "provisional": self.provisional.contains(&id),
+            "request_id": key.creation,
+            "reference": key.reference,
             "ident": crate::idents::ident_of(&self.store.conn, "document", id)?,
             "title": capture.title,
             "type": if manual { meta("manual_kind") } else { String::new() },
@@ -619,7 +776,7 @@ mod tests {
     /// A library with the example plan applied: its record and two tasks.
     fn library() -> (tempfile::TempDir, std::path::PathBuf, Store) {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("acervo.sqlite3");
+        let db = dir.path().join("dados").join("acervo.sqlite3");
         let mut store = Store::open(&db).unwrap();
         let plan: crate::plan_import::Plan = serde_json::from_str(FIXTURE).unwrap();
         store.import_plan(&plan, false).unwrap();
@@ -834,7 +991,7 @@ mod tests {
     fn the_export_never_writes_to_the_library_and_the_text_comes_only_when_asked() {
         let (dir, db, store) = library();
         drop(store);
-        let wal = dir.path().join("acervo.sqlite3-wal");
+        let wal = db.with_file_name("acervo.sqlite3-wal");
         let before = (file_hash(&db), file_hash(&wal));
         let out = dir.path().join("estado.json");
         let options = CliOptions {
@@ -843,7 +1000,7 @@ mod tests {
             output: out.display().to_string(),
         };
         let mut stdout = Vec::new();
-        execute(&options, &db, None, &mut stdout).unwrap();
+        execute(&options, &Place::folder(db.parent().unwrap()), &mut stdout).unwrap();
         // The file of the library is byte for byte the same; SQLite may
         // leave its (empty) log beside a library that had none, which
         // carries nothing.
@@ -854,10 +1011,13 @@ mod tests {
             "the log of the library is not written"
         );
         let answer: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        // The standard output says where the answer went, never what it holds.
+        let line: Value = serde_json::from_slice(stdout.trim_ascii()).unwrap();
         assert_eq!(
-            answer,
-            serde_json::from_slice::<Value>(stdout.trim_ascii()).unwrap()
+            line,
+            json!({"ok": true, "saida": out.display().to_string(), "documents": 1, "tasks": 3, "problems": 0})
         );
+        assert!(!String::from_utf8_lossy(&stdout).contains("Verificar os dados"));
         assert_eq!(answer["output_private"], json!(true));
         assert_eq!(answer["documents"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -866,10 +1026,27 @@ mod tests {
         );
         assert_eq!(answer["library_notice"], Value::Null);
         // The same file is never overwritten.
-        let error = execute(&options, &db, None, &mut Vec::new())
-            .unwrap_err()
-            .to_string();
+        let error = execute(
+            &options,
+            &Place::folder(db.parent().unwrap()),
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("já existe"), "{error}");
+        // Never in the folder of the library.
+        let inside = CliOptions {
+            output: db.with_file_name("estado.json").display().to_string(),
+            ..options.clone()
+        };
+        let error = execute(
+            &inside,
+            &Place::folder(db.parent().unwrap()),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(crate::cli_output::motivo_of(&error), "saida_invalida");
+        assert!(!db.with_file_name("estado.json").exists());
         assert_eq!(
             serde_json::from_slice::<Value>(&std::fs::read(&out).unwrap()).unwrap(),
             answer
@@ -879,10 +1056,10 @@ mod tests {
     #[test]
     fn with_the_window_open_the_export_reads_its_last_save_and_writes_nothing() {
         // The writer stays open, as the window does: what it saved is in the log.
-        let (dir, db, mut store) = library();
+        let (_dir, db, mut store) = library();
         let id = store.list_documents("").unwrap()[0].id;
         store.save_note(id, "Nota salva pela janela").unwrap();
-        let wal = dir.path().join("acervo.sqlite3-wal");
+        let wal = db.with_file_name("acervo.sqlite3-wal");
         let before = (file_hash(&db), file_hash(&wal));
         assert!(before.1.as_ref().is_some_and(|w| !w.is_empty()));
         let answer = read(&db, Filter::All);
@@ -906,8 +1083,9 @@ mod tests {
             with_text: false,
             output: out.display().to_string(),
         };
-        let db = dir.path().join("acervo.sqlite3");
-        let error = execute(&options, &db, None, &mut Vec::new())
+        let data = dir.path().join("dados");
+        let db = data.join("acervo.sqlite3");
+        let error = execute(&options, &Place::folder(&data), &mut Vec::new())
             .unwrap_err()
             .to_string();
         assert!(error.contains("Ainda não há acervo"), "{error}");
@@ -959,6 +1137,15 @@ mod tests {
         assert_eq!(by_project["project"]["uid"], json!(project.uid));
         assert_eq!(by_project["project"]["name"], json!("Fornecedor Ábaco"));
         assert_eq!(by_project["documents"].as_array().unwrap().len(), 1);
+        // Only the project's tasks, not the other tasks of its record.
+        assert_eq!(
+            by_project["documents"][0]["tasks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "{by_project}"
+        );
         assert_eq!(
             plan_task(&by_project, 0)["project"],
             json!("Fornecedor Ábaco")
@@ -1017,5 +1204,173 @@ mod tests {
             .all(|t| t["state"] == json!("trashed")));
         // Out of the Lixeira only: the whole library leaves it out.
         assert_eq!(read(&db, Filter::All)["documents"], json!([]));
+    }
+
+    // ---- across devices -------------------------------------------------------
+
+    const KEY: &str = "senha-de-teste-123";
+
+    fn folder_library(dir: &Path, name: &str, file: &Path) -> (std::path::PathBuf, Store) {
+        let db = dir.join(name).join("acervo.sqlite3");
+        let mut store = Store::open(&db).unwrap();
+        store
+            .save_intranet_config(&crate::intranet::IntranetConfig {
+                mode: crate::intranet::IntranetMode::SharedFolder,
+                member_name: name.into(),
+                folder_files: vec![file.display().to_string()],
+                folder_key: KEY.into(),
+                ..crate::intranet::IntranetConfig::default()
+            })
+            .unwrap();
+        (db, store)
+    }
+    fn sync(store: &mut Store) {
+        let cfg = store.load_intranet_config().unwrap();
+        store
+            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .unwrap();
+    }
+    /// The plan's tasks by uid: (uid_provisional, content_sha256).
+    fn plan_digests(answer: &Value) -> Vec<(String, Value)> {
+        (0..2)
+            .map(|i| {
+                let task = plan_task(answer, i);
+                (
+                    task["uid"].as_str().unwrap().to_owned(),
+                    task["content_sha256"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The digests and the record's reference are the same on both
+    /// computers and before and after every exchange, in format 8, across
+    /// the promotion to format 9 and in format 9; `idents_stable` says when
+    /// the `ident` may still change.
+    fn across_devices(promote: bool) {
+        crate::idents::hooks::PROMOTION.with(|c| c.set(promote));
+        let dir = tempfile::tempdir().unwrap();
+        let drive = dir.path().join("Drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        let file = drive.join("ponte-sync.ponte");
+        let (db_a, mut a) = folder_library(dir.path(), "a", &file);
+        let plan: crate::plan_import::Plan = serde_json::from_str(FIXTURE).unwrap();
+        a.import_plan(&plan, false).unwrap();
+        let before = read(&db_a, Filter::Request(REQUEST.into()));
+        let record = before["documents"][0].clone();
+        assert_eq!(record["provisional"], json!(true), "{record}");
+        assert_eq!(before["idents_stable"], json!(false));
+        assert!(before["aviso_provisorio"].is_string());
+        let triage = record["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["action"] == json!("triar"))
+            .unwrap()
+            .clone();
+        assert_eq!(triage["uid_provisional"], json!(true));
+        assert_eq!(plan_task(&before, 0)["uid_provisional"], json!(false));
+        let digests = plan_digests(&before);
+        assert!(digests.iter().all(|(_, d)| d.is_string()));
+        let reference = record["reference"].clone();
+        assert_eq!(reference, json!(format!("pedido:{REQUEST}")));
+
+        sync(&mut a);
+        let (db_b, mut b) = folder_library(dir.path(), "b", &file);
+        sync(&mut b);
+        sync(&mut a);
+        sync(&mut b);
+        for (who, db) in [("a", &db_a), ("b", &db_b)] {
+            let now = read(db, Filter::Request(REQUEST.into()));
+            let record_now = &now["documents"][0];
+            assert_eq!(plan_digests(&now), digests, "{who}, promote {promote}");
+            assert_eq!(record_now["reference"], reference, "{who}");
+            assert_eq!(record_now["request_id"], json!(REQUEST), "{who}");
+            assert_eq!(
+                record_now["content_sha256"], record["content_sha256"],
+                "{who}"
+            );
+            assert_eq!(record_now["provisional"], json!(false), "{who}");
+            assert!(record_now["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["uid_provisional"] == json!(false)));
+            assert_eq!(now["aviso_provisorio"], Value::Null);
+            assert_eq!(
+                now["idents_stable"],
+                json!(promote),
+                "{who}, promote {promote}"
+            );
+        }
+        if promote {
+            // In format 9 the identity is the same on both computers.
+            let ident = |db: &Path| {
+                read(db, Filter::Request(REQUEST.into()))["documents"][0]["ident"].clone()
+            };
+            assert_eq!(ident(&db_a), ident(&db_b));
+        }
+        crate::idents::hooks::PROMOTION.with(|c| c.set(false));
+    }
+
+    #[test]
+    fn digests_and_references_hold_across_devices_in_format_8() {
+        across_devices(false);
+    }
+
+    #[test]
+    fn digests_and_references_hold_across_the_promotion_and_in_format_9() {
+        across_devices(true);
+    }
+
+    #[test]
+    fn an_unreadable_row_is_left_out_and_named() {
+        let (_dir, db, mut store) = library();
+        let id = store
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.uid == crate::plan_import::uid(REQUEST, 1))
+            .unwrap()
+            .id;
+        store
+            .trash_item(Target {
+                kind: Kind::Task,
+                id,
+            })
+            .unwrap();
+        // Damaged in the Lixeira (the guard of the Lixeira set aside for it).
+        store
+            .conn
+            .execute_batch(&format!(
+                "DROP TRIGGER ponte_item_active_tasks; UPDATE tasks SET payload=x'00' WHERE id={id};"
+            ))
+            .unwrap();
+        crate::storage::restore_task_write_guards(&store.conn).unwrap();
+        drop(store);
+        let answer = read(&db, Filter::All);
+        let tasks = answer["documents"][0]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2, "the damaged task is left out");
+        let problems = answer["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0]
+            .as_str()
+            .unwrap()
+            .contains(&crate::plan_import::uid(REQUEST, 1)));
+    }
+
+    #[test]
+    fn a_library_left_at_schema_21_says_its_identities_are_not_stable() {
+        let (_dir, db, store) = library();
+        assert_eq!(read(&db, Filter::All)["idents_stable"], json!(true));
+        drop(store);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .pragma_update(None, "user_version", 21)
+            .unwrap();
+        let answer = read(&db, Filter::All);
+        assert_eq!(answer["idents_stable"], json!(false));
+        // The digests do not depend on it.
+        assert!(answer["documents"][0]["tasks"][0]["content_sha256"].is_string());
     }
 }

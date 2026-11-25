@@ -62,6 +62,10 @@ fn export_state_answers_in_the_output_file_and_refuses_unknown_options() {
     assert_eq!(answer["documents"][0]["title"], "Reunião com o fornecedor");
     assert_eq!(answer["documents"][0]["text"], "Pauta e encaminhamentos.");
     assert_eq!(answer["documents"][0]["type"], "reuniao");
+    // The standard output has a summary, never the content.
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("\"documents\":1"), "{stdout}");
+    assert!(!stdout.contains("Pauta"), "{stdout}");
 
     let refused = dir.path().join("recusado.json");
     let run = ponte(
@@ -93,7 +97,7 @@ fn sync_without_a_shared_folder_says_there_is_nothing_to_sync() {
     let answer = json_of(&out);
     assert_eq!(answer["ok"], true);
     assert_eq!(answer["synced"], false);
-    assert_eq!(answer["situacao"], "sem_pasta_compartilhada");
+    assert_eq!(answer["motivo"], "sem_pasta_compartilhada");
 }
 
 #[test]
@@ -105,4 +109,36 @@ fn help_names_both_commands() {
         text.contains("--export-state") && text.contains("--sync --saida"),
         "{text}"
     );
+}
+
+#[test]
+fn sync_beside_an_open_window_exits_with_its_own_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = library(dir.path());
+    let drive = dir.path().join("Drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    let mut store = Store::open(&data.join("acervo.sqlite3")).unwrap();
+    store
+        .save_intranet_config(&ponteproj::intranet::IntranetConfig {
+            mode: ponteproj::intranet::IntranetMode::SharedFolder,
+            member_name: "Casa".into(),
+            folder_files: vec![drive.join("ponte-sync.ponte").display().to_string()],
+            folder_key: "senha-de-teste-123".into(),
+            ..ponteproj::intranet::IntranetConfig::default()
+        })
+        .unwrap();
+    drop(store);
+    // A window that holds no `janela.lock`, only its presence.
+    let presence = ponteproj::single_instance::hold_presence(&data);
+    assert!(matches!(
+        presence,
+        ponteproj::single_instance::PresenceStart::Held(_)
+    ));
+    let out = dir.path().join("s.json");
+    let run = ponte(&data, &["--sync", "--saida", out.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(6));
+    let answer = json_of(&out);
+    assert_eq!(answer["motivo"], "janela_aberta");
+    assert!(!drive.join("ponte-sync.ponte").exists());
+    drop(presence);
 }

@@ -12,7 +12,92 @@
 use anyhow::{anyhow, ensure, Result};
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// A refusal with a reason a script can read (`motivo`) and an exit code of
+/// its own; every other failure is `motivo: "erro"` and exit code 1.
+#[derive(Debug)]
+pub struct Refusal {
+    pub motivo: &'static str,
+    pub exit_code: i32,
+    pub message: String,
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Refusal {}
+
+/// A refusal ending in exit code 1.
+pub fn refusal(motivo: &'static str, message: impl Into<String>) -> anyhow::Error {
+    Refusal {
+        motivo,
+        exit_code: 1,
+        message: message.into(),
+    }
+    .into()
+}
+
+/// The `motivo` of an error (see [`Refusal`]).
+pub fn motivo_of(error: &anyhow::Error) -> &'static str {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Refusal>())
+        .map_or("erro", |r| r.motivo)
+}
+
+/// A busy library (the window is writing) in words, not as `database is
+/// locked`; `nothing_done` says what was not done.
+pub fn friendly(error: anyhow::Error, nothing_done: &str) -> anyhow::Error {
+    let busy = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    });
+    if busy {
+        refusal(
+            "acervo_ocupado",
+            format!("O acervo está ocupado (o Ponte provavelmente está gravando). Tente de novo em alguns segundos. {nothing_done}"),
+        )
+    } else {
+        error
+    }
+}
+
+/// Where the library is, as the command line found it.
+#[derive(Clone, Copy, Debug)]
+pub struct Place<'a> {
+    /// The folder of the library.
+    pub data_dir: &'a Path,
+    /// The main folder (where the pointer lives), when the pointer is used.
+    pub home: Option<&'a Path>,
+    /// Why the library in use is not the one chosen for this computer.
+    pub notice: Option<&'a str>,
+}
+
+impl<'a> Place<'a> {
+    /// A library folder alone (no pointer, no notice).
+    pub fn folder(data_dir: &'a Path) -> Self {
+        Self {
+            data_dir,
+            home: None,
+            notice: None,
+        }
+    }
+
+    /// The folders the `--saida` file may not be in.
+    pub fn refused(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.data_dir.to_path_buf()];
+        out.extend(self.home.map(Path::to_path_buf));
+        out
+    }
+}
 
 /// The output file, created and (when possible) closed to other accounts.
 pub struct Output {
@@ -22,9 +107,18 @@ pub struct Output {
     pub private: bool,
 }
 
-/// Creates the NEW file `path`. `nothing_done` ends the refusal ("Nada foi
-/// lido.", "Nada foi sincronizado.").
-pub fn create(path: &str, nothing_done: &str) -> Result<Output> {
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Creates the NEW file `path`, never in one of the folders `refused` (the
+/// folder of the library and the main folder: what is there belongs to the
+/// Ponte). `nothing_done` ends the refusal ("Nada foi lido.", "Nada foi
+/// sincronizado.").
+pub fn create(path: &str, refused: &[PathBuf], nothing_done: &str) -> Result<Output> {
     let target = Path::new(path);
     let folder = target
         .parent()
@@ -35,15 +129,27 @@ pub fn create(path: &str, nothing_done: &str) -> Result<Output> {
         "A pasta do arquivo de saída ({}) não existe. {nothing_done}",
         folder.display()
     );
+    if refused.iter().any(|place| same_folder(folder, place)) {
+        return Err(refusal(
+            "saida_invalida",
+            format!(
+                "O arquivo de saída não pode ficar na pasta do acervo nem na pasta principal do Ponte ({}): o que está ali é do Ponte. Informe um arquivo em outra pasta. {nothing_done}",
+                folder.display()
+            ),
+        ));
+    }
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
-                anyhow!(
-                    "O arquivo de saída {} já existe; informe um arquivo novo (ele nunca é sobrescrito). {nothing_done}",
-                    target.display()
+                refusal(
+                    "saida_invalida",
+                    format!(
+                        "O arquivo de saída {} já existe; informe um arquivo novo (ele nunca é sobrescrito). {nothing_done}",
+                        target.display()
+                    ),
                 )
             } else {
                 anyhow!(
@@ -67,10 +173,14 @@ impl Output {
         self.file.sync_all()
     }
 
-    /// The refusal `{"ok":false,"erro":"..."}`, best effort: the error
-    /// itself is what the caller gets.
+    /// The refusal `{"ok":false,"motivo":"...","erro":"..."}`, best effort:
+    /// the error itself is what the caller gets.
     pub fn write_error(&mut self, error: &anyhow::Error) {
-        let report = serde_json::json!({"ok": false, "erro": format!("{error:#}")});
+        let report = serde_json::json!({
+            "ok": false,
+            "motivo": motivo_of(error),
+            "erro": format!("{error:#}"),
+        });
         let _ = self.write_all(report.to_string().as_bytes());
     }
 }
@@ -164,23 +274,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("saida.json");
         let path = path.to_str().unwrap();
-        let mut out = create(path, "Nada foi lido.").unwrap();
+        let mut out = create(path, &[], "Nada foi lido.").unwrap();
         assert!(out.private, "the file is closed to other accounts");
         out.write_all(b"{\"ok\":true}").unwrap();
         drop(out);
         // The owner still reads it.
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"ok\":true}");
-        let again = create(path, "Nada foi lido.").err().unwrap().to_string();
+        let again = create(path, &[], "Nada foi lido.")
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
             again.contains("já existe") && again.ends_with("Nada foi lido."),
             "{again}"
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"ok\":true}");
         let missing = dir.path().join("nao-existe").join("saida.json");
-        let error = create(missing.to_str().unwrap(), "Nada foi sincronizado.")
+        let error = create(missing.to_str().unwrap(), &[], "Nada foi sincronizado.")
             .err()
             .unwrap()
             .to_string();
         assert!(error.contains("não existe"), "{error}");
+    }
+
+    #[test]
+    fn the_output_never_goes_into_the_folders_of_the_ponte() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("dados");
+        std::fs::create_dir_all(&data).unwrap();
+        let wal = data.join("acervo.sqlite3-wal");
+        let error = create(
+            wal.to_str().unwrap(),
+            &[data.clone(), dir.path().join("principal")],
+            "Nada foi lido.",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(motivo_of(&error), "saida_invalida");
+        assert!(error.to_string().contains("pasta do acervo"), "{error}");
+        assert!(!wal.exists(), "nothing is created there");
+        // A spelling of the same folder through `..` is the same folder.
+        let around = data.join("..").join("dados").join("x.json");
+        assert!(create(around.to_str().unwrap(), std::slice::from_ref(&data), "").is_err());
+        assert!(create(dir.path().join("x.json").to_str().unwrap(), &[data], "").is_ok());
     }
 }

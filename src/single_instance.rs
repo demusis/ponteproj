@@ -85,28 +85,167 @@ pub fn acquire(data_dir: &Path) -> Window {
     }
 }
 
-/// Held by a command that does the window's work without a window
-/// (`--sync`), beside `janela.lock`.
+/// Opened, shared, by every window for as long as it lives, whether or not
+/// it got `janela.lock` (a window that opened after an unanswered hand-over,
+/// one whose lock could not be used, the pictures of the screens). A
+/// command that does the window's work (`--sync`) opens it without sharing:
+/// it cannot while any window lives, and no window can while it runs.
+const PRESENCE_FILE: &str = "janelas.lock";
+/// Held by such a command, beside the other two; it carries who the command
+/// is (process, start, deadline), which a window can read while it runs.
 const COMMAND_LOCK: &str = "comando-sincronizar.lock";
 /// How long a window that starts while such a command runs waits for it
 /// before saying so and leaving.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(30);
+/// A lock found busy is tried again this many times, this far apart, before
+/// the answer is given: another process may only be looking at it.
+const BUSY_TRIES: u32 = 4;
+const BUSY_PAUSE: Duration = Duration::from_millis(100);
 
-/// A command holds the library in the window's place: `janela.lock` (so no
-/// window opens on it) and `comando-sincronizar.lock` (so a window that
-/// finds `janela.lock` taken knows it is a command, which does not answer
-/// requests, and waits instead of opening beside it). The system releases
-/// both when the process ends, however it ends.
+const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
+
+fn open_sharing(path: &Path, share: u32) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(share);
+    }
+    #[cfg(not(windows))]
+    let _ = share;
+    options.open(path)
+}
+
+/// ERROR_SHARING_VIOLATION: the file is open in another process in a way
+/// that excludes this opening.
+fn taken(error: &std::io::Error) -> bool {
+    cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+/// A window's share of `janelas.lock`, released with the process.
+pub struct Presence {
+    _file: File,
+}
+
+/// What a window found when it asked to be present.
+pub enum PresenceStart {
+    Held(Presence),
+    /// A command (`--sync`) holds the library in the window's place.
+    Command,
+    /// The file could not be used (permissions, a locked folder).
+    Unknown,
+}
+
+/// The window's share of `janelas.lock` (many windows hold it together).
+pub fn hold_presence(data_dir: &Path) -> PresenceStart {
+    match open_sharing(
+        &data_dir.join(PRESENCE_FILE),
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    ) {
+        Ok(file) => PresenceStart::Held(Presence { _file: file }),
+        Err(error) if taken(&error) => PresenceStart::Command,
+        Err(_) => PresenceStart::Unknown,
+    }
+}
+
+/// [`hold_presence`] again and again while a command runs, up to `limit`.
+pub fn wait_for_presence(data_dir: &Path, limit: Duration) -> PresenceStart {
+    let started = Instant::now();
+    loop {
+        match hold_presence(data_dir) {
+            PresenceStart::Command if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(200))
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Who the running command is, as it wrote itself in its lock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandInfo {
+    pub pid: u32,
+    /// RFC 3339, local time.
+    pub started_at: String,
+    /// When it ends by itself at the latest (RFC 3339, local time).
+    pub deadline: String,
+}
+
+impl CommandInfo {
+    /// This process, started now, ending by itself within `limit`.
+    pub fn now(limit: Duration) -> Self {
+        let now = chrono::Local::now();
+        let end = now + chrono::Duration::from_std(limit).unwrap_or_default();
+        Self {
+            pid: std::process::id(),
+            started_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            deadline: end.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        }
+    }
+
+    fn encode(&self) -> String {
+        format!(
+            "pid={}\ninicio={}\nprazo={}\n",
+            self.pid, self.started_at, self.deadline
+        )
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let mut info = Self::default();
+        for line in text.lines() {
+            match line.split_once('=')? {
+                ("pid", value) => info.pid = value.trim().parse().ok()?,
+                ("inicio", value) => info.started_at = value.trim().to_owned(),
+                ("prazo", value) => info.deadline = value.trim().to_owned(),
+                _ => {}
+            }
+        }
+        (info.pid != 0).then_some(info)
+    }
+}
+
+/// What the running command wrote of itself (`None` when nothing runs or
+/// nothing could be read).
+pub fn command_info(data_dir: &Path) -> Option<CommandInfo> {
+    CommandInfo::decode(&std::fs::read_to_string(data_dir.join(COMMAND_LOCK)).ok()?)
+}
+
+/// What a window says when a command still holds the library after
+/// [`COMMAND_WAIT`]: which process it is and how to end it.
+pub fn command_message(data_dir: &Path) -> String {
+    let clock = |at: &str| {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_else(|_| at.to_owned())
+    };
+    match command_info(data_dir) {
+        Some(info) => format!(
+            "O Ponte está sincronizando pela linha de comando (ponteproj.exe --sync, processo {pid}, desde {start}) e ainda não terminou; ele termina sozinho até {end}. Abra o Ponte de novo depois disso. Para encerrá-lo antes, finalize no Gerenciador de Tarefas o ponteproj.exe de PID {pid} (aba Detalhes) ou rode: taskkill /PID {pid}",
+            pid = info.pid,
+            start = clock(&info.started_at),
+            end = clock(&info.deadline),
+        ),
+        None => "O Ponte está sincronizando pela linha de comando (ponteproj.exe --sync) e ainda não terminou. Abra o Ponte de novo daqui a pouco; para encerrá-lo antes, finalize o ponteproj.exe no Gerenciador de Tarefas.".to_owned(),
+    }
+}
+
+/// A command holds the library in the window's place: `janela.lock`,
+/// `janelas.lock` (no window lives, none can start) and its own lock. The
+/// fields are released in this order, its own lock last, so that a window
+/// never finds the window's locks taken and the command gone.
 pub struct CommandGuard {
-    _command: File,
     _window: File,
+    _presence: File,
+    _command: File,
 }
 
 /// What a command found when it asked for the library.
 pub enum CommandStart {
     /// No window and no other command: the command holds the library.
     Ready(CommandGuard),
-    /// A window of this library is open.
+    /// A window of this library is open (with or without `janela.lock`).
     WindowOpen,
     /// Another command holds it.
     CommandRunning,
@@ -115,50 +254,53 @@ pub enum CommandStart {
     Unknown(String),
 }
 
-/// Takes the command lock, then the window lock (a window that takes its
-/// lock in between makes this command stop, never both run).
-pub fn acquire_for_command(data_dir: &Path) -> CommandStart {
-    let busy = |error: &std::io::Error| cfg!(windows) && error.raw_os_error() == Some(32);
-    let command = match open_exclusive(&data_dir.join(COMMAND_LOCK)) {
+/// Takes the command's own lock (and writes `info` in it), then
+/// `janelas.lock` and `janela.lock` without sharing. A lock found taken is
+/// tried again a few times before the answer.
+pub fn acquire_for_command(data_dir: &Path, info: &CommandInfo) -> CommandStart {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match try_command(data_dir, info) {
+            CommandStart::WindowOpen | CommandStart::CommandRunning if tries < BUSY_TRIES => {
+                std::thread::sleep(BUSY_PAUSE)
+            }
+            other => return other,
+        }
+    }
+}
+
+fn try_command(data_dir: &Path, info: &CommandInfo) -> CommandStart {
+    // Readable by a window (which names the process), never by a second
+    // command (which opens it to write).
+    let mut command = match open_sharing(&data_dir.join(COMMAND_LOCK), FILE_SHARE_READ) {
         Ok(file) => file,
-        Err(error) if busy(&error) => return CommandStart::CommandRunning,
+        Err(error) if taken(&error) => return CommandStart::CommandRunning,
+        Err(error) => return CommandStart::Unknown(error.to_string()),
+    };
+    {
+        use std::io::Write;
+        if let Err(error) = command
+            .set_len(0)
+            .and_then(|_| command.write_all(info.encode().as_bytes()))
+            .and_then(|_| command.flush())
+        {
+            return CommandStart::Unknown(error.to_string());
+        }
+    }
+    let presence = match open_exclusive(&data_dir.join(PRESENCE_FILE)) {
+        Ok(file) => file,
+        Err(error) if taken(&error) => return CommandStart::WindowOpen,
         Err(error) => return CommandStart::Unknown(error.to_string()),
     };
     match open_exclusive(&data_dir.join(LOCK_FILE)) {
         Ok(window) => CommandStart::Ready(CommandGuard {
-            _command: command,
             _window: window,
+            _presence: presence,
+            _command: command,
         }),
-        Err(error) if busy(&error) => CommandStart::WindowOpen,
+        Err(error) if taken(&error) => CommandStart::WindowOpen,
         Err(error) => CommandStart::Unknown(error.to_string()),
-    }
-}
-
-/// Whether a command holds the library in the window's place now.
-pub fn command_running(data_dir: &Path) -> bool {
-    match open_exclusive(&data_dir.join(COMMAND_LOCK)) {
-        Ok(_) => false,
-        Err(error) => cfg!(windows) && error.raw_os_error() == Some(32),
-    }
-}
-
-/// A window that found the library held by a command: waits up to `limit`
-/// for the command to end and then takes the window lock. `None` when the
-/// command still runs (or a window took the library meanwhile).
-pub fn wait_for_command(data_dir: &Path, limit: Duration) -> Option<Guard> {
-    let started = Instant::now();
-    loop {
-        if let Window::Mine(guard) = acquire(data_dir) {
-            return Some(guard);
-        }
-        if started.elapsed() >= limit || !command_running(data_dir) {
-            // A window holds it now: the caller hands its request over.
-            return match acquire(data_dir) {
-                Window::Mine(guard) => Some(guard),
-                _ => None,
-            };
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

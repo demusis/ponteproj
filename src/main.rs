@@ -10,7 +10,7 @@ fn main() {
         if std::env::args().len() == 1
             || matches!(
                 std::env::args().nth(1).as_deref(),
-                Some("--open-document" | "--restaurar-copia")
+                Some("--open-document" | "--restaurar-copia" | "--templates")
             )
         {
             // The whole chain: the step that failed and what to do are in
@@ -29,11 +29,8 @@ fn main() {
             .is_some()
         {
             ponteproj::plan_import::EXIT_APPLIED_MANUAL_STEPS
-        } else if err
-            .downcast_ref::<ponteproj::cli_sync::NeedsPerson>()
-            .is_some()
-        {
-            ponteproj::cli_sync::EXIT_NEEDS_PERSON
+        } else if let Some(refusal) = err.downcast_ref::<ponteproj::cli_output::Refusal>() {
+            refusal.exit_code
         } else {
             1
         };
