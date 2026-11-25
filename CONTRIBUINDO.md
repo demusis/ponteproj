@@ -127,7 +127,11 @@ Uma linha por módulo de `src/`, a partir do comentário de abertura de cada arq
 | `doc_picker.rs` | Escolher um documento do acervo por busca |
 | `reminders.rs` | Aviso diário de prazos e avisos de cada tarefa |
 | `windows_ui.rs` | Seletor de arquivos e verificação do registro do host (Win32) |
-| `single_instance.rs` | Uma janela por acervo: o segundo início entrega o pedido à janela aberta |
+| `single_instance.rs` | Uma janela por acervo: o segundo início entrega o pedido à janela aberta; `--sync` segura o lugar da janela enquanto roda |
+| `state_export.rs` | `--export-state`: registros e tarefas com identidade, versão e resumo do conteúdo, só leitura |
+| `cli_sync.rs` | `--sync`: a troca com a pasta compartilhada sem a janela |
+| `cli_output.rs` | O arquivo `--saida` de `--export-state` e `--sync`: novo e só da conta que executa |
+| `content_digest.rs` | Conteúdo comparável (o de `edit_check`, entre processos) de registro e tarefa e o SHA-256 dele |
 | `help_ui.rs` | O ícone ⓘ de ajuda |
 | `theme.rs` | Cores, fontes, tamanhos, espaçamentos e ícones, num lugar só |
 | `widgets.rs` | Peças de que toda tela é feita: botões, cartões, abas, etiquetas, aviso flutuante |
@@ -266,6 +270,8 @@ ponteproj.exe --templates                      # abre a janela na área Modelos
 ponteproj.exe --import-json .\tests\fixtures\capture.json   # importa uma captura em JSON
 ponteproj.exe --list "treinamento"             # lista documentos (JSON) que casam com o termo
 ponteproj.exe --import-plan plano.json         # cria um registro e tarefas a partir de um JSON (--dry-run simula; --saida ARQ grava o resultado)
+ponteproj.exe --export-state --pedido UUID --saida estado.json   # registros e tarefas com identidade, versão e resumo do conteúdo (só lê o acervo)
+ponteproj.exe --sync --saida sincronizacao.json   # troca com a pasta compartilhada sem a janela (senha guardada; recusado com o Ponte aberto)
 ponteproj.exe --import-templates modelos.json  # traz instruções, modelos (rascunho; --publicar publica) e exemplos (sempre "não conferido")
 ponteproj.exe --export-templates modelos.json  # grava modelos e instruções num JSON versionado (--com-exemplos inclui os exemplos)
 ponteproj.exe --serve 0.0.0.0:7878             # computador principal sem janela (imprime a chave)
@@ -341,6 +347,57 @@ $p.ExitCode; Get-Content resultado.json -Raw -Encoding UTF8
 ```
 
 Para gravar o plano com PowerShell 5, prefira `[System.IO.File]::WriteAllText($caminho, $texto)` ou `Set-Content -Encoding utf8` (o `>` grava UTF-16, que também é aceito).
+
+### Ler o estado (`--export-state`)
+
+```powershell
+ponteproj.exe --export-state [--pedido UUID | --documento NUMERO | --projeto NOME | --busca TERMO] [--com-texto] --saida estado.json
+```
+
+Só leitura: abre o acervo com uma conexão SQLite somente leitura (`Store::open_read_only`: sem migração e sem nenhuma etapa que grave; um acervo de esquema anterior ao 21 é recusado com o pedido de abrir o Ponte uma vez) e lê tudo numa só transação de leitura, de modo que a resposta é um momento só do acervo mesmo com a janela gravando. Funciona com o Ponte aberto. O arquivo do acervo não muda; o SQLite pode deixar ao lado dele o seu registro (`-wal`) vazio, que não carrega nada.
+
+- Filtros (no máximo um): `--pedido` (o `request_id` de um `--import-plan`: o registro que ele criou, por `requests`, e os documentos das tarefas cujo `uid` deriva dele, o que acha também um plano sobre documento existente; uma tarefa do plano sem documento vem em `tasks_without_document`), `--documento` (o número, sem diferenciar maiúsculas e espaços, ou um número que o registro teve neste computador antes de a sincronização o renumerar), `--projeto` (nome, sem diferenciar acentos e maiúsculas, ou uid; arquivados também) e `--busca` (a mesma busca da janela). Sem filtro: todos os documentos fora da Lixeira e as tarefas sem documento. `--pedido`, `--documento` e `--projeto` trazem também o que está na Lixeira, com `state: "trashed"`.
+- `--com-texto` inclui o texto de cada registro; sem ele sai só `text_sha256`.
+- Opção desconhecida, opção repetida, dois filtros, valor ausente e `--pedido` que não é UUID são recusados, com a opção na mensagem, antes de qualquer arquivo ser criado.
+- `--saida` é obrigatório e, como no `--import-plan`, só aceita um arquivo **novo**, criado antes de o acervo ser aberto; no Windows ele recebe, logo ao ser criado, uma lista de acesso só com a conta que executa o comando (`output_private` diz se deu certo). O mesmo JSON sai na saída padrão. Erro: `{"ok":false,"erro":"..."}` no arquivo e código 1.
+
+```json
+{"ok":true,"format":1,"content_in_clear":true,"aviso":"Este arquivo traz conteúdo do acervo em claro…",
+ "ponte_version":"0.52.0","generated_at":"2026-11-25T13:00:00Z","filter":{"kind":"request","value":"47f3…"},
+ "with_text":false,"ids_provisional":true,"project":null,"library":"C:\\…\\acervo.sqlite3","library_notice":null,"output_private":true,
+ "documents":[{"number":"MANUAL-2026/0008","request_id":"47f3…","ident":"9c1e… (32 hex)","title":"…","type":"reuniao",
+   "type_label":"Reunião ou despacho verbal","manual":true,"version":3,"state":"present",
+   "text_sha256":"…","content_sha256":"…",
+   "tasks":[{"uid":"e297…","title":"…","action":"examinar","status":"pendente","priority":"alta","due_date":"",
+     "scheduled_start":"","scheduled_end":"","estimate_minutes":0,"assignee":"","project":"","project_uid":"",
+     "categories":[],"category_uids":[],"checklist":[[true,"…"],[false,"…"]],"notes":"…","outcome":"",
+     "parent_uid":null,"dependencies":[],"version":2,"completed_at":null,"state":"present",
+     "uid_repeated":false,"content_sha256":"…"}]}],
+ "tasks_without_document":[]}
+```
+
+`ident` é a identidade estável do registro (a da F3, em `item_ident`; `null` num acervo deixado no esquema 21) e `uid` a da tarefa: são elas, e não o número, que endereçam um item, porque o número muda na sincronização. `request_id` do documento é o do pedido que o criou (o do plano, num registro criado por `--import-plan`). `version` é a versão do item (`item_versions`). `content_sha256` é o SHA-256 do **conteúdo comparável** (`src/content_digest.rs`, ao lado de `edit_check`): o do registro são o tipo, o título, a origem, a data e o texto (o que o formulário edita; número, momento da captura e quem registrou ficam de fora); o da tarefa são todos os campos menos os carimbos (`edit_check::STAMPS`) e a hora de conclusão enquanto ela continua concluída (como `same_task_read`), com o documento pela identidade e a tarefa-mãe e as dependências pelo `uid`, nunca por número local. Assim, uma versão maior com o mesmo `content_sha256` é só a versão que andou (uma reaplicação, uma cascata); outro resumo é uma mudança depois da leitura. `uid_repeated` marca um `uid` que está em mais de uma linha. `ids_provisional` é `true` em modo de equipe. `project` traz o projeto (`uid`, `name`, `status`, `version`) quando o filtro é `--projeto`.
+
+### Sincronizar por comando (`--sync`)
+
+```powershell
+ponteproj.exe --sync --saida sincronizacao.json
+```
+
+Faz a troca com a pasta compartilhada que **Sincronizar agora** faz (`Store::sync_with_folders`), sem a janela, para o celular receber o que um script postou.
+
+- Só no modo pasta compartilhada, com a senha guardada neste computador. Nos outros modos responde `{"ok":true,"synced":false,"situacao":"sem_pasta_compartilhada",…}` (código 0) e não grava nada. Com a pasta compartilhada mas sem a senha guardada, recusa (código 1): não há o que sincronizar por comando, porque ele não pede nada.
+- **Nunca com a janela aberta.** Antes de abrir o acervo, o comando pega o `comando-sincronizar.lock` e, em seguida, o `janela.lock` da janela única (`single_instance::acquire_for_command`), e os mantém até terminar; o sistema os solta quando o processo acaba, de qualquer jeito. Com o Ponte aberto, responde "O Ponte está aberto neste computador. Feche o Ponte ou use Sincronizar na janela." e não toca em nada; com outro `--sync` em andamento, também para. Um Ponte aberto **durante** o comando encontra o `janela.lock` ocupado, vê pelo `comando-sincronizar.lock` que é o comando (que não atende pedidos de janela) e espera até 30 s que ele termine, em vez de abrir uma janela ao lado; se ainda não terminou, diz isso e não abre.
+- Lê o modo e a senha por uma conexão somente leitura; um acervo de esquema anterior ao 21 é recusado (abra o Ponte uma vez para atualizá-lo).
+- **Nunca substitui o acervo** (`allow_replace = false`). Se a troca pedir uma decisão da pessoa (entrar numa pasta tendo documentos próprios, cópia de segurança que não é boa), o comando para sem substituir nada, diz que é preciso abrir o Ponte e sincronizar pela janela, e sai com o código **5**.
+- A resposta traz o resumo da tela (`summary`) e o que está por trás dele: `written_to` (pastas gravadas), `unreachable` (fora de alcance), `unwritten` (não regravadas), `conflicts_created` (cartões de **Edições em conflito** criados por esta troca) e `conflicts_pending` (todos os que esperam decisão), `notes` (entre elas as cópias guardadas à parte, com o caminho), `preserve_failed`, `unsettled`, `renumbered` (registros que mudaram de número), `pushed`, `merged_foreign`, `imported_new`, `imported_changed`, `revision`, `outbox_pending`, `promotion_wait` e `promoted`.
+- `--saida` funciona como no `--export-state` (arquivo novo, criado antes de tocar o acervo, só para a conta que executa). Se a troca foi feita e o arquivo não pôde ser gravado, a mensagem diz que a sincronização FOI feita e o JSON está na saída padrão.
+
+| Código | `--export-state` | `--sync` |
+|---|---|---|
+| 0 | Estado gravado | Troca feita, ou nada a sincronizar por comando (`synced: false`) |
+| 1 | Falha (opção, acervo ausente ou ocupado, `--saida` que já existe) | Falha, sem nada substituído (Ponte aberto, senha não guardada, pasta ou senha recusada) |
+| 5 | — | A troca precisa de uma decisão da pessoa: abra o Ponte |
 
 `--restaurar-copia ARQUIVO` não abre o acervo em uso (funciona quando ele já não abre): faz o mesmo que **Ajustes ▸ Cópia de segurança ▸ Restaurar cópia…** (veja a seção 3), imprime a pasta montada e abre a janela nela; uma recusa (cópia de outra conta do Windows ou danificada, de um Ponte mais novo, arquivo que não é cópia do acervo, cópia portátil ou arquivo de sincronização) sai com 1, mostra a mensagem também numa caixa de diálogo no binário `release`, e não deixa pasta nenhuma. Ele segue o ponteiro só para saber onde fica a pasta principal. `--copia-antes-de-atualizar` copia o acervo **em uso** (o do ponteiro), com a mesma saída, os mesmos códigos e os mesmos nomes de sempre.
 
