@@ -85,6 +85,83 @@ pub fn acquire(data_dir: &Path) -> Window {
     }
 }
 
+/// Held by a command that does the window's work without a window
+/// (`--sync`), beside `janela.lock`.
+const COMMAND_LOCK: &str = "comando-sincronizar.lock";
+/// How long a window that starts while such a command runs waits for it
+/// before saying so and leaving.
+pub const COMMAND_WAIT: Duration = Duration::from_secs(30);
+
+/// A command holds the library in the window's place: `janela.lock` (so no
+/// window opens on it) and `comando-sincronizar.lock` (so a window that
+/// finds `janela.lock` taken knows it is a command, which does not answer
+/// requests, and waits instead of opening beside it). The system releases
+/// both when the process ends, however it ends.
+pub struct CommandGuard {
+    _command: File,
+    _window: File,
+}
+
+/// What a command found when it asked for the library.
+pub enum CommandStart {
+    /// No window and no other command: the command holds the library.
+    Ready(CommandGuard),
+    /// A window of this library is open.
+    WindowOpen,
+    /// Another command holds it.
+    CommandRunning,
+    /// The locks could not be used (permissions, a locked folder): nobody
+    /// can tell whether a window is open.
+    Unknown(String),
+}
+
+/// Takes the command lock, then the window lock (a window that takes its
+/// lock in between makes this command stop, never both run).
+pub fn acquire_for_command(data_dir: &Path) -> CommandStart {
+    let busy = |error: &std::io::Error| cfg!(windows) && error.raw_os_error() == Some(32);
+    let command = match open_exclusive(&data_dir.join(COMMAND_LOCK)) {
+        Ok(file) => file,
+        Err(error) if busy(&error) => return CommandStart::CommandRunning,
+        Err(error) => return CommandStart::Unknown(error.to_string()),
+    };
+    match open_exclusive(&data_dir.join(LOCK_FILE)) {
+        Ok(window) => CommandStart::Ready(CommandGuard {
+            _command: command,
+            _window: window,
+        }),
+        Err(error) if busy(&error) => CommandStart::WindowOpen,
+        Err(error) => CommandStart::Unknown(error.to_string()),
+    }
+}
+
+/// Whether a command holds the library in the window's place now.
+pub fn command_running(data_dir: &Path) -> bool {
+    match open_exclusive(&data_dir.join(COMMAND_LOCK)) {
+        Ok(_) => false,
+        Err(error) => cfg!(windows) && error.raw_os_error() == Some(32),
+    }
+}
+
+/// A window that found the library held by a command: waits up to `limit`
+/// for the command to end and then takes the window lock. `None` when the
+/// command still runs (or a window took the library meanwhile).
+pub fn wait_for_command(data_dir: &Path, limit: Duration) -> Option<Guard> {
+    let started = Instant::now();
+    loop {
+        if let Window::Mine(guard) = acquire(data_dir) {
+            return Some(guard);
+        }
+        if started.elapsed() >= limit || !command_running(data_dir) {
+            // A window holds it now: the caller hands its request over.
+            return match acquire(data_dir) {
+                Window::Mine(guard) => Some(guard),
+                _ => None,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn request_path(data_dir: &Path) -> PathBuf {
     data_dir.join(REQUEST_FILE)
 }

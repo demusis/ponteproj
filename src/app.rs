@@ -559,18 +559,38 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     let window = if alone {
         None
     } else {
+        let request = match initial_document {
+            Some(id) => crate::single_instance::Request::Document(id),
+            None if open_templates => crate::single_instance::Request::Templates,
+            None => crate::single_instance::Request::Focus,
+        };
         match crate::single_instance::acquire(&data_dir) {
             crate::single_instance::Window::Mine(guard) => Some(guard),
             crate::single_instance::Window::Other => {
-                let request = match initial_document {
-                    Some(id) => crate::single_instance::Request::Document(id),
-                    None if open_templates => crate::single_instance::Request::Templates,
-                    None => crate::single_instance::Request::Focus,
+                // `--sync` holds the library in the window's place and
+                // answers no request: this window waits for it to end rather
+                // than open beside it, and says so when it takes too long.
+                let after_command = if crate::single_instance::command_running(&data_dir) {
+                    let guard = crate::single_instance::wait_for_command(
+                        &data_dir,
+                        crate::single_instance::COMMAND_WAIT,
+                    );
+                    if guard.is_none() && crate::single_instance::command_running(&data_dir) {
+                        anyhow::bail!("O Ponte está sincronizando pela linha de comando (--sync) e ainda não terminou. Abra o Ponte de novo daqui a pouco.");
+                    }
+                    guard
+                } else {
+                    None
                 };
-                if crate::single_instance::hand_over(&data_dir, request) {
-                    return Ok(());
+                match after_command {
+                    Some(guard) => Some(guard),
+                    None => {
+                        if crate::single_instance::hand_over(&data_dir, request) {
+                            return Ok(());
+                        }
+                        None
+                    }
                 }
-                None
             }
             crate::single_instance::Window::Unknown => None,
         }

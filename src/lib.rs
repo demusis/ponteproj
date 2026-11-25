@@ -15,6 +15,15 @@ pub mod attachments;
 /// The automatic copy of the day and "Fazer cópia agora", with their retention.
 pub mod auto_backup;
 pub mod chatgpt;
+/// The `--saida` file of `--export-state` and `--sync`: new, and only for this account.
+#[cfg(feature = "desktop")]
+pub mod cli_output;
+/// `--sync`: the exchange with the shared folders without the window.
+#[cfg(feature = "desktop")]
+pub mod cli_sync;
+/// The comparable content of a record and of a task, and its SHA-256.
+#[cfg(feature = "desktop")]
+pub mod content_digest;
 /// Deterministic checks of a draft (Conferência da minuta).
 pub mod draft_check;
 /// What a form read and what is saved now: a version number alone never
@@ -61,6 +70,9 @@ pub mod recovery;
 pub mod renumber;
 pub mod risk;
 pub mod sharedfolder;
+/// `--export-state`: the records and tasks of the library as JSON, read only.
+#[cfg(feature = "desktop")]
+pub mod state_export;
 pub mod storage;
 pub mod suggestion;
 #[cfg(feature = "desktop")]
