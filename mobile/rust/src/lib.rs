@@ -926,17 +926,49 @@ fn get_task(store: &Store, id: i64) -> Result<Value> {
         .map(|(done, text)| json!({"done": done, "text": text}))
         .collect::<Vec<_>>());
     value["version"] = json!(store.item_version("task", id)?.version);
+    // What the screen read: its save sends it back (see `save_task`).
+    value["read"] = json!(task.read_mark());
     Ok(value)
+}
+
+/// The version a save of what a screen read (`read`, the mark `getTask` or
+/// the project's JSON gave) goes on: `version` when the screen sent no
+/// mark; the current one when the record saved now says the same as what
+/// was read (only its version moved: a replay of another device); else the
+/// refusal `changed`, whatever the version number (two devices that save
+/// the same number of times reach the same number with other contents).
+fn version_over(
+    read: &Value,
+    version: i64,
+    stored_mark: &str,
+    current: i64,
+    changed: &str,
+) -> Result<i64> {
+    match read.as_str().filter(|m| !m.is_empty()) {
+        None => Ok(version),
+        Some(mark) if mark == stored_mark => Ok(current),
+        Some(_) => Err(anyhow::anyhow!(changed.to_owned())),
+    }
 }
 
 /// Saves the editable fields present in `input` (`id`, `version`, `title`,
 /// `action`, `priority`, `status`, `due_date`, `assignee`, `notes`) over the
 /// stored task; everything else (reminder, checklist, outcome, document)
-/// stays as stored. A stale `version` saves nothing.
+/// stays as stored. With `read` (what `getTask` gave), the stored task is
+/// compared with what the screen read: the same content saves at the
+/// current version, another content saves nothing ([`version_over`]).
+/// Without it, a stale `version` saves nothing.
 fn save_task(store: &mut Store, input: &Value) -> Result<Value> {
     let id = input["id"].as_i64().context("Tarefa ausente.")?;
     let version = input["version"].as_i64().context("Versão da tarefa ausente.")?;
     let mut task = find_task(store, id)?;
+    let version = version_over(
+        &input["read"],
+        version,
+        &task.read_mark(),
+        store.item_version("task", id)?.version,
+        TASK_CHANGED,
+    )?;
     apply_planning(&mut task, input)?;
     let text = |key: &str| input[key].as_str().map(str::to_owned);
     if let Some(title) = text("title") {
@@ -980,7 +1012,11 @@ fn save_task(store: &mut Store, input: &Value) -> Result<Value> {
         store.save_task_checked(&task, Some(version))
     }
     .map_err(task_conflict)?;
-    Ok(json!({ "id": id, "version": store.item_version("task", id)?.version }))
+    Ok(json!({
+        "id": id,
+        "version": store.item_version("task", id)?.version,
+        "read": find_task(store, id)?.read_mark(),
+    }))
 }
 
 /// The situations the desktop knows, in the order its form lists them.
@@ -1119,6 +1155,7 @@ fn project_json(p: &ponteproj::projects::Project, version: i64) -> Value {
         "updated_at": p.updated_at,
         // What a save must present back.
         "version": version,
+        "read": p.read_mark(),
     })
 }
 
@@ -1239,7 +1276,9 @@ fn project_error(error: anyhow::Error) -> anyhow::Error {
 /// `concluido`, `arquivado`), `start_date` and `target_date` (`AAAA-MM-DD` or
 /// empty) are written over the stored project; for an existing one the
 /// `version` read by `getProject` or `listProjects` is required, and a
-/// project changed meanwhile saves nothing. Answers `{uid, version, project}`.
+/// project changed meanwhile saves nothing: with `read` (of the same JSON),
+/// by its content, the version alone moving is no change ([`version_over`]).
+/// Answers `{uid, version, project}`.
 fn save_project(store: &mut Store, input: &Value) -> Result<Value> {
     // No `uid` (absent, null or empty) creates a project; one that is present
     // but is not a text is a mistake, never "a new project".
@@ -1280,6 +1319,14 @@ fn save_project(store: &mut Store, input: &Value) -> Result<Value> {
         store.save_project(&project).map_err(project_error)?
     } else {
         let version = input["version"].as_i64().context("Versão do projeto ausente.")?;
+        let stored = store.get_project(&uid)?.context(PROJECT_GONE)?;
+        let version = version_over(
+            &input["read"],
+            version,
+            &stored.read_mark(),
+            store.project_version(&uid)?,
+            PROJECT_CHANGED,
+        )?;
         store.save_project_checked(&project, Some(version)).map_err(project_error)?
     };
     let version = store.project_version(&saved.uid)?;
@@ -3457,6 +3504,65 @@ mod tests {
         assert_eq!(task.notes, "do outro aparelho");
     }
 
+    /// The phone's leftover of 0.52: a save that checked only the version
+    /// number refused when another device's replay moved the version of a
+    /// task whose content stayed the same. With what the screen read
+    /// (`read` of `getTask`), the save compares contents as the computer's
+    /// form does: the same content goes on at the current version.
+    ///
+    /// Red on `83beb21`: `getTask` has no `read`, and the save refuses the
+    /// old version.
+    #[test]
+    fn save_task_goes_on_when_only_the_version_moved() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        let (mut store, doc) = library(&dir.0);
+        let id = add_task(&mut store, Some(doc), "original", "");
+        let read = get_task(&store, id).unwrap();
+        let (version, mark) = (read["version"].as_i64().unwrap(), read["read"].clone());
+        assert!(mark.as_str().is_some_and(|m| !m.is_empty()), "{read}");
+        // A replay saves the same content again: only the version moves.
+        let same = find_task(&store, id).unwrap();
+        store.save_task(&same).unwrap();
+        assert!(store.item_version("task", id).unwrap().version > version);
+        let saved = save_task(
+            &mut store,
+            &json!({"id": id, "version": version, "read": mark, "title": "meu título"}),
+        )
+        .unwrap();
+        assert_eq!(find_task(&store, id).unwrap().title, "meu título");
+        assert_eq!(saved["version"], json!(store.item_version("task", id).unwrap().version));
+        assert!(saved["read"].as_str().is_some_and(|m| m != mark), "{saved}");
+    }
+
+    /// The version number alone never proves that nobody changed the task:
+    /// a save whose screen read another content is refused even when it
+    /// presents the current version, and nothing is written.
+    ///
+    /// Red on `83beb21`: the save trusts the version and writes over the
+    /// other device's notes.
+    #[test]
+    fn save_task_refuses_another_content_even_at_the_current_version() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        let (mut store, doc) = library(&dir.0);
+        let id = add_task(&mut store, Some(doc), "original", "");
+        let read = get_task(&store, id).unwrap();
+        let version = read["version"].as_i64().unwrap();
+        save_task(&mut store, &json!({"id": id, "version": version, "notes": "do outro aparelho"})).unwrap();
+        let now = store.item_version("task", id).unwrap().version;
+        let error = save_task(
+            &mut store,
+            &json!({"id": id, "version": now, "read": read["read"], "title": "meu título"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, TASK_CHANGED);
+        let task = find_task(&store, id).unwrap();
+        assert_eq!(task.title, "original");
+        assert_eq!(task.notes, "do outro aparelho");
+    }
+
     #[test]
     fn save_task_validates_title_priority_and_date() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5492,6 +5598,50 @@ mod tests {
 
     fn ghost() -> &'static str {
         "0123456789abcdef0123456789abcdef"
+    }
+
+    /// The same check for a project (`getProject`, `listProjects` and
+    /// `saveProject`): only the version moved, the save goes on at the
+    /// current version; another content, even at the current version, is
+    /// refused and nothing is written. A change of situation alone too.
+    ///
+    /// Red on `83beb21`: no `read`, and the save checks the version only.
+    #[test]
+    fn save_project_compares_what_the_screen_read() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut store, _) = library(&dir.0);
+        let today = today_of("2026-11-19");
+        let saved = save_project(&mut store, &json!({"name": "Mudança da sede"})).unwrap();
+        let uid = project_uid_of(&saved);
+        let shown = get_project(&store, &uid, today).unwrap()["project"].clone();
+        let listed = list_projects(&store, today).unwrap()["projects"][0].clone();
+        let (version, mark) = (shown["version"].as_i64().unwrap(), shown["read"].clone());
+        assert!(mark.as_str().is_some_and(|m| !m.is_empty()), "{shown}");
+        assert_eq!(listed["read"], mark);
+        // A replay saves the same content again: only the version moves.
+        let same = store.get_project(&uid).unwrap().unwrap();
+        store.save_project_checked(&same, None).unwrap();
+        assert!(store.project_version(&uid).unwrap() > version);
+        save_project(
+            &mut store,
+            &json!({"uid": uid, "version": version, "read": mark, "objective": "Levar tudo"}),
+        )
+        .unwrap();
+        assert_eq!(store.get_project(&uid).unwrap().unwrap().objective, "Levar tudo");
+        // Another content, at the current version: refused.
+        let now = store.project_version(&uid).unwrap();
+        let error = save_project(
+            &mut store,
+            &json!({"uid": uid, "version": now, "read": mark, "status": "pausado"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, PROJECT_CHANGED);
+        let stored = store.get_project(&uid).unwrap().unwrap();
+        assert_eq!(stored.status.key(), "ativo");
+        assert_eq!(stored.objective, "Levar tudo");
     }
 
     #[test]

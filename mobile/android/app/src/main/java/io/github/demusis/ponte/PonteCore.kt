@@ -40,8 +40,9 @@ class PonteCore {
 
     /**
      * Saves the fields sent among title, action, priority, due_date, assignee, notes; "id" and the
-     * "version" read by getTask are required. A task changed meanwhile answers an error and saves
-     * nothing. Answer: {id, version}.
+     * "version" read by getTask are required; "read" (also from getTask) makes the core compare the
+     * stored task with what was read, so a version that moved alone saves. A task changed meanwhile
+     * answers an error and saves nothing. Answer: {id, version, read}.
      */
     external fun saveTask(json: String): String
 
@@ -82,7 +83,8 @@ class PonteCore {
     /**
      * Creates (no "uid") or changes a project; the fields sent among name, objective, assignee,
      * status, start_date, target_date are written, and the "version" of listProjects/getProject
-     * is required for an existing one (a project changed meanwhile saves nothing).
+     * is required for an existing one, with its "read" (a project changed meanwhile saves nothing; one
+     * whose version moved alone saves).
      * Answer: {uid, version, project}.
      */
     external fun saveProject(json: String): String

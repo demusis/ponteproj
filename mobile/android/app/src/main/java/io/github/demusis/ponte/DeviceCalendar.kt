@@ -267,7 +267,7 @@ internal object CoreTasks : CalTasks {
     override fun save(id: Long, fields: Map<String, String>) {
         val t = Api.task(id)
         check(!t.done) { "closed" }
-        Api.saveTask(id, t.version, fields)
+        Api.saveTask(id, t.version, fields, t.read)
         SyncRunner.refreshDocs()
     }
 }

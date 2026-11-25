@@ -34,7 +34,9 @@ internal data class ProjectItem(
     /** What a save must present back. */
     val version: Long = 0,
     val progress: ProjectProgress = ProjectProgress(),
-    val risk: ProjectRisk = ProjectRisk()
+    val risk: ProjectRisk = ProjectRisk(),
+    /** What the screen read (the core's "read"): goes back with the save, which compares contents, not only [version]. */
+    val read: String = ""
 )
 
 /** One row of the timeline: [start] and [end] are AAAA-MM-DDTHH:MM, empty without a planned period; [due] is AAAA-MM-DD. */
@@ -140,7 +142,7 @@ internal fun JSONObject.toProject(): ProjectItem {
         uid = s("uid"), name = s("name"), objective = s("objective"), assignee = s("assignee"),
         status = s("status", ProjectRules.ACTIVE).ifEmpty { ProjectRules.ACTIVE },
         statusLabel = s("status_label"), startDate = s("start_date"), targetDate = s("target_date"),
-        version = optLong("version"),
+        version = optLong("version"), read = s("read"),
         progress = ProjectProgress(
             total = progress?.optInt("total") ?: 0, done = progress?.optInt("done") ?: 0,
             late = progress?.optInt("late") ?: 0, nextDue = progress?.s("next_due") ?: ""
@@ -412,17 +414,19 @@ internal object ProjectRules {
         else -> ""
     }
 
-    /** What `saveProject` takes: [uid] and [version] only for an existing project. */
-    fun saveJson(uid: String, version: Long, form: ProjectForm): JSONObject {
+    /** What `saveProject` takes: [uid], [version] and what the screen [read] only for an existing project. */
+    fun saveJson(uid: String, version: Long, form: ProjectForm, read: String = ""): JSONObject {
         val o = JSONObject()
         if (uid.isNotEmpty()) o.put("uid", uid).put("version", version)
+        if (uid.isNotEmpty() && read.isNotEmpty()) o.put("read", read)
         return o.put("name", form.name.trim()).put("objective", form.objective).put("assignee", form.assignee.trim())
             .put("status", form.status).put("start_date", form.startDate).put("target_date", form.targetDate)
     }
 
     /** `saveProject` for a change of situation only. */
-    fun statusJson(uid: String, version: Long, status: String): JSONObject =
+    fun statusJson(uid: String, version: Long, status: String, read: String = ""): JSONObject =
         JSONObject().put("uid", uid).put("version", version).put("status", status)
+            .apply { if (read.isNotEmpty()) put("read", read) }
 
     /** "Arquivar" for any project that is not archived. */
     fun canArchive(p: ProjectItem) = p.status != ARCHIVED

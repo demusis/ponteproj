@@ -270,7 +270,7 @@ private fun RouteScreen(route: Route) {
         is Route.ProjectEdit -> ProjectFormScreen(
             uid = route.uid, project = c.projects.byUid(route.uid), loading = c.projects.loading,
             state = c.projectEdit, assignees = c.assignees, myName = c.personName,
-            onBack = c::back, onSave = { form, version -> c.saveProject(route.uid, version, form) },
+            onBack = c::back, onSave = { form, version -> c.saveProject(route.uid, version, form, c.projects.byUid(route.uid)?.read ?: "") },
             onReload = c::reloadProjectForm
         )
         is Route.ProjectInclude -> ProjectIncludeScreen(

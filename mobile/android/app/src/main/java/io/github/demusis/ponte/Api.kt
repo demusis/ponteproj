@@ -128,9 +128,13 @@ internal object Api {
 
     fun task(id: Long): TaskDetail = c(core.getTask(id)).toTaskDetail()
 
-    /** Sends only [changes] (field to value); [version] is the one the form started from. Answers the new version. */
-    fun saveTask(id: Long, version: Long, changes: Map<String, Any>): Long {
+    /**
+     * Sends only [changes] (field to value); [version] is the one the form started from and [read] what it read
+     * (the core compares it with the stored task; empty: the version alone decides). Answers the new version.
+     */
+    fun saveTask(id: Long, version: Long, changes: Map<String, Any>, read: String = ""): Long {
         val o = JSONObject().put("id", id).put("version", version)
+        if (read.isNotEmpty()) o.put("read", read)
         for ((k, v) in changes) o.put(k, if (v is List<*>) JSONArray(v) else v)
         return c(core.saveTask(o.toString())).optLong("version")
     }

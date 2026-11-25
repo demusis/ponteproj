@@ -12,21 +12,25 @@ internal data class TaskDraft(
     val base: TaskForm,
     val form: TaskForm,
     /** The stored task is newer than [baseVersion] and the person has changes: nothing can be saved. */
-    val conflict: Boolean = false
+    val conflict: Boolean = false,
+    /** What the core said of the stored task this draft started from ("read"); empty when unknown. */
+    val baseRead: String = ""
 ) {
     val changed: Boolean get() = form.changedFrom(base)
 
-    fun toSave(taskId: Long) = TaskSave(taskId, baseVersion, base, form)
+    fun toSave(taskId: Long) = TaskSave(taskId, baseVersion, base, form, baseRead)
 
-    /** Flat list of strings and numbers, for the saved state of the screen. */
-    fun toList(): List<Any> = listOf(epoch, baseVersion, conflict) + base.toList() + form.toList()
+    /** Flat list of strings and numbers, for the saved state of the screen ([baseRead] last). */
+    fun toList(): List<Any> = listOf(epoch, baseVersion, conflict) + base.toList() + form.toList() + baseRead
 
     companion object {
         fun fromList(l: List<Any>): TaskDraft? = try {
             val size = if (l.size >= 33) 15 else if (l.size >= 31) 14 else if (l.size >= 29) 13 else if (l.size >= 27) 12 else if (l.size >= 25) 11 else 7
             TaskDraft(
                 l[0] as Int, l[1] as Long, TaskForm.fromList(l.subList(3, 3 + size).map { it as String }),
-                TaskForm.fromList(l.subList(3 + size, 3 + 2 * size).map { it as String }), l[2] as Boolean
+                TaskForm.fromList(l.subList(3 + size, 3 + 2 * size).map { it as String }), l[2] as Boolean,
+                // A state saved before the draft kept it has nothing after the two forms.
+                if (size == 15) l.getOrNull(3 + 2 * size) as? String ?: "" else ""
             )
         } catch (_: Throwable) {
             null
@@ -34,8 +38,11 @@ internal data class TaskDraft(
     }
 }
 
-/** What a save sends: the task, the version the form started from, and only what differs from it. */
-internal data class TaskSave(val taskId: Long, val version: Long, val base: TaskForm, val form: TaskForm) {
+/**
+ * What a save sends: the task, the version the form started from, only what differs from it, and what the
+ * screen read ([read]: the core compares it with the stored task, so a version that moved alone is no conflict).
+ */
+internal data class TaskSave(val taskId: Long, val version: Long, val base: TaskForm, val form: TaskForm, val read: String = "") {
     val changes: Map<String, Any> get() = form.changes(base)
 }
 
@@ -216,13 +223,15 @@ internal object TaskRules {
     fun shown(routeId: Long, state: TaskEditState): TaskDetail? = state.task?.takeIf { it.id == routeId }
 
     /** A new draft for [task], at the screen state's [epoch]. */
-    fun start(task: TaskDetail, epoch: Int) = TaskDraft(epoch, task.version, task.form, task.form)
+    fun start(task: TaskDetail, epoch: Int) = TaskDraft(epoch, task.version, task.form, task.form, baseRead = task.read)
 
     /**
      * Fits [draft] to the stored [task] just loaded:
      * - the person asked for the current version (other [epoch]): start over from it;
      * - same version: the draft stands;
      * - newer version and nothing typed: start over from it (silently);
+     * - newer version, something typed, and the stored task says what the draft read (only its version
+     *   moved: another device's replay): keep the text, go on from the newer version;
      * - newer version and something typed: keep the text, flag the conflict (a save would send the
      *   old version and be refused).
      */
@@ -230,6 +239,7 @@ internal object TaskRules {
         draft.epoch != epoch -> start(task, epoch)
         draft.baseVersion == task.version -> draft.copy(conflict = false)
         !draft.changed -> start(task, epoch)
+        draft.baseRead.isNotEmpty() && draft.baseRead == task.read -> draft.copy(baseVersion = task.version, conflict = false)
         else -> draft.copy(conflict = true)
     }
 

@@ -280,7 +280,9 @@ internal data class TaskDetail(
     val uid: String = "",
     val dependencies: List<Long> = emptyList(),
     /** Name of the project the form's [TaskForm.projectUid] was read with (shown when the project is not in the list). */
-    val projectName: String = ""
+    val projectName: String = "",
+    /** What the screen read (the core's "read"): goes back with the save, which compares contents, not only [version]. */
+    val read: String = ""
 ) {
     val scheduledStart: String get() = form.scheduledStart
     val scheduledEnd: String get() = form.scheduledEnd
@@ -316,7 +318,7 @@ internal fun JSONObject.toTaskDetail() = TaskDetail(
         dependencies = optJSONArray("dependencies")?.let { a -> (0 until a.length()).map { a.optLong(it) } } ?: emptyList(),
         projectUid = s("project_uid"), status = s("status", "pendente").ifEmpty { "pendente" }
     ),
-    done = s("status") == "concluida", version = optLong("version"),
+    done = s("status") == "concluida", version = optLong("version"), read = s("read"),
     checklist = optJSONArray("checklist").objs().map { ChecklistItem(it.optBoolean("done"), it.s("text")) }
 )
 

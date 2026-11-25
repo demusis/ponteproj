@@ -67,7 +67,8 @@ class SituacaoExcluirTest {
         assertEquals("pendente", back.base.status)
         assertEquals(draft, back)
         // A draft saved before the field existed (one entry less in each form) still opens, as "pendente".
-        val full = draft.toList()
+        // (Without what was read, kept last since the content check: that draft predates it too.)
+        val full = draft.toList().dropLast(1)
         val old = full.filterIndexed { i, _ -> i != 17 && i != 32 }
         assertEquals(31, old.size)
         val opened = TaskDraft.fromList(old)!!

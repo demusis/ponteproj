@@ -1368,11 +1368,11 @@ internal object Controller {
     }
 
     /** Saves the form: creates the project (and opens it) or changes it, then the form closes. */
-    fun saveProject(uid: String, version: Long, form: ProjectForm) {
+    fun saveProject(uid: String, version: Long, form: ProjectForm, read: String = "") {
         val route = stack.lastOrNull() as? Route.ProjectEdit ?: return
         if (projectEdit.busy || ProjectRules.formProblem(form).isNotEmpty()) return
         projectEdit = projectEdit.copy(busy = true, error = "", conflict = false)
-        SyncRunner.background({ Api.saveProject(ProjectRules.saveJson(uid, version, form)) }, { saved ->
+        SyncRunner.background({ Api.saveProject(ProjectRules.saveJson(uid, version, form, read)) }, { saved ->
             projectEdit = ProjectEditState(epoch = projectEdit.epoch)
             stack.remove(route)
             refreshProjects()
@@ -1390,7 +1390,7 @@ internal object Controller {
     fun setProjectStatus(p: ProjectItem, status: String) {
         if (projectView.busy) return
         projectView = projectView.copy(busy = true)
-        SyncRunner.background({ Api.saveProject(ProjectRules.statusJson(p.uid, p.version, status)) }, {
+        SyncRunner.background({ Api.saveProject(ProjectRules.statusJson(p.uid, p.version, status, p.read)) }, {
             projectView = projectView.copy(busy = false)
             refreshProjects()
             say(if (status == ProjectRules.ARCHIVED) "Projeto arquivado." else "Projeto reaberto.")
@@ -1432,7 +1432,7 @@ internal object Controller {
         for (id in ids) {
             try {
                 val d = Api.task(id)
-                Api.saveTask(id, d.version, mapOf("project_uid" to uid))
+                Api.saveTask(id, d.version, mapOf("project_uid" to uid), d.read)
                 done++
             } catch (e: CoreException) {
                 if (why == null) why = e.message
@@ -2065,7 +2065,7 @@ internal object Controller {
         }
         taskEdit = taskEdit.copy(busy = true, formError = "", conflict = false)
         SyncRunner.background({
-            val version = Api.saveTask(t.id, s.version, changes)
+            val version = Api.saveTask(t.id, s.version, changes, s.read)
             SyncRunner.refreshDocs()
             version
         }, { version ->

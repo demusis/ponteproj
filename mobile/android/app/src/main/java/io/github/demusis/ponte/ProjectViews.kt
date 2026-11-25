@@ -295,8 +295,9 @@ internal fun ProjectFormScreen(
         }
         return
     }
-    // A new epoch or a newer stored version starts the form over from the stored project.
-    key(state.epoch, project?.version ?: 0L) { ProjectFormLoaded(uid, project, state, assignees, myName, onBack, onSave, onReload) }
+    // A new epoch or another stored content starts the form over from the stored project; a version that
+    // moved alone (another device's replay) keeps what was typed, and the save goes on (the core compares).
+    key(state.epoch, project?.read?.ifEmpty { null } ?: project?.version ?: 0L) { ProjectFormLoaded(uid, project, state, assignees, myName, onBack, onSave, onReload) }
 }
 
 @Composable
