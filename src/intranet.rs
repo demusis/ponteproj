@@ -13224,6 +13224,10 @@ impl HostServer {
                                 .spawn(move || {
                                     let _slot = slot;
                                     let _busy = InFlight::host_request();
+                                    #[cfg(any(test, feature = "test-support"))]
+                                    if let Ok(path) = db.lock().map(|p| p.clone()) {
+                                        crate::mapper::hooks::enter_host(&path);
+                                    }
                                     let _ = handle_connection(stream, &db);
                                 });
                         }

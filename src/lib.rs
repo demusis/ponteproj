@@ -131,6 +131,9 @@ mod f31b1_tests;
 /// same-epoch adoption and of the library space (tests only).
 #[cfg(test)]
 mod f31b2_tests;
+/// Review of F3.2: one test per finding and the prefix matrix (tests only).
+#[cfg(test)]
+mod f32_review_tests;
 /// F3.2 of Frente F: acceptance tests of the tasks addressed by identity
 /// (tests only).
 #[cfg(test)]

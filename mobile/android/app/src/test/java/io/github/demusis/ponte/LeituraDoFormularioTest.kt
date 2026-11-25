@@ -67,4 +67,33 @@ class LeituraDoFormularioTest {
         // A new project has nothing read.
         assertFalse(ProjectRules.saveJson("", 0, form, "").has("read"))
     }
+
+    // ---- revisão F3.2
+
+    @Test fun f7MoverComTextoDigitadoERecusadoAntes() {
+        val draft = TaskRules.start(task(1, "aaa"), 0)
+        assertEquals(null, TaskRules.relinkRefusal(draft))
+        val typed = draft.copy(form = draft.form.copy(title = "Meu título"))
+        assertEquals(TaskRules.SAVE_BEFORE_RELINK, TaskRules.relinkRefusal(typed))
+    }
+
+    @Test fun f8SalvarDevolveAVersaoEOQueFoiLido() {
+        val saved = JSONObject("""{"id":1,"version":5,"read":"novo"}""").toSaved()
+        assertEquals(5L, saved.version)
+        assertEquals("novo", saved.read)
+        assertEquals("", JSONObject("""{"id":1,"version":5}""").toSaved().read)
+    }
+
+    @Test fun f9ProjetoMudadoComTextoDigitadoAvisaENaoRecomeca() {
+        // Nothing typed: follows the stored project silently.
+        assertEquals("b" to false, ProjectRules.follow(pinned = "a", current = "b", dirty = false))
+        // Something typed: keeps the form (pinned stays) and flags the conflict.
+        assertEquals("a" to true, ProjectRules.follow(pinned = "a", current = "b", dirty = true))
+        // Same content: nothing to do.
+        assertEquals("a" to false, ProjectRules.follow(pinned = "a", current = "a", dirty = true))
+        val p = ProjectItem(uid = "u", name = "Sede", version = 3, read = "xyz")
+        assertEquals("xyz", ProjectRules.mark(p))
+        assertEquals("v3", ProjectRules.mark(p.copy(read = "")))
+        assertEquals("", ProjectRules.mark(null))
+    }
 }

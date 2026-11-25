@@ -3659,24 +3659,24 @@ mod tests {
         let version = |store: &Store| get_task(store, id).unwrap()["version"].as_i64().unwrap();
 
         let v0 = version(&store);
-        relink_task(&mut store, id, doc, v0).unwrap();
+        relink_task(&mut store, id, doc, v0, "").unwrap();
         assert_eq!(find_task(&store, id).unwrap().document_id, Some(doc));
         let shown = get_task(&store, id).unwrap();
         assert_eq!(shown["document_id"], json!(doc));
         assert!(!shown["document_title"].as_str().unwrap().is_empty());
 
         // The old version is now stale.
-        let error = relink_task(&mut store, id, 0, v0).unwrap_err().to_string();
+        let error = relink_task(&mut store, id, 0, v0, "").unwrap_err().to_string();
         assert_eq!(error, TASK_CHANGED);
         assert_eq!(find_task(&store, id).unwrap().document_id, Some(doc));
 
         let v1 = version(&store);
-        relink_task(&mut store, id, 0, v1).unwrap();
+        relink_task(&mut store, id, 0, v1, "").unwrap();
         assert_eq!(find_task(&store, id).unwrap().document_id, None);
         assert_eq!(get_task(&store, id).unwrap()["document_number"], json!(""));
         // Already without document: the core says so, nothing changes.
         let v2 = version(&store);
-        assert!(relink_task(&mut store, id, 0, v2).is_err());
+        assert!(relink_task(&mut store, id, 0, v2, "").is_err());
         assert_eq!(version(&store), v2);
     }
 
@@ -3692,18 +3692,18 @@ mod tests {
         // A stale version deletes nothing (the same words as the other writes).
         let v0 = version(&store, id);
         save_task(&mut store, &json!({"id": id, "version": v0, "notes": "mudou"})).unwrap();
-        let error = delete_task(&mut store, id, v0).unwrap_err().to_string();
+        let error = delete_task(&mut store, id, v0, "").unwrap_err().to_string();
         assert_eq!(error, TASK_CHANGED);
         assert!(find_task(&store, id).is_ok());
 
         let v1 = version(&store, id);
-        delete_task(&mut store, id, v1).unwrap();
+        delete_task(&mut store, id, v1, "").unwrap();
         assert!(find_task(&store, id).is_err(), "out of the lists");
         assert!(get_task(&store, id).is_err());
         assert!(matches!(store.task_state(id).unwrap(), ponteproj::trash::ItemState::Trashed { .. }));
         assert!(find_task(&store, other).is_ok(), "the others stay");
         // Deleting it again says it is gone; nothing else happens.
-        assert!(delete_task(&mut store, id, v1).is_err());
+        assert!(delete_task(&mut store, id, v1, "").is_err());
 
         // "Desfazer": back with its fields, document and notes.
         let back = restore_task(&mut store, id).unwrap();
@@ -3715,6 +3715,48 @@ mod tests {
         // Restoring what is active is harmless; what never existed is refused.
         assert!(restore_task(&mut store, id).is_ok());
         assert!(restore_task(&mut store, 99999).is_err());
+    }
+
+    /// Review F3.2, F6: moving and deleting a task compare what the screen
+    /// read (`read` of `getTask`), as saving does: a version that moved
+    /// alone goes on; another content, even at the current version, is
+    /// refused and nothing changes. The answer of a move carries the new
+    /// `read`, for the screen that made it.
+    ///
+    /// Red on `135b16b`: both take the version only (the false conflict,
+    /// and a delete over another device's change).
+    #[test]
+    fn relink_and_delete_compare_what_the_screen_read() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        let (mut store, doc) = library(&dir.0);
+        let id = add_task(&mut store, None, "solta", "");
+        let read = get_task(&store, id).unwrap();
+        let (v0, mark) = (read["version"].as_i64().unwrap(), read["read"].as_str().unwrap().to_owned());
+        // Only the version moves (a replay of another device).
+        let same = find_task(&store, id).unwrap();
+        store.save_task(&same).unwrap();
+        let moved = relink_task(&mut store, id, doc, v0, &mark).unwrap();
+        assert_eq!(find_task(&store, id).unwrap().document_id, Some(doc));
+        assert_eq!(moved["read"], json!(find_task(&store, id).unwrap().read_mark()));
+        // Another device changes the content; the screen still holds the
+        // read of before, at the current version.
+        let mark = moved["read"].as_str().unwrap().to_owned();
+        let now = get_task(&store, id).unwrap()["version"].as_i64().unwrap();
+        save_task(&mut store, &json!({"id": id, "version": now, "notes": "do outro aparelho"})).unwrap();
+        let now = get_task(&store, id).unwrap()["version"].as_i64().unwrap();
+        let error = relink_task(&mut store, id, 0, now, &mark).unwrap_err().to_string();
+        assert_eq!(error, TASK_CHANGED);
+        assert_eq!(find_task(&store, id).unwrap().document_id, Some(doc));
+        let error = delete_task(&mut store, id, now, &mark).unwrap_err().to_string();
+        assert_eq!(error, TASK_CHANGED);
+        assert!(find_task(&store, id).is_ok(), "not deleted");
+        // The same content after a version that moved alone: deleted.
+        let fresh = get_task(&store, id).unwrap()["read"].as_str().unwrap().to_owned();
+        let same = find_task(&store, id).unwrap();
+        store.save_task(&same).unwrap();
+        delete_task(&mut store, id, now, &fresh).unwrap();
+        assert!(find_task(&store, id).is_err(), "deleted");
     }
 
     #[test]
@@ -3732,7 +3774,7 @@ mod tests {
         save_task(&mut store, &json!({"id": child, "version": v, "parent_task_id": parent})).unwrap();
 
         let vp = version(&store, parent);
-        let error = delete_task(&mut store, parent, vp).unwrap_err().to_string();
+        let error = delete_task(&mut store, parent, vp, "").unwrap_err().to_string();
         assert_eq!(error, TASK_HAS_DEPENDENTS);
         assert!(find_task(&store, parent).is_ok(), "nothing was deleted");
 
@@ -3742,7 +3784,7 @@ mod tests {
         let v = version(&store, child);
         save_task(&mut store, &json!({"id": child, "version": v, "parent_task_id": null})).unwrap();
         let vp = version(&store, parent);
-        delete_task(&mut store, parent, vp).unwrap();
+        delete_task(&mut store, parent, vp, "").unwrap();
         assert!(find_task(&store, parent).is_err());
     }
 
@@ -4008,7 +4050,7 @@ mod tests {
             assert!(error.starts_with("Tarefa não encontrada"), "{error}");
         }
         assert!(save_task(&mut store, &json!({"id": id, "version": 1, "title": "x"})).is_err());
-        assert!(relink_task(&mut store, id, doc, 1).is_err());
+        assert!(relink_task(&mut store, id, doc, 1, "").is_err());
     }
 
     #[test]
@@ -4035,9 +4077,9 @@ mod tests {
         let (mut store, doc) = library(&dir.0);
         let id = add_task(&mut store, Some(doc), "t", "");
         let v = get_task(&store, id).unwrap()["version"].as_i64().unwrap();
-        let error = relink_task(&mut store, id, -1, v).unwrap_err().to_string();
+        let error = relink_task(&mut store, id, -1, v, "").unwrap_err().to_string();
         assert_eq!(error, "Documento inválido.");
-        assert!(relink_task(&mut store, id, 99_999, v).is_err(), "unknown document");
+        assert!(relink_task(&mut store, id, 99_999, v, "").is_err(), "unknown document");
         assert_eq!(find_task(&store, id).unwrap().document_id, Some(doc));
 
         let mut other = ponteproj::manual::ManualFields {
@@ -4052,7 +4094,7 @@ mod tests {
         store
             .trash_item(ponteproj::trash::Target { kind: ponteproj::trash::Kind::Document, id: trashed })
             .unwrap();
-        assert!(relink_task(&mut store, id, trashed, v).is_err(), "trashed document");
+        assert!(relink_task(&mut store, id, trashed, v, "").is_err(), "trashed document");
         assert_eq!(find_task(&store, id).unwrap().document_id, Some(doc));
 
         let before = store.list_tasks().unwrap().len();

@@ -435,4 +435,30 @@ pub mod hooks {
         pub static ADDRESSED: std::cell::RefCell<Option<Vec<&'static str>>> =
             const { std::cell::RefCell::new(None) };
     }
+
+    /// The kind sets of main computers whose requests run with another
+    /// build's prefix (a device of an older Ponte, for the prefix matrix),
+    /// by library file: each connection thread of that main computer takes
+    /// it as its [`ADDRESSED`].
+    pub static HOST_ADDRESSED: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<&'static str>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// The main computer of `db` answers with the kind set `kinds` (`None`:
+    /// this build's).
+    pub fn host_addressed(db: &std::path::Path, kinds: Option<&[&'static str]>) {
+        let mut all = HOST_ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|(path, _)| path != db);
+        if let Some(kinds) = kinds {
+            all.push((db.to_path_buf(), kinds.to_vec()));
+        }
+    }
+
+    /// In a connection thread of the main computer of `db`: takes the kind
+    /// set the test gave it, if any.
+    pub(crate) fn enter_host(db: &std::path::Path) {
+        let all = HOST_ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, kinds)) = all.iter().find(|(path, _)| path == db) {
+            ADDRESSED.with(|k| *k.borrow_mut() = Some(kinds.clone()));
+        }
+    }
 }
