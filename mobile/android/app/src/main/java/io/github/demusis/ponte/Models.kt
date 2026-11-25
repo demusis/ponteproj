@@ -266,6 +266,11 @@ internal data class TaskForm(
     }
 }
 
+/** A task as a change left it: its new [version] and what the core says it holds now ([read]). */
+internal data class Saved(val version: Long, val read: String)
+
+internal fun JSONObject.toSaved() = Saved(optLong("version"), s("read"))
+
 /** Everything the task screen shows. [version] must come back with the save. */
 internal data class TaskDetail(
     val id: Long,

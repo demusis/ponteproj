@@ -423,6 +423,25 @@ internal object ProjectRules {
             .put("status", form.status).put("start_date", form.startDate).put("target_date", form.targetDate)
     }
 
+    /** What identifies the stored content of [p] for the form: the core's "read" (its version when absent). */
+    fun mark(p: ProjectItem?): String = when {
+        p == null -> ""
+        p.read.isNotEmpty() -> p.read
+        else -> "v${p.version}"
+    }
+
+    /**
+     * The form started from the content [pinned]; the stored project is now [current]. Answers the content the
+     * form follows and whether it is in conflict: the same content, nothing to do; another one and nothing typed,
+     * the form starts over from it (silently); another one and something typed, the typing stays, the form keeps
+     * its content and flags the conflict (as the task screen: "Ver a versão atual").
+     */
+    fun follow(pinned: String, current: String, dirty: Boolean): Pair<String, Boolean> = when {
+        pinned == current -> pinned to false
+        !dirty -> current to false
+        else -> pinned to true
+    }
+
     /** `saveProject` for a change of situation only. */
     fun statusJson(uid: String, version: Long, status: String, read: String = ""): JSONObject =
         JSONObject().put("uid", uid).put("version", version).put("status", status)

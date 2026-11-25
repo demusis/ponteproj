@@ -2065,13 +2065,13 @@ internal object Controller {
         }
         taskEdit = taskEdit.copy(busy = true, formError = "", conflict = false)
         SyncRunner.background({
-            val version = Api.saveTask(t.id, s.version, changes, s.read)
+            val saved = Api.saveTask(t.id, s.version, changes, s.read)
             SyncRunner.refreshDocs()
-            version
-        }, { version ->
+            saved
+        }, { saved ->
             takeDocs()
             if (taskOnScreen(t.id, gen)) {
-                taskEdit = taskEdit.copy(task = t.copy(form = s.form, version = version), busy = true)
+                taskEdit = taskEdit.copy(task = t.copy(form = s.form, version = saved.version, read = saved.read), busy = true)
                 stack.remove(Route.EditTask(t.id))
             }
             refreshTasks()
@@ -2107,7 +2107,7 @@ internal object Controller {
         val gen = taskGen
         taskEdit = taskEdit.copy(busy = true, formError = "", conflict = false)
         SyncRunner.background({
-            Api.deleteTask(t.id, t.version)
+            Api.deleteTask(t.id, t.version, t.read)
             SyncRunner.refreshDocs()
         }, {
             takeDocs()
@@ -2157,15 +2157,16 @@ internal object Controller {
         val gen = taskGen
         taskEdit = taskEdit.copy(busy = true, formError = "", conflict = false)
         SyncRunner.background({
-            val version = Api.relinkTask(t.id, documentId, t.version)
+            val saved = Api.relinkTask(t.id, documentId, t.version, t.read)
             SyncRunner.refreshDocs()
-            version
-        }, { version ->
+            saved
+        }, { saved ->
             takeDocs()
             if (taskOnScreen(t.id, gen)) {
                 stack.removeAll { it is Route.Pick }
                 // Stays busy until the task is read again: a save before that would send the old version.
-                taskEdit = taskEdit.copy(task = t.copy(version = version), busy = true)
+                // What the core read after the change goes with it: the draft starts from the task as moved.
+                taskEdit = taskEdit.copy(task = t.copy(version = saved.version, read = saved.read), busy = true)
                 loadTask(t.id, clearBusy = true)
             }
             refreshTasks()

@@ -132,20 +132,20 @@ internal object Api {
      * Sends only [changes] (field to value); [version] is the one the form started from and [read] what it read
      * (the core compares it with the stored task; empty: the version alone decides). Answers the new version.
      */
-    fun saveTask(id: Long, version: Long, changes: Map<String, Any>, read: String = ""): Long {
+    fun saveTask(id: Long, version: Long, changes: Map<String, Any>, read: String = ""): Saved {
         val o = JSONObject().put("id", id).put("version", version)
         if (read.isNotEmpty()) o.put("read", read)
         for ((k, v) in changes) o.put(k, if (v is List<*>) JSONArray(v) else v)
-        return c(core.saveTask(o.toString())).optLong("version")
+        return c(core.saveTask(o.toString())).toSaved()
     }
 
-    /** Answers the new version. */
-    fun relinkTask(id: Long, documentId: Long, version: Long): Long =
-        c(core.relinkTask(id, documentId, version)).optLong("version")
+    /** [version] and [read] as the screen read them (the core compares the content). Answers the task as it is now. */
+    fun relinkTask(id: Long, documentId: Long, version: Long, read: String = ""): Saved =
+        c(core.relinkTask(id, documentId, version, read)).toSaved()
 
     /** Sends the task to the Lixeira; [version] is the one the screen read (a stale one deletes nothing). */
-    fun deleteTask(id: Long, version: Long) {
-        c(core.deleteTask(id, version))
+    fun deleteTask(id: Long, version: Long, read: String = "") {
+        c(core.deleteTask(id, version, read))
     }
 
     /** Brings a task back from the Lixeira (the Desfazer right after deleting it). */

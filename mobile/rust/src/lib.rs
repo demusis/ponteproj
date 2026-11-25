@@ -1469,13 +1469,31 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_setHolidays<'local
 }
 
 /// Moves a task to `document_id`, or (0) takes it out of its document.
-fn relink_task(store: &mut Store, task_id: i64, document_id: i64, version: i64) -> Result<Value> {
+fn relink_task(
+    store: &mut Store,
+    task_id: i64,
+    document_id: i64,
+    version: i64,
+    read: &str,
+) -> Result<Value> {
     anyhow::ensure!(document_id >= 0, "Documento inválido.");
-    find_task(store, task_id)?;
+    let task = find_task(store, task_id)?;
+    // What the screen read decides, as for a save (`version_over`).
+    let version = version_over(
+        &json!(read),
+        version,
+        &task.read_mark(),
+        store.item_version("task", task_id)?.version,
+        TASK_CHANGED,
+    )?;
     store
         .relink_task(task_id, (document_id > 0).then_some(document_id), Some(version))
         .map_err(task_conflict)?;
-    Ok(json!({ "id": task_id, "version": store.item_version("task", task_id)?.version }))
+    Ok(json!({
+        "id": task_id,
+        "version": store.item_version("task", task_id)?.version,
+        "read": find_task(store, task_id)?.read_mark(),
+    }))
 }
 
 /// What the phone says when a task cannot go to the Lixeira because others
@@ -1485,12 +1503,16 @@ const TASK_HAS_DEPENDENTS: &str =
 
 /// Sends the task to the Lixeira, as the desktop's "Excluir" does: the same
 /// `Store::trash_item`, refused by the same plan when other active tasks
-/// depend on it or are its subtasks. `version` is the one the screen read; a
-/// stale one deletes nothing. The change is queued for the shared folder like
-/// any other.
-fn delete_task(store: &mut Store, id: i64, version: i64) -> Result<Value> {
+/// depend on it or are its subtasks. `version` and `read` are what the
+/// screen read: with `read`, the stored task is compared with it (a version
+/// that moved alone deletes; another content, whatever the version, deletes
+/// nothing); without it, a stale version deletes nothing. The change is
+/// queued for the shared folder like any other.
+fn delete_task(store: &mut Store, id: i64, version: i64, read: &str) -> Result<Value> {
     use ponteproj::trash::{Kind, Target};
-    find_task(store, id)?;
+    let task = find_task(store, id)?;
+    let current = store.item_version("task", id)?.version;
+    let version = version_over(&json!(read), version, &task.read_mark(), current, TASK_CHANGED)?;
     let target = Target { kind: Kind::Task, id };
     let plan = store.trash_plan(target.clone())?;
     if plan.blocker.is_some() {
@@ -1531,8 +1553,12 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_deleteTask<'local>
     _class: JClass<'local>,
     task_id: jlong,
     version: jlong,
+    read: JString<'local>,
 ) -> jstring {
-    answer(&mut env, |_| with_store(|store| delete_task(store, task_id, version)))
+    answer(&mut env, |env| {
+        let read = text(env, &read)?;
+        with_store(|store| delete_task(store, task_id, version, &read))
+    })
 }
 
 /// Takes a task back from the Lixeira (see [`restore_task`]).
@@ -1576,9 +1602,11 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_relinkTask<'local>
     task_id: jlong,
     document_id: jlong,
     version: jlong,
+    read: JString<'local>,
 ) -> jstring {
-    answer(&mut env, |_| {
-        with_store(|store| relink_task(store, task_id, document_id, version))
+    answer(&mut env, |env| {
+        let read = text(env, &read)?;
+        with_store(|store| relink_task(store, task_id, document_id, version, &read))
     })
 }
 
@@ -3860,7 +3888,7 @@ mod tests {
         sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         let id = phone.list_tasks().unwrap().into_iter().find(|t| t.title == "Sair do celular").unwrap().id;
         let version = phone.item_version("task", id).unwrap().version;
-        delete_task(&mut phone, id, version).unwrap();
+        delete_task(&mut phone, id, version, "").unwrap();
         let sent = sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         assert_eq!(sent["written"], json!(true));
         std::fs::copy(&work, &drive).unwrap();

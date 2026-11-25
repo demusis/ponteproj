@@ -605,6 +605,63 @@ pub fn follow_ups_due_today<'a>(
     list.into_iter().map(|(_, f)| f).collect()
 }
 
+/// The numbers of `ids` that name a task of this library (in the Lixeira
+/// too), in their order: a number of a task purged here names nothing, and
+/// is never kept nor sent (review F3.2, F1).
+pub(crate) fn live_task_ids(conn: &rusqlite::Connection, ids: &[i64]) -> Result<Vec<i64>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let here = conn
+            .query_row("SELECT 1 FROM tasks WHERE id=?1", [id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if here {
+            out.push(*id);
+        }
+    }
+    Ok(out)
+}
+
+/// Takes out of every atendimento the numbers of the tasks this library no
+/// longer has: run in the transaction that purged them (a task, or the
+/// record its tasks belong to), on every device that replays the purge,
+/// as a restore repairs the dependencies. A row that cannot be read here is
+/// left as it is.
+pub(crate) fn prune_dead_task_ids(tx: &rusqlite::Connection) -> Result<()> {
+    let kept: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='saiop_attendances')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !kept {
+        return Ok(());
+    }
+    let rows = tx
+        .prepare("SELECT id,payload FROM saiop_attendances")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, blob) in rows {
+        let Some(mut a) = unseal(&blob)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SaiopAttendance>(&bytes).ok())
+        else {
+            continue;
+        };
+        if a.task_ids.is_empty() {
+            continue;
+        }
+        let live = live_task_ids(tx, &a.task_ids)?;
+        if live.len() != a.task_ids.len() {
+            a.task_ids = live;
+            tx.execute(
+                "UPDATE saiop_attendances SET payload=?1 WHERE id=?2",
+                params![seal(&serde_json::to_vec(&a)?)?, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// "Registrar cobrança…": acrescenta à linha do tempo do atendimento o
     /// contato (`contact`, vazio = "Cobrado por telefone") e, se `next` vier,
@@ -1252,6 +1309,11 @@ impl Store {
         expected_version: Option<i64>,
         by_person: bool,
     ) -> Result<i64> {
+        // A task this library no longer has is not named: its number would
+        // be proved by nothing (review F3.2, F1), before any proof is taken.
+        let mut live = attendance.clone();
+        live.task_ids = live_task_ids(&self.conn, &live.task_ids)?;
+        let attendance = &live;
         ensure!(
             !attendance.reference_raw.trim().is_empty() || !attendance.subject.trim().is_empty(),
             "Informe a referência (processo, documento ou código provisório) ou o assunto do atendimento."
@@ -1314,6 +1376,9 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let today = Local::now().format("%Y-%m-%d").to_string();
         let mut next = attendance.clone();
+        // Only tasks this library has (a change of another device may still
+        // name one purged here).
+        next.task_ids = live_task_ids(tx, &next.task_ids)?;
         next.reference_raw = next.reference_raw.trim().to_owned();
         next.reference_norm = normalize_reference(&next.reference_raw);
         next.subject = next.subject.trim().to_owned();

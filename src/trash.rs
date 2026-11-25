@@ -795,6 +795,8 @@ impl Store {
                     [target.id],
                 )?;
                 tx.execute("DELETE FROM documents WHERE id=?1", [target.id])?;
+                // Its tasks went with it.
+                crate::saiop::prune_dead_task_ids(&tx)?;
             }
             Kind::Capture => {
                 let current: Option<i64> = tx
@@ -820,6 +822,7 @@ impl Store {
                     [target.id],
                 )?;
                 tx.execute("DELETE FROM tasks WHERE id=?1", [target.id])?;
+                crate::saiop::prune_dead_task_ids(&tx)?;
             }
             Kind::Attachment => {
                 tx.execute("DELETE FROM attachments WHERE id=?1", [target.id])?;

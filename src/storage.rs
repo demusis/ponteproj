@@ -1781,6 +1781,8 @@ impl Store {
             tx.execute("DELETE FROM documents WHERE id=?1", [id])? == 1,
             "Documento não encontrado."
         );
+        // Its tasks went with it: no atendimento keeps their numbers.
+        crate::saiop::prune_dead_task_ids(&tx)?;
         crate::intranet::record_mutation(
             &tx,
             &actor,

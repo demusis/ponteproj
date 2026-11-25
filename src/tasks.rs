@@ -837,20 +837,38 @@ pub(crate) fn write_task(
     write_task_with_graph(tx, actor, task, expected_version, None, false)
 }
 
-/// What a write by uid says when two rows hold the uid it looks for: it
-/// writes neither (`desenho-f3-v2.md` §2.9).
-pub(crate) const DUPLICATED: &str = "Há duas tarefas com a mesma identidade (tarefa duplicada): nada foi gravado. Abra a lista de tarefas, confira as duas e apague a que sobra antes de tentar de novo.";
+/// What a write by uid says when two rows hold the uid it looks for (it
+/// writes neither, `desenho-f3-v2.md` §2.9), with where the two are: a
+/// task sent to the Lixeira still holds its uid until it is deleted for
+/// good there.
+fn duplicated(in_lixeira: usize) -> String {
+    let start = "Há duas tarefas com a mesma identidade (tarefa duplicada) e nada foi gravado;";
+    let way = match in_lixeira {
+        0 => "as duas estão na lista de tarefas: confira-as, exclua a que sobra e depois apague-a de vez pela Lixeira (só excluir a deixa na Lixeira, ainda com a mesma identidade).",
+        1 => "uma está na lista de tarefas e a outra na Lixeira: se a da Lixeira sobra, apague de vez a da Lixeira; se é a da lista que sobra, exclua-a, restaure a outra e apague de vez a excluída.",
+        _ => "as duas estão na Lixeira: restaure a que fica e apague de vez a outra.",
+    };
+    format!("{start} {way}")
+}
 
 /// The one row whose uid is `uid` (number and payload), `None` when none
-/// is; refused with [`DUPLICATED`] when two are. A write that finds its
-/// task by uid never picks one of two by its number here: the numbers of
-/// tasks differ between devices (F3.2).
+/// is; refused when two are ([`duplicated`]). A write that finds its task
+/// by uid never picks one of two by its number here: the numbers of tasks
+/// differ between devices (F3.2).
 pub(crate) fn task_by_uid(conn: &Connection, uid: &str) -> Result<Option<(i64, Vec<u8>)>> {
     let rows = conn
         .prepare("SELECT id,payload FROM tasks WHERE uid=?1 ORDER BY id LIMIT 2")?
         .query_map([uid], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(i64, Vec<u8>)>>>()?;
-    ensure!(rows.len() < 2, DUPLICATED);
+    if rows.len() > 1 {
+        let mut in_lixeira = 0;
+        for (id, _) in &rows {
+            if crate::trash::require_active_task(conn, *id).is_err() {
+                in_lixeira += 1;
+            }
+        }
+        anyhow::bail!(duplicated(in_lixeira));
+    }
     Ok(rows.into_iter().next())
 }
 

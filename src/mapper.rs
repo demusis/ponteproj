@@ -108,12 +108,17 @@ pub(crate) fn plan(
         }
         let mut map = BTreeMap::new();
         let mut rest = Vec::new();
+        // A number here is given to one row of the copy only: a row here
+        // found under two identities (its own and the one a binding gave
+        // it) never names two rows of the copy; the second gets a number of
+        // its own (review F3.2, F4).
+        let mut given = std::collections::HashSet::new();
         for (_, id) in rows.iter().filter(|(k, _)| k == kind) {
             match carried.get(&(*kind, *id)).and_then(|i| here.get(*i)) {
-                Some(local) => {
+                Some(local) if given.insert(*local) => {
                     map.insert(*id, *local);
                 }
-                None => rest.push(*id),
+                _ => rest.push(*id),
             }
         }
         // Every number here is at or below the floor: a reserved one meets
@@ -131,6 +136,11 @@ pub(crate) fn plan(
             top += 1;
             map.insert(id, top);
         }
+        debug_assert_eq!(
+            map.values().collect::<std::collections::HashSet<_>>().len(),
+            map.len(),
+            "the mapping of {kind} is one-to-one"
+        );
         out.0.insert(kind, map);
     }
     Ok(out)
@@ -371,6 +381,16 @@ pub(crate) fn apply(snapshot: &CabinetSnapshot, m: &Mapping) -> CabinetSnapshot 
         }
         Site::One(_) => {}
     });
+    // A list names only the tasks the copy has: a number of a task the copy
+    // lost leaves the list, never stays as 0 (review F3.2, F3).
+    if m.0.contains_key("task") {
+        for t in &mut s.tasks {
+            t.dependencies.retain(|id| *id > 0);
+        }
+        for a in &mut s.saiop_attendances {
+            a.attendance.task_ids.retain(|id| *id > 0);
+        }
+    }
     for IdentRow(kind, row, _) in &mut s.idents {
         if let Some(Some(here)) = m.get(kind, *row) {
             *row = here;

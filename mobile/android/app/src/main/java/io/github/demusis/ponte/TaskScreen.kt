@@ -135,6 +135,8 @@ private fun TaskLoaded(
     var unlinking by rememberSaveable { mutableStateOf(false) }
     var deleting by rememberSaveable { mutableStateOf(false) }
     val changed = draft.changed
+    // Moving the task waits for what was typed to be saved (TaskRules.relinkRefusal).
+    val relinkable = TaskRules.relinkRefusal(draft) == null
     val conflict = draft.conflict || state.conflict
     val message = if (draft.conflict) TaskRules.CHANGED else state.formError
     val linked = task.documentId > 0
@@ -158,8 +160,8 @@ private fun TaskLoaded(
         menu = { dismiss ->
             if (linked) {
                 DropdownMenuItem(
-                    text = { Text("Desvincular do documento", fontSize = 16.sp, color = if (!changed && !state.busy) c.error else c.muted) },
-                    enabled = !changed && !state.busy,
+                    text = { Text("Desvincular do documento", fontSize = 16.sp, color = if (relinkable && !state.busy) c.error else c.muted) },
+                    enabled = relinkable && !state.busy,
                     onClick = { dismiss(); unlinking = true }
                 )
             }
@@ -271,7 +273,7 @@ private fun TaskLoaded(
                 }
             }
             if (task.checklist.isNotEmpty()) Checklist(task.checklist)
-            DocumentActions(linked, enabled = !changed && !state.busy, changed = changed, onLink = onLink)
+            DocumentActions(linked, enabled = relinkable && !state.busy, refusal = TaskRules.relinkRefusal(draft), onLink = onLink)
         }
     }
 
@@ -369,13 +371,13 @@ private fun Checklist(items: List<ChecklistItem>) {
 
 /** Link or change the document. Waits for the changes to be saved first. (Unlinking is in the "⋮" menu.) */
 @Composable
-private fun DocumentActions(linked: Boolean, enabled: Boolean, changed: Boolean, onLink: () -> Unit) {
+private fun DocumentActions(linked: Boolean, enabled: Boolean, refusal: String?, onLink: () -> Unit) {
     val c = Ponte.colors
     SectionHeader("Documento da tarefa")
     SectionAction(if (linked) "Trocar de documento…" else "Vincular a um documento…", onLink, enabled = enabled)
-    if (changed) {
+    if (refusal != null) {
         Text(
-            "Salve as alterações antes de trocar o documento.", Modifier.padding(horizontal = ROW_MARGIN, vertical = 4.dp),
+            refusal, Modifier.padding(horizontal = ROW_MARGIN, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall, color = c.muted
         )
     }

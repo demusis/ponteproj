@@ -237,6 +237,9 @@ internal object TaskRules {
      */
     fun reconcile(draft: TaskDraft, task: TaskDetail, epoch: Int): TaskDraft = when {
         draft.epoch != epoch -> start(task, epoch)
+        // Same version, nothing typed, but the core says another content (a mark kept from before a
+        // change this phone made): start over from the stored task, never keep a stale mark.
+        draft.baseVersion == task.version && !draft.changed && draft.baseRead != task.read -> start(task, epoch)
         draft.baseVersion == task.version -> draft.copy(conflict = false)
         !draft.changed -> start(task, epoch)
         draft.baseRead.isNotEmpty() && draft.baseRead == task.read -> draft.copy(baseVersion = task.version, conflict = false)
@@ -244,6 +247,12 @@ internal object TaskRules {
     }
 
     fun isConflict(message: String) = message == CHANGED
+
+    /** What the screen says when the person asks to move a task with typed changes not saved yet. */
+    const val SAVE_BEFORE_RELINK = "Salve as alterações antes de trocar o documento."
+
+    /** Why the task cannot change document now (something typed is not saved), or null. */
+    fun relinkRefusal(draft: TaskDraft): String? = if (draft.changed) SAVE_BEFORE_RELINK else null
 
     /**
      * The stack after opening task [id]: at most one task screen, always the new one on top. What was

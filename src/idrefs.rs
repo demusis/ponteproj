@@ -247,15 +247,27 @@ fn resolve_ref(site: &Ref, frame: &dyn IdentFrame, frame_holds: bool) -> Result<
             Some(row) => Ok(row),
             None => by_ends(),
         },
-        // A mapped kind's number is this library's own, never the copy's:
-        // it holds nowhere else (obligation (c), F3.1a).
-        Proof::Frame if frame_holds && !crate::mapper::addressed(crate::idents::kind_of(kind)) => {
+        // A `Frame` holds in the identical frame for every kind the first
+        // level-2 release did not map: a build that maps a kind never writes
+        // `Frame` for it ([`prove`] writes `Unprovable`), so a `Frame` of a
+        // kind mapped later (a task) comes from a build that numbered it as
+        // the copy, and the wire is the same for every level-2 build (v2
+        // §2.4, frozen rule 6). The kinds that release mapped never hold
+        // (obligation (c), F3.1a).
+        Proof::Frame if frame_holds && !FIRST_ADDRESSED.contains(&crate::idents::kind_of(kind)) => {
             Ok(site.row)
         }
         Proof::Unprovable => by_ends(),
         Proof::Frame => Err(UNPROVEN.into()),
     }
 }
+
+/// The kinds Ponte 0.52.0, the first release of level 2, addresses by
+/// identity: no level-2 build ever wrote `Frame` for them. Fixed: the
+/// families mapped later keep accepting the `Frame` of a build that did not
+/// map them yet.
+pub(crate) const FIRST_ADDRESSED: &[&str] =
+    &["document", "capture", "note", "draft", "analysis", "link"];
 
 /// What a walk does with one site: its kind and its number, which it may
 /// change (a translation) or only read.

@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -295,9 +296,19 @@ internal fun ProjectFormScreen(
         }
         return
     }
-    // A new epoch or another stored content starts the form over from the stored project; a version that
-    // moved alone (another device's replay) keeps what was typed, and the save goes on (the core compares).
-    key(state.epoch, project?.read?.ifEmpty { null } ?: project?.version ?: 0L) { ProjectFormLoaded(uid, project, state, assignees, myName, onBack, onSave, onReload) }
+    // The form follows the stored content it started from ([pinned]): a version that moved alone keeps the
+    // form as it is (the core compares the content on save); another content starts it over when nothing was
+    // typed, and otherwise keeps the typing and flags the conflict, as the task screen does (ProjectRules.follow).
+    val current = ProjectRules.mark(project)
+    var pinned by rememberSaveable(state.epoch) { mutableStateOf(current) }
+    var dirty by rememberSaveable(state.epoch) { mutableStateOf(false) }
+    val (follows, elsewhere) = ProjectRules.follow(pinned, current, dirty)
+    LaunchedEffect(follows) { if (follows != pinned) pinned = follows }
+    // The project as the form started from it.
+    val base = remember(state.epoch, pinned) { project }
+    key(state.epoch, pinned) {
+        ProjectFormLoaded(uid, base, state, elsewhere, assignees, myName, onBack, onSave, onReload) { dirty = it }
+    }
 }
 
 @Composable
@@ -305,11 +316,14 @@ private fun ProjectFormLoaded(
     uid: String,
     project: ProjectItem?,
     state: ProjectEditState,
+    /** The stored project changed elsewhere while something is typed: nothing can be saved over it. */
+    elsewhere: Boolean,
     assignees: List<String>,
     myName: String,
     onBack: () -> Unit,
     onSave: (ProjectForm, Long) -> Unit,
-    onReload: () -> Unit
+    onReload: () -> Unit,
+    onDirty: (Boolean) -> Unit
 ) {
     val c = Ponte.colors
     val saved = project?.let { ProjectForm.of(it) } ?: ProjectForm()
@@ -323,6 +337,9 @@ private fun ProjectFormLoaded(
     var asking by rememberSaveable { mutableStateOf(false) }
     val form = ProjectForm(name, objective, assignee, status, start, target)
     val changed = form.changedFrom(saved)
+    LaunchedEffect(changed) { onDirty(changed) }
+    val conflict = state.conflict || elsewhere
+    val error = if (state.error.isEmpty() && elsewhere) ProjectRules.CHANGED else state.error
     val problem = ProjectRules.formProblem(form)
     val leave = { if (changed) asking = true else onBack() }
     val isNew = uid.isEmpty()
@@ -332,10 +349,10 @@ private fun ProjectFormLoaded(
     DetailScaffold(
         title = if (isNew) "Novo projeto" else "Editar projeto", onBack = { if (!state.busy) leave() }, close = true,
         footer = {
-            if (state.error.isNotEmpty()) {
-                Notice(state.error, tone = Tone.ERROR, modifier = Modifier.padding(bottom = if (state.conflict) 4.dp else 12.dp))
+            if (error.isNotEmpty()) {
+                Notice(error, tone = Tone.ERROR, modifier = Modifier.padding(bottom = if (conflict) 4.dp else 12.dp))
             }
-            if (state.conflict) {
+            if (conflict) {
                 TextButton(onClick = onReload, modifier = Modifier.padding(bottom = 8.dp)) {
                     Text("Ver a versão atual", color = c.accent, fontWeight = FontWeight.SemiBold)
                 }
@@ -343,7 +360,7 @@ private fun ProjectFormLoaded(
             PrimaryButton(
                 if (isNew) "Criar projeto" else "Salvar",
                 onClick = { if (problem.isNotEmpty()) tried = true else onSave(form, project?.version ?: 0L) },
-                enabled = (isNew || changed) && !state.conflict, loading = state.busy
+                enabled = (isNew || changed) && !conflict, loading = state.busy
             )
         }
     ) {
