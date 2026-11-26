@@ -4080,6 +4080,18 @@ impl Store {
         mutation: IntranetMutation,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<MutationReply> {
+        self.execute_prepared(actor, mutation, target, None)
+    }
+
+    /// [`Store::execute_bound`] with the slow part of the change already
+    /// done (`prepared`, see [`Store::prepare_slow_part`]).
+    fn execute_prepared(
+        &mut self,
+        actor: &str,
+        mutation: IntranetMutation,
+        target: Option<&crate::idrefs::ManualTarget>,
+        prepared: Option<Prepared>,
+    ) -> Result<MutationReply> {
         let prev_suppress = self.suppress_remote;
         let prev_actor = std::mem::replace(&mut self.actor_override, actor.trim().to_owned());
         self.suppress_remote = true;
@@ -4087,9 +4099,13 @@ impl Store {
             IntranetMutation::ImportCapture { capture } => self
                 .import_capture_to(&capture, target)
                 .map(MutationReply::Receipt),
-            IntranetMutation::ImportBundle { capture, files } => self
-                .import_bundle_to(&capture, &files, target)
-                .map(MutationReply::Receipt),
+            IntranetMutation::ImportBundle { capture, files } => match prepared {
+                Some(Prepared::Bundle(bundle)) => {
+                    self.import_capture_with_files(&bundle.capture, &bundle.files, target)
+                }
+                _ => self.import_bundle_to(&capture, &files, target),
+            }
+            .map(MutationReply::Receipt),
             IntranetMutation::SaveNote {
                 document_id,
                 note,
@@ -4218,9 +4234,13 @@ impl Store {
             IntranetMutation::RecordGeneration { record } => self
                 .record_generation(&record)
                 .map(|()| MutationReply::Unit),
-            IntranetMutation::ExtractAttachmentText { attachment_id } => self
-                .extract_attachment_text(attachment_id)
-                .map(|_| MutationReply::Unit),
+            IntranetMutation::ExtractAttachmentText { attachment_id } => match prepared {
+                Some(Prepared::Text(value)) if value.attachment_id == attachment_id => {
+                    self.store_attachment_text(value)
+                }
+                _ => self.extract_attachment_text(attachment_id),
+            }
+            .map(|_| MutationReply::Unit),
             IntranetMutation::ReviewAttachmentText {
                 attachment_id,
                 text,
@@ -8463,8 +8483,13 @@ impl Store {
         identity: Option<(String, bool)>,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<MutationReply> {
-        let (reply, closed) = self
-            .in_one_transaction(|store| store.apply_and_queue(actor, mutation, identity, target))?;
+        // The slow part of the change (the text of a file, the PDFs of an
+        // import) is read before the write lock is taken: the transaction
+        // only stores it, and other writers do not wait for it.
+        let prepared = self.prepare_slow_part(&mutation)?;
+        let (reply, closed) = self.in_one_transaction(|store| {
+            store.apply_and_queue(actor, mutation, prepared, identity, target)
+        })?;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(pause) =
             crate::idents::hooks::AFTER_LOCAL_COMMIT.with(|h| h.borrow_mut().take())
@@ -8486,6 +8511,7 @@ impl Store {
         &mut self,
         actor: &str,
         mutation: IntranetMutation,
+        prepared: Option<Prepared>,
         identity: Option<(String, bool)>,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<(MutationReply, Result<()>)> {
@@ -8494,7 +8520,8 @@ impl Store {
         // The proofs of what the change and its base name, before it runs.
         let refs = crate::idrefs::Refs::capture(&self.conn, &queued_mutation, base.as_ref())?
             .map(|refs| with_target(refs, &queued_mutation, target));
-        let logged = self.run_logged(|store| store.execute_bound(actor, mutation, target))?;
+        let logged =
+            self.run_logged(|store| store.execute_prepared(actor, mutation, target, prepared))?;
         let reply = match logged.result {
             Ok(reply) => reply,
             Err(error) => {
@@ -8505,6 +8532,15 @@ impl Store {
                 });
             }
         };
+        // A step of the change that swallowed an error the database answered
+        // by undoing the whole transaction (disk full, out of memory) leaves
+        // this connection outside it: nothing more is written, the queue
+        // entry least of all.
+        ensure!(
+            !self.conn.is_autocommit(),
+            "{}",
+            crate::storage::TRANSACTION_LOST
+        );
         let queued_mutation = self.carry_store_stamps(queued_mutation, &reply);
         let created = crate::idmap::created_ids(&*self, &queued_mutation, &reply)?;
         // The change is applied: it is queued whatever happens to its
@@ -8533,6 +8569,22 @@ impl Store {
             pause();
         }
         Ok((reply, logged.closed))
+    }
+
+    /// The slow part of `mutation`, done before the write lock is taken: the
+    /// text of the file of an example, the PDFs of an import. Inside the
+    /// transaction only its result is stored ([`Store::execute_prepared`]).
+    /// A refusal here is the change's own (nothing was applied).
+    fn prepare_slow_part(&self, mutation: &IntranetMutation) -> Result<Option<Prepared>> {
+        Ok(match mutation {
+            IntranetMutation::ExtractAttachmentText { attachment_id } => {
+                Some(Prepared::Text(self.read_attachment_text(*attachment_id)?))
+            }
+            IntranetMutation::ImportBundle { capture, files } => Some(Prepared::Bundle(
+                crate::files::prepare_bundle(capture, files)?,
+            )),
+            _ => None,
+        })
     }
 
     /// What the store stamped when it applied `mutation` here goes with the
@@ -9327,6 +9379,7 @@ impl Store {
         match resolution {
             ConflictResolution::KeepHost => {
                 // Mantém a versão que já está no anfitrião (e sincronizada localmente) e remove o alerta de choque.
+                retire_conflict(&self.conn, conflict_id)
             }
             ConflictResolution::KeepLocal => {
                 // An edit of a manual record is applied again only to the
@@ -9335,12 +9388,7 @@ impl Store {
                     .revalidated_manual_edit(&conflict)
                     .map_err(anyhow::Error::msg)?;
                 let rebased = self.rebase_mutation_to_current(mutation)?;
-                let cfg = self.load_intranet_config()?;
-                if cfg.mode.queues_changes() {
-                    self.remote_mutate_to(&cfg, rebased, target.as_ref())?;
-                } else {
-                    self.execute_bound(&conflict.actor, rebased, target.as_ref())?;
-                }
+                self.redo_and_retire(&conflict.actor, rebased, target.as_ref(), conflict_id)
             }
             ConflictResolution::Merge => {
                 let (mutation, target) = self
@@ -9348,16 +9396,37 @@ impl Store {
                     .map_err(anyhow::Error::msg)?;
                 let merged =
                     self.build_merged_mutation(&conflict.actor, mutation, conflict.base.as_ref())?;
-                let cfg = self.load_intranet_config()?;
-                if cfg.mode.queues_changes() {
-                    self.remote_mutate_to(&cfg, merged, target.as_ref())?;
-                } else {
-                    self.execute_bound(&conflict.actor, merged, target.as_ref())?;
-                }
+                self.redo_and_retire(&conflict.actor, merged, target.as_ref(), conflict_id)
             }
         }
-        retire_conflict(&self.conn, conflict_id)?;
-        Ok(())
+    }
+
+    /// Applies again, as `actor`, the change a card kept (as the person
+    /// chose it) and retires the card. In the shared folder both are written
+    /// in one transaction: a crash leaves the card with nothing applied, or
+    /// the change applied and queued without its card, never both. On a
+    /// client the change is a request to the main computer, which no local
+    /// transaction can hold.
+    fn redo_and_retire(
+        &mut self,
+        actor: &str,
+        mutation: IntranetMutation,
+        target: Option<&crate::idrefs::ManualTarget>,
+        conflict_id: i64,
+    ) -> Result<()> {
+        let cfg = self.load_intranet_config()?;
+        if cfg.mode == IntranetMode::SharedFolder {
+            return self.in_one_transaction(|store| {
+                store.remote_mutate_to(&cfg, mutation, target)?;
+                retire_conflict(&store.conn, conflict_id)
+            });
+        }
+        if cfg.mode.queues_changes() {
+            self.remote_mutate_to(&cfg, mutation, target)?;
+        } else {
+            self.execute_bound(actor, mutation, target)?;
+        }
+        retire_conflict(&self.conn, conflict_id)
     }
 
     fn rebase_mutation_to_current(&self, mutation: IntranetMutation) -> Result<IntranetMutation> {
@@ -12507,6 +12576,16 @@ impl PlainEditFrame for CabinetSnapshot {
             _ => None,
         }
     }
+}
+
+/// The slow part of a change queued here, done before its transaction took
+/// the write lock (`Store::prepare_slow_part`).
+enum Prepared {
+    /// The text read from the file of an example, stored only while the
+    /// file is still the one it was read from.
+    Text(crate::extraction::AttachmentText),
+    /// A record with its PDFs checked and their text read.
+    Bundle(crate::files::PreparedBundle),
 }
 
 /// `refs` naming, for a numbered manual edit, the record `target` names

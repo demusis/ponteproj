@@ -1634,7 +1634,9 @@ pub mod hooks {
         /// is exported.
         pub static PEEK_TEMP: RefCell<Option<Peek>> = RefCell::new(None);
         /// Runs once in `queue_locally_as`, after the change applied here
-        /// was committed (with its queue entry, in the same transaction).
+        /// was committed with its queue entry (released into the enclosing
+        /// transaction when there is one: a card resolved in the shared
+        /// folder).
         pub static AFTER_LOCAL_COMMIT: RefCell<Option<Pause>> = RefCell::new(None);
         /// Runs once in `queue_locally_as`, inside its transaction, after the
         /// change was applied here and its queue entry written, before both

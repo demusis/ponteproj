@@ -1174,9 +1174,12 @@ impl Store {
         number: &str,
         outcome: Result<()>,
     ) -> Result<()> {
+        // In a transaction of its own (or of the change that caused it):
+        // never committed alone after the database undid that change.
+        let tx = crate::storage::write_tx(&self.conn)?;
         match outcome {
             Ok(()) => {
-                self.conn.execute(
+                tx.execute(
                     "DELETE FROM saiop_auto_failures WHERE document_id = ?1",
                     params![document_id],
                 )?;
@@ -1188,13 +1191,14 @@ impl Store {
                     message: format!("{error:#}"),
                     at: Utc::now().to_rfc3339(),
                 };
-                self.conn.execute(
+                tx.execute(
                     "INSERT INTO saiop_auto_failures(document_id, payload) VALUES(?1, ?2)
                      ON CONFLICT(document_id) DO UPDATE SET payload = excluded.payload",
                     params![document_id, seal(&serde_json::to_vec(&failure)?)?],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 

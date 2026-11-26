@@ -63,6 +63,125 @@ pub fn downloadable_url(raw: &str) -> bool {
         && !url.path().contains(';')
 }
 
+/// A record imported with its PDFs as it is stored: each PDF checked and
+/// decoded, and its text read into the record. Reads nothing from the
+/// library and writes nothing. Slow for large PDFs: a change queued here
+/// prepares it before taking the write lock, and only the import of the
+/// result runs inside the transaction.
+pub(crate) struct PreparedBundle {
+    pub capture: Capture,
+    pub files: Vec<PreparedFile>,
+}
+
+/// Prepares the import of `original` with the PDFs `inputs` (see
+/// [`PreparedBundle`]).
+pub(crate) fn prepare_bundle(original: &Capture, inputs: &[FileInput]) -> Result<PreparedBundle> {
+    original.validate()?;
+    ensure!(inputs.len() <= 10, "Máximo de 10 PDFs por importação.");
+    let mut capture = original.clone();
+    let mut files = Vec::new();
+    let mut total = 0;
+    let mut manifest = String::new();
+    let mut sorted = inputs.to_vec();
+    sorted.sort_by(|a, b| a.url.cmp(&b.url));
+    for (index, input) in sorted.iter().enumerate() {
+        ensure!(
+            index == 0 || sorted[index - 1].url != input.url,
+            "Arquivo repetido na importação."
+        );
+        ensure!(
+            downloadable_url(&input.url),
+            "Endereço de arquivo não aceito."
+        );
+        let reference = original
+            .references
+            .iter()
+            .find(|r| r.url == input.url && matches!(r.kind.as_str(), "original" | "attachment"))
+            .context("O arquivo não corresponde às referências desta importação.")?;
+        ensure!(
+            input.data_base64.len() <= MAX_FILE_BYTES.div_ceil(3) * 4,
+            "O PDF é maior que 8 MB."
+        );
+        let data = STANDARD
+            .decode(&input.data_base64)
+            .context("Arquivo recebido com defeito.")?;
+        total += data.len();
+        ensure!(
+            data.len() <= MAX_FILE_BYTES && total <= MAX_TOTAL_BYTES,
+            "Os arquivos passam do tamanho permitido."
+        );
+        ensure!(
+            data.starts_with(b"%PDF-"),
+            "O SIGADOC não devolveu um PDF; a sessão pode ter expirado. Entre de novo no SIGADOC e importe outra vez."
+        );
+        let hash = format!("{:x}", Sha256::digest(&data));
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::DURING_EXTRACTION.with(|h| h.borrow_mut().take())
+        {
+            pause();
+        }
+        let text = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data))
+            .ok()
+            .and_then(Result::ok);
+        let text_status = match text {
+            Some(text) if !text.trim().is_empty() => {
+                let section = format!(
+                    "\n\n════════ PDF: {} ════════\n{}",
+                    reference.label,
+                    text.trim()
+                );
+                if capture.text.len() + section.len() <= MAX_CAPTURE_TEXT_BYTES {
+                    capture.text.push_str(&section);
+                    "Texto extraído e incluído na busca e na análise".to_owned()
+                } else {
+                    "PDF salvo; texto não incluído porque excede o limite de 500 KiB da captura"
+                        .to_owned()
+                }
+            }
+            _ => "PDF salvo sem texto extraível; pode exigir OCR ou estar protegido".to_owned(),
+        };
+        if !text_status.starts_with("Texto extraído") {
+            capture
+                .coverage
+                .pending
+                .push(format!("{}: {text_status}", reference.label));
+        }
+        manifest.push_str(&format!("{}\n{hash}\n", input.url));
+        files.push(PreparedFile {
+            summary: FileSummary {
+                id: 0,
+                label: reference.label.clone(),
+                url: input.url.clone(),
+                sha256: hash,
+                size: data.len(),
+                text_status,
+            },
+            data,
+        });
+    }
+    if !files.is_empty() {
+        capture.metadata.insert(
+            "downloaded_files_sha256".into(),
+            format!("{:x}", Sha256::digest(manifest.as_bytes())),
+        );
+        capture.coverage.recognized.push(format!(
+            "{} PDF(s) baixado(s) e protegido(s) no acervo local",
+            files.len()
+        ));
+        capture.coverage.pending.retain(|p| {
+            !p.contains("nenhum arquivo foi baixado")
+                && !p.contains("arquivos anexos ainda não foram baixados")
+        });
+        if original.references.iter().any(|r| {
+            matches!(r.kind.as_str(), "original" | "attachment")
+                && !files.iter().any(|f| f.summary.url == r.url)
+        }) {
+            capture.coverage.pending.push("Há referências a arquivos que não foram baixados; confira as pendências específicas".into());
+        }
+    }
+    Ok(PreparedBundle { capture, files })
+}
+
 impl Store {
     pub(crate) fn ensure_files(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -101,113 +220,8 @@ impl Store {
                 _ => anyhow::bail!("O computador principal respondeu de forma inesperada ao importar os arquivos. Tente de novo."),
             }
         }
-        original.validate()?;
-        ensure!(inputs.len() <= 10, "Máximo de 10 PDFs por importação.");
-        let mut capture = original.clone();
-        let mut files = Vec::new();
-        let mut total = 0;
-        let mut manifest = String::new();
-        let mut sorted = inputs.to_vec();
-        sorted.sort_by(|a, b| a.url.cmp(&b.url));
-        for (index, input) in sorted.iter().enumerate() {
-            ensure!(
-                index == 0 || sorted[index - 1].url != input.url,
-                "Arquivo repetido na importação."
-            );
-            ensure!(
-                downloadable_url(&input.url),
-                "Endereço de arquivo não aceito."
-            );
-            let reference = original
-                .references
-                .iter()
-                .find(|r| {
-                    r.url == input.url && matches!(r.kind.as_str(), "original" | "attachment")
-                })
-                .context("O arquivo não corresponde às referências desta importação.")?;
-            ensure!(
-                input.data_base64.len() <= MAX_FILE_BYTES.div_ceil(3) * 4,
-                "O PDF é maior que 8 MB."
-            );
-            let data = STANDARD
-                .decode(&input.data_base64)
-                .context("Arquivo recebido com defeito.")?;
-            total += data.len();
-            ensure!(
-                data.len() <= MAX_FILE_BYTES && total <= MAX_TOTAL_BYTES,
-                "Os arquivos passam do tamanho permitido."
-            );
-            ensure!(
-                data.starts_with(b"%PDF-"),
-                "O SIGADOC não devolveu um PDF; a sessão pode ter expirado. Entre de novo no SIGADOC e importe outra vez."
-            );
-            let hash = format!("{:x}", Sha256::digest(&data));
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(pause) =
-                crate::idents::hooks::DURING_EXTRACTION.with(|h| h.borrow_mut().take())
-            {
-                pause();
-            }
-            let text = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data))
-                .ok()
-                .and_then(Result::ok);
-            let text_status = match text {
-                Some(text) if !text.trim().is_empty() => {
-                    let section = format!(
-                        "\n\n════════ PDF: {} ════════\n{}",
-                        reference.label,
-                        text.trim()
-                    );
-                    if capture.text.len() + section.len() <= MAX_CAPTURE_TEXT_BYTES {
-                        capture.text.push_str(&section);
-                        "Texto extraído e incluído na busca e na análise".to_owned()
-                    } else {
-                        "PDF salvo; texto não incluído porque excede o limite de 500 KiB da captura"
-                            .to_owned()
-                    }
-                }
-                _ => "PDF salvo sem texto extraível; pode exigir OCR ou estar protegido".to_owned(),
-            };
-            if !text_status.starts_with("Texto extraído") {
-                capture
-                    .coverage
-                    .pending
-                    .push(format!("{}: {text_status}", reference.label));
-            }
-            manifest.push_str(&format!("{}\n{hash}\n", input.url));
-            files.push(PreparedFile {
-                summary: FileSummary {
-                    id: 0,
-                    label: reference.label.clone(),
-                    url: input.url.clone(),
-                    sha256: hash,
-                    size: data.len(),
-                    text_status,
-                },
-                data,
-            });
-        }
-        if !files.is_empty() {
-            capture.metadata.insert(
-                "downloaded_files_sha256".into(),
-                format!("{:x}", Sha256::digest(manifest.as_bytes())),
-            );
-            capture.coverage.recognized.push(format!(
-                "{} PDF(s) baixado(s) e protegido(s) no acervo local",
-                files.len()
-            ));
-            capture.coverage.pending.retain(|p| {
-                !p.contains("nenhum arquivo foi baixado")
-                    && !p.contains("arquivos anexos ainda não foram baixados")
-            });
-            if original.references.iter().any(|r| {
-                matches!(r.kind.as_str(), "original" | "attachment")
-                    && !files.iter().any(|f| f.summary.url == r.url)
-            }) {
-                capture.coverage.pending.push("Há referências a arquivos que não foram baixados; confira as pendências específicas".into());
-            }
-        }
-        self.import_capture_with_files(&capture, &files, target)
+        let bundle = prepare_bundle(original, inputs)?;
+        self.import_capture_with_files(&bundle.capture, &bundle.files, target)
     }
     pub fn list_files(&self, capture_id: i64) -> Result<Vec<FileSummary>> {
         let rows = self

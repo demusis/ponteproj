@@ -171,8 +171,15 @@ impl Store {
         } else {
             "BEGIN IMMEDIATE"
         })?;
+        let _enclosing = Enclosing::mark(&self.conn);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)));
         match outcome {
+            // The database undid the transaction under `work` (disk full,
+            // out of memory) and `work` went on: none of it is kept.
+            Ok(Ok(_)) if self.conn.is_autocommit() => {
+                self.abandon_transaction(nested);
+                bail!("{TRANSACTION_LOST}")
+            }
             Ok(Ok(value)) => {
                 match self.conn.execute_batch(if nested {
                     "RELEASE ponte_one"
@@ -212,13 +219,53 @@ impl Store {
     }
 }
 
+/// What a save is told when the database undid its transaction in the
+/// middle (disk full, out of memory) in a step that swallowed the error.
+pub(crate) const TRANSACTION_LOST: &str = "O banco de dados desfez a gravação no meio do caminho (disco cheio ou falta de memória?); nada foi salvo. Tente de novo.";
+
+thread_local! {
+    /// The connections of this thread, by address, inside
+    /// [`Store::in_one_transaction`].
+    static ENCLOSED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn conn_key(conn: &Connection) -> usize {
+    std::ptr::from_ref(conn) as usize
+}
+
+/// Marks a connection as inside [`Store::in_one_transaction`] while it
+/// lives (the connection does not move: the store is borrowed meanwhile).
+struct Enclosing(usize);
+
+impl Enclosing {
+    fn mark(conn: &Connection) -> Self {
+        let key = conn_key(conn);
+        ENCLOSED.with(|e| e.borrow_mut().push(key));
+        Self(key)
+    }
+}
+
+impl Drop for Enclosing {
+    fn drop(&mut self) {
+        ENCLOSED.with(|e| {
+            let mut e = e.borrow_mut();
+            if let Some(at) = e.iter().rposition(|key| *key == self.0) {
+                e.remove(at);
+            }
+        });
+    }
+}
+
 /// A write transaction of the library that nests in the one already open on
 /// its connection. Outside any transaction it is the transaction every write
 /// always opened (`BEGIN IMMEDIATE`). Inside one (a change applied here and
 /// queued with it, [`Store::in_one_transaction`]) it is a savepoint of it:
 /// its commit keeps its writes in the enclosing transaction, which commits
 /// or rolls back all of them at once, and dropping it uncommitted undoes its
-/// own writes only, as its rollback always did.
+/// own writes only, as its rollback always did. On a connection inside
+/// [`Store::in_one_transaction`] found outside any transaction (the database
+/// undid it, and the step that met the error swallowed it) it refuses:
+/// committed alone, its writes would outlive the change they belong to.
 pub(crate) struct WriteTx<'c> {
     conn: &'c Connection,
     /// The transaction it opened; `None` when it is a savepoint.
@@ -232,8 +279,12 @@ pub(crate) struct WriteTx<'c> {
 const NESTED_TX: &str = "ponte_nested";
 
 /// Opens a [`WriteTx`] on `conn`.
-pub(crate) fn write_tx(conn: &Connection) -> rusqlite::Result<WriteTx<'_>> {
+pub(crate) fn write_tx(conn: &Connection) -> Result<WriteTx<'_>> {
     if conn.is_autocommit() {
+        ensure!(
+            !ENCLOSED.with(|e| e.borrow().contains(&conn_key(conn))),
+            "{TRANSACTION_LOST}"
+        );
         let own = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         return Ok(WriteTx {
             conn,
