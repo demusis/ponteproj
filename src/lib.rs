@@ -176,6 +176,10 @@ mod f3b_review_tests;
 /// only).
 #[cfg(test)]
 mod f3b_tests;
+/// The queue of changes made here: a change applied to this library and
+/// its queue entry survive a crash together (tests only).
+#[cfg(test)]
+mod fila_atomica_tests;
 /// The minimum format of each shared folder this device has seen (F2b).
 pub mod formatfloor;
 /// Identities of the items (library schema 22).
