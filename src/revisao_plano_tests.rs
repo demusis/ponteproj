@@ -1182,3 +1182,446 @@ fn the_command_line_is_checked_and_the_output_comes_first() {
     assert_eq!(paths(&answer, "refused"), ["changes.tasks[1]"]);
     assert_eq!(answer["content_in_clear"], true);
 }
+
+// ------------------------------------------------- the review of 263b8e7 --
+
+/// Runs `edit` on the library between the check of the next change and
+/// its write: what a save of the window does when it lands there.
+fn between_check_and_write(edit: impl FnOnce(&mut Store) + 'static) {
+    crate::plan_revision::hooks::BEFORE_WRITE.with(|h| *h.borrow_mut() = Some(Box::new(edit)));
+}
+
+/// A3. `status` alone is written on the version it checked: a save of the
+/// window between the check and the write refuses it, as the screens do.
+///
+/// Red on `263b8e7`: `complete_task` reads the task again and concludes it.
+#[test]
+fn status_alone_is_refused_when_the_task_changed_between_check_and_write() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let id = task_of(&store, 3).id;
+    between_check_and_write(move |store| {
+        let mut task = store
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap();
+        task.notes = "anotada na janela".into();
+        store.save_task(&task).unwrap();
+    });
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 3), json!({"status": "concluida"}))]}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[1]"], "{result}");
+    assert_eq!(
+        entries(&result, "refused")[0]["motivo"],
+        "alterado_depois_da_leitura"
+    );
+    let task = task_of(&store, 3);
+    assert_eq!(task.status, "pendente");
+    assert_eq!(task.notes, "anotada na janela");
+}
+
+/// A4. The refusal of a versioned save (here, the task changed between the
+/// check and the write) is said with the motive and the words of the rule.
+///
+/// Red on `263b8e7`: it comes as `recusado_pelo_acervo`, "Conflito de
+/// edição simultânea".
+#[test]
+fn a_version_refusal_is_said_as_changed_after_the_reading() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let id = task_of(&store, 0).id;
+    between_check_and_write(move |store| {
+        let mut task = store
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap();
+        task.title = "Renomeada na janela".into();
+        store.save_task(&task).unwrap();
+    });
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 0), json!({"set": {"notes": "x"}}))]}
+    });
+    let result = revise(&mut store, &revision, false);
+    let refused = &entries(&result, "refused")[0];
+    assert_eq!(refused["motivo"], "alterado_depois_da_leitura", "{result}");
+    assert!(refused["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("alterado depois da leitura; leia de novo"));
+    assert_eq!(task_of(&store, 0).title, "Renomeada na janela");
+    assert_eq!(task_of(&store, 0).notes, "nota 1");
+}
+
+/// A2. The record is checked and written with no gap: a save of the window
+/// between the check and the write refuses the edit, and the fields the
+/// revision did not name are never written back to what was read.
+///
+/// Red on `263b8e7`: the edit is applied with the fields read before, and
+/// the origin saved in the window goes back to the old one.
+#[test]
+fn the_record_edit_is_refused_when_the_record_changed_between_check_and_write() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let record = record_id(&store);
+    between_check_and_write(move |store| {
+        store
+            .update_manual_document(
+                record,
+                &ManualFields {
+                    kind: "reuniao".into(),
+                    title: "Reunião com o fornecedor".into(),
+                    origin: "Origem corrigida na janela".into(),
+                    document_date: "2026-11-25".into(),
+                    text: ORIGINAL_TEXT.into(),
+                },
+            )
+            .unwrap();
+    });
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"document": with(doc_reading(&read), json!({"text": NEW_TEXT}))}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "refused"), ["changes.document"], "{result}");
+    assert_eq!(
+        entries(&result, "refused")[0]["motivo"],
+        "alterado_depois_da_leitura"
+    );
+    let detail = store.load_document(record).unwrap();
+    assert_eq!(detail.capture.text, ORIGINAL_TEXT);
+    assert_eq!(
+        detail.capture.metadata["origin"],
+        "Origem corrigida na janela"
+    );
+}
+
+/// A2. The same for the Lixeira: the record and a task changed between the
+/// check and the write are not sent there.
+///
+/// Red on `263b8e7`: both go to the Lixeira.
+#[test]
+fn the_lixeira_is_refused_when_the_item_changed_between_check_and_write() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let id = task_of(&store, 3).id;
+    between_check_and_write(move |store| {
+        let mut task = store
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap();
+        task.notes = "anotada na janela".into();
+        store.save_task(&task).unwrap();
+    });
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 3), json!({"trash": true}))]}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[1]"], "{result}");
+    assert!(!crate::trash::contains(&store.conn, Kind::Task, id).unwrap());
+
+    let now = state(&store, PLAN);
+    let record = record_id(&store);
+    between_check_and_write(move |store| {
+        store.save_note(record, "Nota escrita na janela").unwrap();
+        store
+            .update_manual_document(
+                record,
+                &ManualFields {
+                    kind: "reuniao".into(),
+                    title: "Reunião com o fornecedor (janela)".into(),
+                    origin: "Fornecedor X".into(),
+                    document_date: "2026-11-25".into(),
+                    text: ORIGINAL_TEXT.into(),
+                },
+            )
+            .unwrap();
+    });
+    let revision = json!({
+        "request_id": REVISION_2,
+        "changes": {"document": doc_reading(&now), "trash_document": true}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "refused"), ["changes.document"], "{result}");
+    assert!(!crate::trash::contains(&store.conn, Kind::Document, record).unwrap());
+}
+
+/// A1. On a connected computer the revision first brings what the main
+/// computer has: a record and a task changed there after the reading are
+/// refused, never written over.
+///
+/// Red on `263b8e7`: checked against the copy of this computer only, the
+/// record edit and the Lixeira are applied there.
+#[test]
+fn a_connected_computer_brings_the_main_one_before_checking() {
+    let (_dir, mut host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    // A colleague (or the phone) changes the record and a task there.
+    let record = record_id(&host);
+    host.update_manual_document(
+        record,
+        &ManualFields {
+            kind: "reuniao".into(),
+            title: "Reunião com o fornecedor".into(),
+            origin: "Fornecedor X".into(),
+            document_date: "2026-11-25".into(),
+            text: "Escrito no principal.".into(),
+        },
+    )
+    .unwrap();
+    let mut task = task_of(&host, 3);
+    task.notes = "anotada no principal".into();
+    host.save_task(&task).unwrap();
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {
+            "document": with(doc_reading(&read), json!({"text": NEW_TEXT})),
+            "tasks": [with(task_reading(&read, 3), json!({"trash": true}))]
+        }
+    });
+    let result = revise(&mut client, &revision, false);
+    assert_eq!(
+        paths(&result, "refused"),
+        ["changes.document", "changes.tasks[1]"],
+        "{result}"
+    );
+    assert_eq!(record_text(&host), "Escrito no principal.");
+    assert_eq!(task_of(&host, 3).notes, "anotada no principal");
+    // The answer says what the main computer cannot check again.
+    let notices = result["avisos"].as_array().expect("avisos");
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("computador principal")),
+        "{result}"
+    );
+}
+
+/// A5. In the team modes the answer says that what was applied is queued
+/// (or sent) and that `--sync` comes before `--export-state` and before the
+/// revision; alone, it says nothing of the kind.
+///
+/// Red on `263b8e7`: there is no notice.
+#[test]
+fn the_answer_says_how_the_team_receives_the_changes() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 0), json!({"set": {"notes": "x"}}))]}
+    });
+    let alone = revise(&mut store, &revision, true);
+    assert_eq!(alone["avisos"], json!([]), "{alone}");
+
+    let (_dir, _path, mut a, mut b) = two();
+    post(&mut a);
+    fsync(&mut a);
+    fsync(&mut b);
+    let read = state(&a, PLAN);
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 0), json!({"set": {"notes": "x"}}))]}
+    });
+    let result = revise(&mut a, &revision, false);
+    let notices = result["avisos"].as_array().expect("avisos");
+    assert!(
+        notices.iter().any(|n| {
+            let n = n.as_str().unwrap();
+            n.contains("fila") && n.contains("--sync")
+        }),
+        "{result}"
+    );
+}
+
+/// A6. An item whose `--export-state` gave no digest (`content_sha256:
+/// null`) is refused with its own motive, never as changed after the
+/// reading; the file may hand the `null` back.
+///
+/// Red on `263b8e7`: `null` is refused as a file error, and a digest of 64
+/// digits is refused as "alterado depois da leitura".
+#[test]
+fn an_item_without_a_digest_is_refused_as_such() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    // The second task depends on the first, whose uid is lost (a library
+    // damaged): nothing stable names the dependency.
+    let first = task_of(&store, 0).id;
+    let mut second = task_of(&store, 1);
+    second.dependencies = vec![first];
+    store.save_task(&second).unwrap();
+    store
+        .conn
+        .execute("UPDATE tasks SET uid='' WHERE id=?1", [first])
+        .unwrap();
+    let read = state(&store, PLAN);
+    let reading = task_reading(&read, 1);
+    assert_eq!(reading["content_sha256"], Value::Null);
+    for (request, digest) in [(REVISION, Value::Null), (REVISION_2, json!("a".repeat(64)))] {
+        let mut change = with(reading.clone(), json!({"set": {"notes": "x"}}));
+        change["content_sha256"] = digest;
+        let revision = json!({"request_id": request, "changes": {"tasks": [change]}});
+        let result = revise(&mut store, &revision, false);
+        let refused = &entries(&result, "refused")[0];
+        assert_eq!(refused["motivo"], "sem_resumo", "{result}");
+        assert!(!refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("alterado depois da leitura"));
+    }
+    assert_eq!(task_of(&store, 1).notes, "nota 2");
+}
+
+/// A7. A task whose record is in the Lixeira (the task itself is not) is
+/// not "already there": it comes back when the record is restored. The
+/// store cannot send it alone (the screens cannot either), so the change is
+/// refused, saying so.
+///
+/// Red on `263b8e7`: it is answered `unchanged`.
+#[test]
+fn trashing_a_task_of_a_record_in_the_lixeira_is_refused() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let record = record_id(&store);
+    store
+        .trash_item(Target {
+            kind: Kind::Document,
+            id: record,
+        })
+        .unwrap();
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 3), json!({"trash": true}))]}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[1]"], "{result}");
+    let refused = &entries(&result, "refused")[0];
+    assert_eq!(refused["motivo"], "na_lixeira");
+    assert!(refused["reason"].as_str().unwrap().contains("restaurado"));
+}
+
+// ------------------------------------------------- the resume (A8) --
+
+/// A run that stopped after its first change was settled: the change is
+/// answered from the receipt and never applied again, even after the
+/// person changed the item.
+#[test]
+fn a_settled_change_of_an_interrupted_run_is_not_applied_again() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    revise(&mut store, &case_revision(&read), false);
+    crate::plan_revision::hooks::reopen(&store, REVISION, 2, false);
+    let mut task = task_of(&store, 0);
+    task.notes = "editada depois".into();
+    store.save_task(&task).unwrap();
+    let version = store.item_version("task", task.id).unwrap().version;
+    let result = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(result["repeated"], false);
+    // Settled: answered from the receipt. Not settled: looked at again
+    // (they were written, so they are already as asked).
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document", "changes.tasks[1]"],
+        "{result}"
+    );
+    assert_eq!(
+        paths(&result, "unchanged"),
+        ["changes.tasks[2]", "changes.tasks[3]"]
+    );
+    assert_eq!(task_of(&store, 0).notes, "editada depois");
+    assert_eq!(
+        store.item_version("task", task.id).unwrap().version,
+        version
+    );
+}
+
+/// A change started and written by a run that stopped before marking it:
+/// answered as applied by that run, with no new version.
+#[test]
+fn a_started_change_that_was_written_is_said_applied_by_the_run_before() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    revise(&mut store, &case_revision(&read), false);
+    crate::plan_revision::hooks::reopen(&store, REVISION, 2, true);
+    let id = task_of(&store, 1).id;
+    let version = store.item_version("task", id).unwrap().version;
+    let result = revise(&mut store, &case_revision(&read), false);
+    let second = entries(&result, "applied")
+        .iter()
+        .find(|e| e["path"] == "changes.tasks[2]")
+        .expect("applied")
+        .clone();
+    assert!(
+        second["reason"]
+            .as_str()
+            .unwrap()
+            .contains("aplicada pela execução anterior"),
+        "{second}"
+    );
+    assert_eq!(store.item_version("task", id).unwrap().version, version);
+}
+
+/// A change started by a run that stopped before writing it: applied now.
+#[test]
+fn a_started_change_that_was_not_written_is_applied() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let parsed = parse_revision(&serde_json::to_vec(&case_revision(&read)).unwrap()).unwrap();
+    crate::plan_revision::hooks::plant(&mut store, &parsed, 1);
+    let result = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(
+        paths(&result, "applied"),
+        [
+            "changes.document",
+            "changes.tasks[1]",
+            "changes.tasks[2]",
+            "changes.tasks[3]"
+        ],
+        "{result}"
+    );
+    assert_eq!(task_of(&store, 0).notes, "nota 1 revista");
+    assert!(entries(&result, "applied")
+        .iter()
+        .all(|e| e["reason"].is_null()));
+}
+
+/// A change started and written by a run that stopped, and changed by the
+/// person afterwards: refused, never written over.
+#[test]
+fn a_started_change_written_and_changed_since_is_refused() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    revise(&mut store, &case_revision(&read), false);
+    crate::plan_revision::hooks::reopen(&store, REVISION, 2, true);
+    let mut task = task_of(&store, 1);
+    task.notes = "editada depois".into();
+    store.save_task(&task).unwrap();
+    let result = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[2]"], "{result}");
+    assert!(entries(&result, "refused")[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("interrompida"));
+    assert_eq!(task_of(&store, 1).notes, "editada depois");
+}

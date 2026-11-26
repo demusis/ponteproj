@@ -1444,6 +1444,10 @@ impl Store {
                 Evaluation::Apply(action, mut outcome) => {
                     progress.steps[index].started = true;
                     self.save_progress(&checked.request, &progress)?;
+                    #[cfg(test)]
+                    if let Some(edit) = hooks::BEFORE_WRITE.with(|h| h.borrow_mut().take()) {
+                        edit(self);
+                    }
                     match self.perform(*action) {
                         Ok(done) => {
                             outcome.version_after = done.version_after;
@@ -2175,6 +2179,57 @@ fn busy(error: &anyhow::Error) -> bool {
                 )
         )
     })
+}
+
+/// Test hooks: a save between the check of a change and its write, and the
+/// receipt of a run that stopped.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Edit = Box<dyn FnOnce(&mut Store)>;
+    thread_local! {
+        /// Runs once, on the library, right before the next change is
+        /// written (after its check): what a save of the window does when
+        /// it lands there.
+        pub(crate) static BEFORE_WRITE: RefCell<Option<Edit>> = RefCell::new(None);
+    }
+
+    /// The receipt of `revision` as a run that stopped at once leaves it:
+    /// reserved, step `started` marked as started, nothing settled, nothing
+    /// written.
+    pub(crate) fn plant(store: &mut Store, revision: &Revision, started: usize) {
+        let checked = check_revision(revision).unwrap();
+        store
+            .reserve_revision(&checked.request, &checked.digest)
+            .unwrap();
+        let mut progress = Progress::default();
+        progress
+            .steps
+            .resize(steps_of(&checked).len(), StepMark::default());
+        progress.steps[started].started = true;
+        store.save_progress(&checked.request, &progress).unwrap();
+    }
+
+    /// The finished receipt of `request` turned into the one of a run that
+    /// stopped at step `from`: the steps before it stay settled, the ones
+    /// from it on are not (`from` is marked as started when `started`).
+    pub(crate) fn reopen(store: &Store, request: &str, from: usize, started: bool) {
+        let mut progress = store.revision_run(request).unwrap().unwrap().progress;
+        for (index, mark) in progress.steps.iter_mut().enumerate().skip(from) {
+            mark.done = None;
+            mark.started = started && index == from;
+        }
+        store.save_progress(request, &progress).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE plan_revision_log SET finished=0,result=NULL WHERE request_id=?1",
+                [request],
+            )
+            .unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
