@@ -142,6 +142,12 @@ impl Store {
                 "O SIGADOC não devolveu um PDF; a sessão pode ter expirado. Entre de novo no SIGADOC e importe outra vez."
             );
             let hash = format!("{:x}", Sha256::digest(&data));
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(pause) =
+                crate::idents::hooks::DURING_EXTRACTION.with(|h| h.borrow_mut().take())
+            {
+                pause();
+            }
             let text = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data))
                 .ok()
                 .and_then(Result::ok);

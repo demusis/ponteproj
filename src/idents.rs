@@ -1640,6 +1640,10 @@ pub mod hooks {
         /// change was applied here and its queue entry written, before both
         /// commit.
         pub static BEFORE_QUEUE_COMMIT: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once while the text of a file is extracted: the file of an
+        /// example (`extract_attachment_text`) or a PDF of an import
+        /// (`import_bundle_to`).
+        pub static DURING_EXTRACTION: RefCell<Option<Pause>> = RefCell::new(None);
         /// Runs once right after the current analysis of a document was
         /// read (`storage::current_analysis_row`).
         pub static AFTER_ANALYSIS_SELECT: RefCell<Option<Pause>> = RefCell::new(None);

@@ -636,6 +636,11 @@ impl Store {
                 .context("O texto não voltou do computador principal.");
         }
         let (meta, bytes) = self.attachment_bytes(attachment_id)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::DURING_EXTRACTION.with(|h| h.borrow_mut().take())
+        {
+            pause();
+        }
         let extracted = extract(&meta.name, &bytes);
         let value = AttachmentText {
             attachment_id,
