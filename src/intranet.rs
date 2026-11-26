@@ -8449,6 +8449,13 @@ impl Store {
     /// may have reached the main computer without the answer coming back;
     /// a numbered manual edit goes with the record it is written to
     /// (`target`).
+    ///
+    /// The change and its queue entry are written in ONE transaction: after
+    /// a crash both are in the library or neither is. Committed apart, a
+    /// change applied here whose entry was never written was published by
+    /// nothing, and the next copy taken from the others took it away from
+    /// this library too, without a card. Every write transaction the change
+    /// runs nests in this one ([`crate::storage::write_tx`]).
     fn queue_locally_as(
         &mut self,
         actor: &str,
@@ -8456,6 +8463,32 @@ impl Store {
         identity: Option<(String, bool)>,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<MutationReply> {
+        let (reply, closed) = self
+            .in_one_transaction(|store| store.apply_and_queue(actor, mutation, identity, target))?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) =
+            crate::idents::hooks::AFTER_LOCAL_COMMIT.with(|h| h.borrow_mut().take())
+        {
+            pause();
+        }
+        self.offline_queued += 1;
+        // A log that did not close is said, after the change was queued.
+        closed?;
+        #[cfg(test)]
+        crate::idents::test_support::check_f1_step(&self.conn, "uma alteração na fila");
+        Ok(reply)
+    }
+
+    /// The body of [`Store::queue_locally_as`], inside its transaction: the
+    /// change applied here and queued, and whether the log of inserted rows
+    /// closed.
+    fn apply_and_queue(
+        &mut self,
+        actor: &str,
+        mutation: IntranetMutation,
+        identity: Option<(String, bool)>,
+        target: Option<&crate::idrefs::ManualTarget>,
+    ) -> Result<(MutationReply, Result<()>)> {
         let queued_mutation = self.prepare_mutation_for_outbox(mutation.clone());
         let base = self.snapshot_for_mutation(&queued_mutation);
         // The proofs of what the change and its base name, before it runs.
@@ -8472,12 +8505,6 @@ impl Store {
                 });
             }
         };
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(pause) =
-            crate::idents::hooks::AFTER_LOCAL_COMMIT.with(|h| h.borrow_mut().take())
-        {
-            pause();
-        }
         let queued_mutation = self.carry_store_stamps(queued_mutation, &reply);
         let created = crate::idmap::created_ids(&*self, &queued_mutation, &reply)?;
         // The change is applied: it is queued whatever happens to its
@@ -8499,12 +8526,13 @@ impl Store {
             refs,
             identity,
         )?;
-        self.offline_queued += 1;
-        // A log that did not close is said, after the change was queued.
-        logged.closed?;
-        #[cfg(test)]
-        crate::idents::test_support::check_f1_step(&self.conn, "uma alteração na fila");
-        Ok(reply)
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) =
+            crate::idents::hooks::BEFORE_QUEUE_COMMIT.with(|h| h.borrow_mut().take())
+        {
+            pause();
+        }
+        Ok((reply, logged.closed))
     }
 
     /// What the store stamped when it applied `mutation` here goes with the
@@ -9058,7 +9086,7 @@ impl Store {
                 };
                 let payload = seal(&serde_json::to_vec(&updated)?)?;
                 if must_move {
-                    let tx = self.conn.transaction()?;
+                    let tx = crate::storage::write_tx(&self.conn)?;
                     tx.execute("DELETE FROM offline_outbox WHERE id=?1", params![prev.id])?;
                     tx.execute(
                         "INSERT INTO offline_outbox(created_at,payload) VALUES(?1,?2)",

@@ -19,7 +19,7 @@ use crate::{
     storage::Store,
 };
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the extraction changes in a way that should redo the
@@ -650,9 +650,7 @@ impl Store {
             created_at: now(),
         };
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         write_text(&tx, &value)?;
         record_mutation(
             &tx,
@@ -719,9 +717,7 @@ impl Store {
             reviewed_by: actor.clone(),
             created_at: now(),
         };
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         write_text(&tx, &value)?;
         record_mutation(
             &tx,

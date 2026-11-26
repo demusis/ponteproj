@@ -42,7 +42,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -750,9 +750,7 @@ impl Store {
         }
         let actor = self.active_actor();
         let timestamp = now_stamp();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let all = read_all(&tx)?;
         check_unique(&all, &project, enforce_max)?;
         let previous = all.iter().find(|p| p.uid == project.uid);
@@ -838,9 +836,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let project = read_all(&tx)?
             .into_iter()
             .find(|p| p.uid == uid)

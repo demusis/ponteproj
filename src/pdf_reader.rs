@@ -51,9 +51,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         tx.execute("INSERT INTO page_text(file_id,page,payload) VALUES(?1,?2,?3) ON CONFLICT(file_id,page) DO UPDATE SET payload=excluded.payload",params![file,page,protection::seal(&serde_json::to_vec(value)?)?])?;
         crate::intranet::record_mutation(
             &tx,

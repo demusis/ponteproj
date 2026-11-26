@@ -600,9 +600,7 @@ impl Store {
             }
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (owner_kind, owner_id, document, blob): (String, i64, Option<i64>, Vec<u8>) = tx
             .query_row(
                 "SELECT owner_kind,owner_id,document_id,metadata FROM attachments WHERE id=?1",
@@ -664,9 +662,7 @@ impl Store {
             }
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let id = insert_attachment(&tx, &actor, owner, name, description, data, kind)?;
         tx.commit()?;
         Ok(id)
@@ -912,9 +908,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         // The document is NULL for an atendimento that stands alone.
         let (owner, document): (Owner, Option<i64>) = {
             let (kind, owner_id, document): (String, i64, Option<i64>) = tx

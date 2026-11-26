@@ -149,9 +149,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let mut value = value.clone();
         value.categories = crate::categories::retain_known(&tx, &value.categories)?;
         tx.execute("INSERT INTO work_context(document_id,payload) VALUES(?1,?2) ON CONFLICT(document_id) DO UPDATE SET payload=excluded.payload",params![document_id,protection::seal(&serde_json::to_vec(&value)?)?])?;

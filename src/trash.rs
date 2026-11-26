@@ -776,9 +776,7 @@ impl Store {
             }
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let document: Option<i64> = tx
             .query_row(
                 "SELECT document_id FROM trash WHERE kind=?1 AND item_id=?2",
@@ -882,9 +880,7 @@ impl Store {
             }
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let plan = deletion_plan(&tx, target.clone())?;
         ensure!(
             plan.blocker.is_none(),
@@ -1023,9 +1019,7 @@ impl Store {
             }
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let document: Option<i64> = tx
             .query_row(
                 "SELECT document_id FROM trash WHERE kind=?1 AND item_id=?2",

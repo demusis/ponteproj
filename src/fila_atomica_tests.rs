@@ -8,8 +8,11 @@
 //! The crash is the hook `AFTER_LOCAL_COMMIT` stopping the save right
 //! after the local commit (a panic that unwinds out of the save, as the
 //! process would vanish), then the library is opened again from its file.
-//! Written before the fix: on `3ab0608` every test here is red, the change
-//! never reaches the other computer and is gone from this one.
+//! Written before the fix: on `3ab0608` every test of the first part is
+//! red, the change never reaches the other computer and is gone from this
+//! one. With the fix the change and its queue entry commit together; the
+//! second part stops the save with `BEFORE_QUEUE_COMMIT`, inside that
+//! transaction (a hook the fix added), and neither is left.
 #![allow(clippy::all)]
 
 use crate::f3a2_tests::{capture, fsync, two, Team};
@@ -195,3 +198,102 @@ fn a_change_queued_offline_by_a_client_before_a_crash_reaches_the_main_computer(
     assert!(t.client.list_offline_outbox().unwrap().is_empty());
 }
 
+// ------------------------------------------- a crash before the commit --
+
+/// The process "dies" after the change was applied here and its queue entry
+/// written, before both commit. The store that saw it is left outside any
+/// transaction (a failure there rolls back too).
+fn crash_before_queue_commit(store: &mut Store, path: &Path, save: impl FnOnce(&mut Store)) {
+    crash_at(
+        &hooks::BEFORE_QUEUE_COMMIT,
+        store,
+        path,
+        |store: &mut Store| {
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| save(store)));
+            assert!(
+                store.conn.is_autocommit(),
+                "a transação ficou aberta depois da falha"
+            );
+            if let Err(panic) = outcome {
+                std::panic::resume_unwind(panic);
+            }
+        },
+    );
+}
+
+#[test]
+fn a_crash_before_the_commit_leaves_neither_the_project_nor_its_entry() {
+    let (dir, _, mut a, mut b) = two();
+    crash_before_queue_commit(&mut a, &a_path(&dir), |a| {
+        a.save_project(&Project::new("Projeto nunca gravado"))
+            .unwrap();
+    });
+    assert!(!has_project(&a, "Projeto nunca gravado"));
+    assert!(a.list_offline_outbox().unwrap().is_empty());
+    // The library goes on: the next change is saved, queued and published.
+    a.save_project(&Project::new("Projeto seguinte")).unwrap();
+    assert_eq!(a.list_offline_outbox().unwrap().len(), 1);
+    fsync(&mut a);
+    fsync(&mut b);
+    assert!(has_project(&b, "Projeto seguinte"));
+    assert!(!has_project(&b, "Projeto nunca gravado"));
+    assert!(!has_project(&a, "Projeto nunca gravado"));
+    assert!(a.list_sync_conflicts().unwrap().is_empty());
+    assert!(b.list_sync_conflicts().unwrap().is_empty());
+}
+
+/// An edit merged into the entry of an earlier change of the same item: a
+/// crash before the commit leaves the item and that entry as they were.
+#[test]
+fn a_crash_before_the_commit_of_a_merged_edit_keeps_the_earlier_entry() {
+    let (dir, _, mut a, mut b) = two();
+    let saved = a.save_project(&Project::new("Projeto antes")).unwrap();
+    let before = a.list_offline_outbox().unwrap();
+    assert_eq!(before.len(), 1);
+    crash_before_queue_commit(&mut a, &a_path(&dir), |a| {
+        let mut edited = saved.clone();
+        edited.name = "Projeto depois".into();
+        a.save_project(&edited).unwrap();
+    });
+    assert!(has_project(&a, "Projeto antes"));
+    assert!(!has_project(&a, "Projeto depois"));
+    let after = a.list_offline_outbox().unwrap();
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    fsync(&mut a);
+    fsync(&mut b);
+    assert!(has_project(&b, "Projeto antes"));
+    assert!(!has_project(&b, "Projeto depois"));
+}
+
+#[test]
+fn a_crash_before_the_commit_of_a_record_leaves_nothing() {
+    let (dir, _, mut a, _b) = two();
+    let documents = a.list_documents("").unwrap().len();
+    crash_before_queue_commit(&mut a, &a_path(&dir), |a| {
+        a.import_capture(&capture("SEFAZ-PRO-2026/09102", "Nunca gravado."))
+            .unwrap();
+    });
+    assert!(crate::f31a2_tests::doc(&a, "SEFAZ-PRO-2026/09102").is_none());
+    assert_eq!(a.list_documents("").unwrap().len(), documents);
+    assert!(a.list_offline_outbox().unwrap().is_empty());
+}
+
+#[test]
+fn a_crash_before_the_commit_on_an_offline_client_leaves_nothing() {
+    let mut t = Team::new();
+    t.offline();
+    let db = t._dir.path().join("client.sqlite3");
+    crash_before_queue_commit(&mut t.client, &db, |client| {
+        client.save_task(&loose("Tarefa nunca gravada")).unwrap();
+    });
+    assert!(!has_task(&t.client, "Tarefa nunca gravada"));
+    assert!(t.client.list_offline_outbox().unwrap().is_empty());
+    t.online();
+    t.client.sync_from_host(false).unwrap();
+    assert!(!has_task(&t.host, "Tarefa nunca gravada"));
+    assert!(!has_task(&t.client, "Tarefa nunca gravada"));
+    assert!(t.client.list_sync_conflicts().unwrap().is_empty());
+}

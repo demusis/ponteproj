@@ -24,7 +24,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -900,9 +900,7 @@ impl Store {
         let uid = resource.uid.clone();
         let timestamp = now_stamp();
         let now = now_moment();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let previous = load_resource(&tx, &uid)?;
         let mut stored = resource.clone();
         stored.updated_at = timestamp.clone();
@@ -968,9 +966,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let resource = load_resource(&tx, uid)?.context("Recurso não encontrado (já apagado?).")?;
         let uses: i64 = tx.query_row(
             "SELECT count(*) FROM resource_uses WHERE resource_uid=?1",
@@ -1029,9 +1025,7 @@ impl Store {
         let uid = item.uid.clone();
         let timestamp = now_stamp();
         let now = now_moment();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let resource = load_resource(&tx, &item.resource_uid)?.context(
             "O recurso deste uso não foi encontrado. Ele pode ter sido apagado em outro computador.",
         )?;
@@ -1238,9 +1232,7 @@ impl Store {
         let actor = self.active_actor();
         let timestamp = now_stamp();
         let now = now_moment();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         // Per resource: the resource and its uses, growing with the batch.
         let mut by_resource: std::collections::BTreeMap<String, (Resource, Vec<ResourceUse>)> =
             std::collections::BTreeMap::new();
@@ -1355,9 +1347,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (resource_uid, document_id, blob): (String, Option<i64>, Vec<u8>) = tx
             .query_row(
                 "SELECT resource_uid,document_id,payload FROM resource_uses WHERE uid=?1",

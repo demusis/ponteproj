@@ -1633,9 +1633,13 @@ pub mod hooks {
         /// Sees the temporary library of a folder exchange right before it
         /// is exported.
         pub static PEEK_TEMP: RefCell<Option<Peek>> = RefCell::new(None);
-        /// Runs once in `queue_locally_as`, after the change was applied (and
-        /// committed) and before what it created is captured.
+        /// Runs once in `queue_locally_as`, after the change applied here
+        /// was committed (with its queue entry, in the same transaction).
         pub static AFTER_LOCAL_COMMIT: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once in `queue_locally_as`, inside its transaction, after the
+        /// change was applied here and its queue entry written, before both
+        /// commit.
+        pub static BEFORE_QUEUE_COMMIT: RefCell<Option<Pause>> = RefCell::new(None);
         /// Runs once right after the current analysis of a document was
         /// read (`storage::current_analysis_row`).
         pub static AFTER_ANALYSIS_SELECT: RefCell<Option<Pause>> = RefCell::new(None);
