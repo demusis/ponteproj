@@ -616,6 +616,7 @@ pub fn changed_metadata(
         .chain(new.metadata.keys())
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .filter(|key| !crate::manual::internal_metadata(key))
         .filter(|key| old.metadata.get(*key) != new.metadata.get(*key))
         .map(|key| {
             (
@@ -1206,5 +1207,19 @@ mod tests {
         }
         store.delete_document(b.document_id).unwrap();
         assert!(store.document_links(a.document_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_creation_key_is_never_shown_as_a_changed_field() {
+        let old = crate::model::sample_capture();
+        let mut new = old.clone();
+        new.metadata.insert(
+            crate::manual::CREATION_KEY.into(),
+            "47f3f62f-404c-4931-ae04-bc7eb1108c07".into(),
+        );
+        assert!(changed_metadata(&old, &new).is_empty());
+        assert!(changed_metadata(&new, &old).is_empty());
+        new.metadata.insert("origin".into(), "Outra".into());
+        assert_eq!(changed_metadata(&old, &new).len(), 1);
     }
 }

@@ -3272,6 +3272,9 @@ fn search_text(detail: &DocumentDetail) -> String {
         detail.capture.document_number, detail.capture.title, detail.capture.text, detail.note
     );
     for (key, field) in &detail.capture.metadata {
+        if crate::manual::internal_metadata(key) {
+            continue;
+        }
         value.push(' ');
         value.push_str(key);
         value.push(' ');

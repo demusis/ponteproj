@@ -140,6 +140,20 @@ pub enum PresenceStart {
 
 /// The window's share of `janelas.lock` (many windows hold it together).
 pub fn hold_presence(data_dir: &Path) -> PresenceStart {
+    // Something that only looks at the file, or a command ending in this
+    // instant, holds it for a moment: tried again before the window opens
+    // without presence for its whole life.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match presence_once(data_dir) {
+            PresenceStart::Unknown if tries < BUSY_TRIES => std::thread::sleep(BUSY_PAUSE),
+            other => return other,
+        }
+    }
+}
+
+fn presence_once(data_dir: &Path) -> PresenceStart {
     match open_sharing(
         &data_dir.join(PRESENCE_FILE),
         FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -449,5 +463,19 @@ mod tests {
         assert!(hand_over(dir.path(), Request::Focus));
         assert_eq!(taker.join().unwrap(), Some(Request::Focus));
         assert!(!request_path(dir.path()).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_presence_file_held_for_a_moment_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PRESENCE_FILE);
+        let held = open_exclusive(&path).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        assert!(matches!(hold_presence(dir.path()), PresenceStart::Held(_)));
+        releaser.join().unwrap();
     }
 }
