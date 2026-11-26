@@ -1526,6 +1526,19 @@ impl Store {
         Ok(out)
     }
 
+    /// The text of the current note of document `id` (empty without one).
+    pub(crate) fn current_note_text(&self, id: i64) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row(&current_note_query(&self.conn)?, [id], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
     pub fn load_document(&self, id: i64) -> Result<DocumentDetail> {
         crate::trash::require_active_document(&self.conn, id)?;
         let (latest_capture_id, last_seen_at, blob): (i64, String, Vec<u8>) = self.conn.query_row(
@@ -3011,6 +3024,40 @@ fn with_manual_number(capture: &Capture, number: &str) -> Capture {
     assigned.document_number = number.to_owned();
     assigned.source_url = format!("{MANUAL_ORIGIN}{number}");
     assigned
+}
+
+/// Whether `capture`, the creation of a manual record replayed by its
+/// request, is the record the stored version `capture_id` (the one that
+/// request made) holds: the same title, text, kind, date, origin and every
+/// other field, whoever registered it, whenever, and whatever number each
+/// library gave it. A request reused with another record is not, nor a
+/// version that cannot be read here.
+pub(crate) fn same_manual_creation(
+    conn: &Connection,
+    capture_id: i64,
+    capture: &Capture,
+) -> Result<bool> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT payload FROM captures WHERE id=?1",
+            [capture_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // Not read here: not proved the same.
+    let Some(stored) = blob.and_then(|blob| decode::<Capture>(&blob).ok()) else {
+        return Ok(false);
+    };
+    let record = |capture: &Capture| {
+        let mut record = capture.clone();
+        record.request_id.clear();
+        record.captured_at.clear();
+        record.document_number.clear();
+        record.source_url.clear();
+        record.metadata.remove("registered_by");
+        record
+    };
+    Ok(stored.is_manual() && record(&stored) == record(capture))
 }
 
 fn content_hash(capture: &Capture) -> Result<Vec<u8>> {

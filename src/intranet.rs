@@ -6654,6 +6654,9 @@ impl Store {
                 // copy of format 9); a failure of the identities after the
                 // change may have been applied stops the whole exchange.
                 let mut broken: Option<anyhow::Error> = None;
+                // A creation the same creation already made there (see
+                // `idents::bind_converged`): what it made is what it found.
+                let mut converged = false;
                 let outcome = match &remapped {
                     Ok(mutation) => {
                         plain_edit_conflict(mutation, base.as_ref(), &store).and_then(|_| {
@@ -6669,7 +6672,16 @@ impl Store {
                                         .as_ref(),
                                 )
                             }) {
-                                Ok(crate::idents::Carried::Applied(reply, _)) => Ok(reply),
+                                Ok(crate::idents::Carried::Applied(reply, rekeyed)) => {
+                                    converged = rekeyed.bound > 0;
+                                    Ok(reply)
+                                }
+                                // Made there too: it changes nothing.
+                                Ok(crate::idents::Carried::Refused(error))
+                                    if already_holds(&store, mutation, &error) =>
+                                {
+                                    Ok(MutationReply::Unit)
+                                }
                                 Ok(crate::idents::Carried::Refused(error)) => {
                                     Err(error.to_string())
                                 }
@@ -6692,10 +6704,12 @@ impl Store {
                     (Ok(mutation), Ok(reply)) => {
                         let created = crate::idmap::created_ids(&store, &mutation, &reply)?;
                         // An import that landed on a record already there
-                        // (another one with the same request) proves nothing.
+                        // (another one with the same request) proves nothing,
+                        // unless it is the very record replayed (converged).
                         // Every copy that holds this change: what it created
                         // there is what it created here.
-                        if !matches!(&reply, MutationReply::Receipt(r) if r.duplicate) {
+                        if converged || !matches!(&reply, MutationReply::Receipt(r) if r.duplicate)
+                        {
                             for (holder, there) in holders_of.get(&entry.uid).into_iter().flatten()
                             {
                                 replayed_from
@@ -6962,6 +6976,9 @@ impl Store {
                 // change: the whole exchange stops here, before anything is
                 // written or adopted, and the queue stays as it is.
                 let mut broken: Option<anyhow::Error> = None;
+                // A creation the same creation already made there (see
+                // `idents::bind_converged`): what it made is what it found.
+                let mut converged = false;
                 let outcome = match &remapped {
                     Ok(mutation) => {
                         plain_edit_conflict(mutation, base.as_ref(), &store).and_then(|_| {
@@ -6979,7 +6996,16 @@ impl Store {
                                         .as_ref(),
                                 )
                             }) {
-                                Ok(crate::idents::Carried::Applied(reply, _)) => Ok(reply),
+                                Ok(crate::idents::Carried::Applied(reply, rekeyed)) => {
+                                    converged = rekeyed.bound > 0;
+                                    Ok(reply)
+                                }
+                                // Made there too: it changes nothing.
+                                Ok(crate::idents::Carried::Refused(error))
+                                    if already_holds(&store, mutation, &error) =>
+                                {
+                                    Ok(MutationReply::Unit)
+                                }
                                 Ok(crate::idents::Carried::Refused(error)) => {
                                     Err(error.to_string())
                                 }
@@ -7001,7 +7027,8 @@ impl Store {
                 match (remapped, outcome) {
                     (Ok(mutation), Ok(reply)) => {
                         let created = crate::idmap::created_ids(&store, &mutation, &reply)?;
-                        if !matches!(&reply, MutationReply::Receipt(r) if r.duplicate) {
+                        if converged || !matches!(&reply, MutationReply::Receipt(r) if r.duplicate)
+                        {
                             replayed_here.learn(&entry.created, &created);
                         }
                         ids.learn(&entry.created, Some(&created));
@@ -12713,6 +12740,32 @@ pub(crate) fn plain_edit_conflict(
             "Este item foi alterado em outro computador depois da versão sobre a qual esta alteração foi feita; ela não foi aplicada para não desfazer a outra. Confira o item e refaça a alteração, se ainda for o caso.".to_owned(),
         ),
         _ => Ok(()),
+    }
+}
+
+/// Whether a versioned edit replayed in a folder exchange and refused for
+/// its version (`error`) gives its item exactly what the item already
+/// holds there: the same note, or the same context of the document (its
+/// categories). The same edit was made on another computer too (the same
+/// `--import-plan` run on two computers before they synchronised), so
+/// applying it would change nothing: it is taken as applied, never a card.
+/// Another value, or any other refusal or change, is refused as before.
+fn already_holds(store: &Store, mutation: &IntranetMutation, error: &anyhow::Error) -> bool {
+    if !format!("{error:#}").contains(EDIT_CONFLICT) {
+        return false;
+    }
+    match mutation {
+        IntranetMutation::SaveNote {
+            document_id, note, ..
+        } => store
+            .current_note_text(*document_id)
+            .is_ok_and(|now| now == *note),
+        IntranetMutation::SaveWorkContext {
+            document_id, value, ..
+        } => store
+            .load_work_context(*document_id)
+            .is_ok_and(|now| now == *value),
+        _ => false,
     }
 }
 

@@ -486,6 +486,9 @@ pub struct Rekeyed {
     pub applied: Vec<(SlotIdent, i64)>,
     /// Carried identities already held by another row (left as they were).
     pub skipped: usize,
+    /// Carried identities bound to the row the same creation already made
+    /// there (see `bind_converged`).
+    pub bound: usize,
 }
 
 /// The identity of row `row` of kind `kind` (none in a library left at
@@ -1611,8 +1614,108 @@ impl Store {
         logged.closed?;
         let inserted = logged.inserted?;
         let rekeyed = rekey(&self.conn, carried, &applied, &reply, &inserted)?;
-        Ok(Carried::Applied(reply, rekeyed))
+        let bound = bind_converged(&self.conn, carried, &applied, &reply)?;
+        Ok(Carried::Applied(reply, Rekeyed { bound, ..rekeyed }))
     }
+}
+
+/// The rows a replayed creation found already made by the same creation,
+/// under the address that creation has on every device, as (kind, slot,
+/// row): a task by its uid (F3.2), and a manual record by the request of
+/// its creation when the stored version of that request is the very record
+/// replayed (the same `--import-plan` run on two computers before they
+/// synchronised). Nothing for any other change, nor for anything else such
+/// a creation made (its triage task: frozen rule 9).
+fn converged_rows(
+    conn: &Connection,
+    mutation: &IntranetMutation,
+    reply: &MutationReply,
+) -> Result<Vec<(&'static str, &'static str, i64)>> {
+    match (mutation, reply) {
+        (IntranetMutation::SaveTask { task, .. }, MutationReply::Id(id))
+            if task.id <= 0 && !task.uid.is_empty() =>
+        {
+            // The one row with the uid (two rows: neither is the task).
+            let rows: Vec<i64> = conn
+                .prepare("SELECT id FROM tasks WHERE uid=?1 LIMIT 2")?
+                .query_map([&task.uid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(match rows[..] {
+                [row] if row == *id => vec![("task", "", row)],
+                _ => Vec::new(),
+            })
+        }
+        (IntranetMutation::ImportCapture { capture }, MutationReply::Receipt(receipt))
+            if capture.is_pending_manual()
+                && receipt.duplicate
+                && receipt.outcome == Some(crate::model::ImportOutcome::Confirmed) =>
+        {
+            let Ok(request) = uuid::Uuid::parse_str(&capture.request_id) else {
+                return Ok(Vec::new());
+            };
+            let stored: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT document_id,capture_id FROM requests WHERE request_id=?1",
+                    [request.hyphenated().to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let same = stored == Some((receipt.document_id, receipt.capture_id))
+                && crate::storage::same_manual_creation(conn, receipt.capture_id, capture)?;
+            Ok(if same {
+                vec![
+                    ("document", "", receipt.document_id),
+                    ("capture", "", receipt.capture_id),
+                ]
+            } else {
+                Vec::new()
+            })
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Binds each identity a replayed creation carried for a row it found
+/// already made by the same creation ([`converged_rows`]) to the identity
+/// that row holds, as a late receipt binds it ([`bind_inserted`]): the row
+/// keeps its own (it is published already), and what the change's later
+/// changes prove by the carried one resolves to it. Only when no row holds
+/// the carried identity and it is bound to nothing yet (the first binding
+/// stays). How many were bound.
+fn bind_converged(
+    conn: &Connection,
+    carried: &[SlotIdent],
+    mutation: &IntranetMutation,
+    reply: &MutationReply,
+) -> Result<usize> {
+    let mut bound = 0;
+    for (kind, slot, row) in converged_rows(conn, mutation, reply)? {
+        let Some(ident) = carried
+            .iter()
+            .find(|c| c.kind == kind && c.slot == slot)
+            .map(|c| &c.ident)
+        else {
+            continue;
+        };
+        let Some(there) = ident_of(conn, kind, row)? else {
+            continue;
+        };
+        let held: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_ident WHERE ident=?1)",
+            [ident],
+            |r| r.get(0),
+        )?;
+        if held || there == *ident || alias_of(conn, kind, ident)?.is_some() {
+            continue;
+        }
+        ensure_aliases(conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO ident_alias(kind,alias,ident) VALUES(?1,?2,?3)",
+            params![kind, ident, there],
+        )?;
+        bound += 1;
+    }
+    Ok(bound)
 }
 
 /// Failure and pause points for the tests of the migration.
