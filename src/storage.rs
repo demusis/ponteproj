@@ -1697,6 +1697,34 @@ impl Store {
         decode::<Capture>(&blob).ok().map(|capture| capture.text)
     }
 
+    /// Saves an analysis just made on this device (not one replayed from
+    /// another device or sent by a client: those go to
+    /// [`Store::save_analysis`] with the moment they carry).
+    ///
+    /// Never before the newest analysis of the same version (a clock behind
+    /// the one that made it, here or on another device): the current
+    /// analysis follows the moment each was made, and one made now but
+    /// stamped before it would stay hidden behind it on every device. An
+    /// equal moment would go to the identity, so it is stamped a
+    /// millisecond after.
+    pub fn save_new_analysis(&mut self, id: i64, analysis: &Analysis) -> Result<()> {
+        let Ok(made) = chrono::DateTime::parse_from_rfc3339(analysis.created_at.trim()) else {
+            return self.save_analysis(id, analysis);
+        };
+        let newest: Option<String> = self
+            .conn
+            .prepare("SELECT created_at FROM analyses WHERE document_id=?1 AND capture_id=?2")?
+            .query_map(params![id, analysis.capture_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|at| crate::idents::analysis_micros(&at).map(|micros| (micros, at)))
+            .max()
+            .map(|(_, at)| at);
+        let mut stamped = analysis.clone();
+        stamped.created_at = moment_after_at(newest.as_deref(), made.with_timezone(&Utc));
+        self.save_analysis(id, &stamped)
+    }
+
     /// Saves an analysis. The program checks it again against the document
     /// first ([`crate::evidence::recheck_analysis`]) when the capture is at
     /// hand: a fact whose quote the document does not write, or a value its

@@ -179,6 +179,10 @@ pub mod mapper;
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]
 mod pacote_tests;
+/// A clock behind: an edit of a manual record made on a device whose clock
+/// is behind becomes the current version everywhere (tests only).
+#[cfg(test)]
+mod relogio_tests;
 /// A task form open during a folder exchange: the version it expects and
 /// the question of the unsaved task (tests only).
 #[cfg(test)]

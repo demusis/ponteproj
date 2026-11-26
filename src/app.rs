@@ -3150,7 +3150,7 @@ impl PonteApp {
                 document_id,
                 result,
             } => match result {
-                Ok(analysis) => match self.store.save_analysis(document_id, &analysis) {
+                Ok(analysis) => match self.store.save_new_analysis(document_id, &analysis) {
                     Ok(()) => {
                         self.message("Análise salva e vinculada à importação usada. Confira as conclusões na fonte.");
                         self.refresh();
