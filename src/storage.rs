@@ -1696,10 +1696,6 @@ impl Store {
         decode::<Capture>(&blob).ok().map(|capture| capture.text)
     }
 
-    /// Saves an analysis. The program checks it again against the document
-    /// first ([`crate::evidence::recheck_analysis`]) when the capture is at
-    /// hand: a fact whose quote the document does not write, or a value its
-    /// quote does not say, is saved cleared, never as "conferido".
     /// Saves an analysis just made on this device (not one replayed from
     /// another device or sent by a client: those go to
     /// [`Store::save_analysis`] with the moment they carry).
@@ -1728,6 +1724,10 @@ impl Store {
         self.save_analysis(id, &stamped)
     }
 
+    /// Saves an analysis. The program checks it again against the document
+    /// first ([`crate::evidence::recheck_analysis`]) when the capture is at
+    /// hand: a fact whose quote the document does not write, or a value its
+    /// quote does not say, is saved cleared, never as "conferido".
     pub fn save_analysis(&mut self, id: i64, analysis: &Analysis) -> Result<()> {
         validate_analysis(analysis)?;
         crate::evidence::validate(&analysis.materials, &analysis.citations)?;
