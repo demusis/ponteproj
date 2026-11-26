@@ -3323,4 +3323,17 @@ mod tests {
         assert!(!md.contains("47f3f62f"), "{md}");
         assert!(md.contains("origin: Secretaria"), "{md}");
     }
+
+    /// The digest a plan keeps in its record (review of `723fcc6`, finding
+    /// 1) is internal like `creation_request`. Red on `723fcc6`.
+    #[test]
+    fn the_plan_digest_is_not_written_in_the_open_export() {
+        let mut capture = crate::model::sample_capture();
+        capture
+            .metadata
+            .insert("plan_digest".into(), "d1e5c0ffee0plano".into());
+        let md = version_markdown(2, 7, "2026-11-25T10:00:00Z", true, false, &capture);
+        assert!(!md.contains("plan_digest"), "{md}");
+        assert!(!md.contains("d1e5c0ffee0plano"), "{md}");
+    }
 }
