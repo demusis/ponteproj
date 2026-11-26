@@ -556,6 +556,26 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     let alone = crate::shots::active();
     #[cfg(not(feature = "shots"))]
     let alone = false;
+    // Every window says it is there, with or without `janela.lock`: a
+    // command that does the window's work (`--sync`) never runs beside it.
+    // While such a command runs, this window waits for it, and says which
+    // process it is and how to end it when it takes too long.
+    let _presence = match crate::single_instance::hold_presence(&data_dir) {
+        crate::single_instance::PresenceStart::Held(presence) => Some(presence),
+        crate::single_instance::PresenceStart::Command => {
+            match crate::single_instance::wait_for_presence(
+                &data_dir,
+                crate::single_instance::COMMAND_WAIT,
+            ) {
+                crate::single_instance::PresenceStart::Held(presence) => Some(presence),
+                crate::single_instance::PresenceStart::Command => {
+                    anyhow::bail!(crate::single_instance::command_message(&data_dir))
+                }
+                crate::single_instance::PresenceStart::Unknown => None,
+            }
+        }
+        crate::single_instance::PresenceStart::Unknown => None,
+    };
     let window = if alone {
         None
     } else {

@@ -10,7 +10,7 @@ fn main() {
         if std::env::args().len() == 1
             || matches!(
                 std::env::args().nth(1).as_deref(),
-                Some("--open-document" | "--restaurar-copia")
+                Some("--open-document" | "--restaurar-copia" | "--templates")
             )
         {
             // The whole chain: the step that failed and what to do are in
@@ -29,6 +29,8 @@ fn main() {
             .is_some()
         {
             ponteproj::plan_import::EXIT_APPLIED_MANUAL_STEPS
+        } else if let Some(refusal) = err.downcast_ref::<ponteproj::cli_output::Refusal>() {
+            refusal.exit_code
         } else {
             1
         };
@@ -103,6 +105,17 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("--import-plan") => ponteproj::plan_import::run_cli(&args[1..]),
+        // Read only: never writes to the library, works with the window open.
+        Some("--export-state") => {
+            tell_pointer_notice();
+            ponteproj::state_export::run_cli(&args[1..])
+        }
+        // Refused while a window of the library is open; holds the window's
+        // lock while it runs.
+        Some("--sync") => {
+            tell_pointer_notice();
+            ponteproj::cli_sync::run_cli(&args[1..])
+        }
         Some("--import-templates") => {
             let file = file_argument(&args, "--import-templates ARQUIVO.json [--publicar]")?;
             let publish = args.iter().skip(2).any(|a| a == "--publicar");
@@ -255,7 +268,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("--help") => {
-            println!("PonteProj\n  sem argumentos: abrir aplicativo\n  --open-document ID\n  --templates (abre na área Modelos)\n  --import-json ARQUIVO\n  --import-plan ARQUIVO.json [--dry-run] [--saida ARQUIVO.json]\n  --import-templates ARQUIVO.json [--publicar]\n  --export-templates ARQUIVO.json [--com-exemplos]\n  --list [BUSCA]\n  --serve [ENDEREÇO:PORTA]\n  --guide [ARQUIVO.html]\n  --restaurar-copia ARQUIVO.sqlite3 (monta um acervo de recuperação a partir da cópia e o abre, sem mexer no acervo em uso)\n  --copia-antes-de-atualizar [PASTA] [--rotulo TEXTO] [--resultado ARQUIVO]\n  --native-host\n\nAcervo: perfil local do Windows (ou o acervo escolhido em Ajustes ▸ Cópia de segurança ▸ Acervos deste computador); PONTEPROJ_DATA_DIR pode definir outra pasta.");
+            println!("PonteProj\n  sem argumentos: abrir aplicativo\n  --open-document ID\n  --templates (abre na área Modelos)\n  --import-json ARQUIVO\n  --import-plan ARQUIVO.json [--dry-run] [--saida ARQUIVO.json]\n  --export-state [--pedido UUID | --documento NUMERO | --projeto NOME | --busca TERMO] [--com-texto] --saida ARQUIVO.json (só lê o acervo)\n  --sync --saida ARQUIVO.json (pasta compartilhada com a senha guardada; recusado com o Ponte aberto)\n  --import-templates ARQUIVO.json [--publicar]\n  --export-templates ARQUIVO.json [--com-exemplos]\n  --list [BUSCA]\n  --serve [ENDEREÇO:PORTA]\n  --guide [ARQUIVO.html]\n  --restaurar-copia ARQUIVO.sqlite3 (monta um acervo de recuperação a partir da cópia e o abre, sem mexer no acervo em uso)\n  --copia-antes-de-atualizar [PASTA] [--rotulo TEXTO] [--resultado ARQUIVO]\n  --native-host\n\nAcervo: perfil local do Windows (ou o acervo escolhido em Ajustes ▸ Cópia de segurança ▸ Acervos deste computador); PONTEPROJ_DATA_DIR pode definir outra pasta.");
             Ok(())
         }
         Some(_) => bail!("Argumento desconhecido. Use --help."),

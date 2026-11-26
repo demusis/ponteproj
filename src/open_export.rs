@@ -1702,6 +1702,9 @@ fn version_markdown(
         let _ = writeln!(s, "- Leitor: {}", capture.coverage.adapter);
     }
     for (key, value) in &capture.metadata {
+        if crate::manual::internal_metadata(key) {
+            continue;
+        }
         let _ = writeln!(s, "- {}: {}", one_line(key), one_line(value));
     }
     if !capture.coverage.pending.is_empty() {
@@ -3303,5 +3306,21 @@ mod tests {
         // A file that is not there is not created.
         assert!(Store::open_read_only(&f._dir.path().join("outro.sqlite3")).is_err());
         assert!(!f._dir.path().join("outro.sqlite3").exists());
+    }
+
+    #[test]
+    fn the_creation_key_is_not_written_in_the_open_export() {
+        let mut capture = crate::model::sample_capture();
+        capture.metadata.insert(
+            crate::manual::CREATION_KEY.into(),
+            "47f3f62f-404c-4931-ae04-bc7eb1108c07".into(),
+        );
+        capture
+            .metadata
+            .insert("origin".into(), "Secretaria".into());
+        let md = version_markdown(2, 7, "2026-11-25T10:00:00Z", true, false, &capture);
+        assert!(!md.contains("creation_request"), "{md}");
+        assert!(!md.contains("47f3f62f"), "{md}");
+        assert!(md.contains("origin: Secretaria"), "{md}");
     }
 }

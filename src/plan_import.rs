@@ -473,7 +473,7 @@ pub struct Checked {
     pub tasks: Vec<Task>,
 }
 
-fn uid(request: &str, index: usize) -> String {
+pub(crate) fn uid(request: &str, index: usize) -> String {
     let hash = Sha256::digest(format!("ponte-plan\n{request}\n{index}").as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hash[..16]);
