@@ -727,3 +727,283 @@ fn f3_0_prefix_matrix_team() {
         );
     }
 }
+
+// ------------------------------------------- re-check (revisao-f3-2-recheck) --
+
+/// Leaves the atendimento of `store` that names the task `title` with a
+/// dead number, as 0.52.0 left it after a purge (the row gone, the number
+/// kept): the task row is deleted by hand, nothing prunes.
+fn dead_as_0_52(store: &Store, title: &str) -> i64 {
+    let id = titled(store, title).id;
+    store
+        .conn
+        .execute("DELETE FROM tasks WHERE id=?1", [id])
+        .unwrap();
+    id
+}
+
+/// N1, team, a client that is up to date and queues: the atendimento
+/// already held a dead task number when this build opened the libraries
+/// (both sides). The client's offline edit, which leaves the tasks alone,
+/// reaches the main computer with no card.
+///
+/// Red on `7d03ac5`: the queue proves the base from the stored row, the
+/// dead number is `Unprovable`, and the edit becomes a card.
+#[test]
+fn recheck_n1_dead_number_from_before_the_build_team_queue() {
+    let mut t = Team::new();
+    t.client.sync_from_host(false).unwrap();
+    let aid = new_attendance(&mut t.host, "Atendimento");
+    t.host
+        .create_task_for_saiop(aid, "Tarefa do atendimento", "normal", "", "")
+        .unwrap()
+        .unwrap();
+    t.client.sync_from_host(false).unwrap();
+    dead_as_0_52(&t.host, "Tarefa do atendimento");
+    let dead = dead_as_0_52(&t.client, "Tarefa do atendimento");
+    assert_eq!(att(&t.client, "Atendimento").task_ids, vec![dead]);
+    t.offline();
+    let mut mine = att(&t.client, "Atendimento");
+    mine.observation = "edição na fila".into();
+    t.client.save_saiop_attendance(&mine, None).unwrap();
+    t.online();
+    t.client.sync_from_host(false).unwrap();
+    assert_eq!(t.cards(), 0, "{:?}", t.client.list_sync_conflicts());
+    for store in [&t.host, &t.client] {
+        let there = att(store, "Atendimento");
+        assert_eq!(there.observation, "edição na fila");
+        assert!(there.task_ids.is_empty(), "{:?}", there.task_ids);
+    }
+}
+
+/// N1, team, an online client and the main computer itself: the same
+/// atendimento with a dead number from before the build, edited online by
+/// the client, then by the main computer: both apply, no card.
+///
+/// Guard on `7d03ac5` (an online save captures no base).
+#[test]
+fn recheck_n1_dead_number_from_before_the_build_online_and_host() {
+    let mut t = Team::new();
+    t.client.sync_from_host(false).unwrap();
+    let aid = new_attendance(&mut t.host, "Atendimento");
+    t.host
+        .create_task_for_saiop(aid, "Tarefa do atendimento", "normal", "", "")
+        .unwrap()
+        .unwrap();
+    t.client.sync_from_host(false).unwrap();
+    dead_as_0_52(&t.host, "Tarefa do atendimento");
+    dead_as_0_52(&t.client, "Tarefa do atendimento");
+    let mut mine = att(&t.client, "Atendimento");
+    mine.observation = "edição online".into();
+    t.client.save_saiop_attendance(&mine, None).unwrap();
+    assert_eq!(att(&t.host, "Atendimento").observation, "edição online");
+    let mut theirs = att(&t.host, "Atendimento");
+    theirs.observation = "edição do principal".into();
+    t.host.save_saiop_attendance(&theirs, None).unwrap();
+    t.client.sync_from_host(false).unwrap();
+    assert_eq!(t.cards(), 0, "{:?}", t.client.list_sync_conflicts());
+    for store in [&t.host, &t.client] {
+        let there = att(store, "Atendimento");
+        assert_eq!(there.observation, "edição do principal");
+        assert!(there.task_ids.is_empty(), "{:?}", there.task_ids);
+    }
+}
+
+/// N1, shared folder: A's queued edit of an atendimento with a dead number
+/// from before the build reaches B, with no card.
+///
+/// Red on `7d03ac5`: the base of A's queued edit carries the dead number
+/// as `Unprovable`: a card, and B never gets the edit.
+#[test]
+fn recheck_n1_dead_number_from_before_the_build_folder_queue() {
+    let (_dir, _path, mut a, mut b) = two();
+    let aid = new_attendance(&mut a, "Atendimento");
+    a.create_task_for_saiop(aid, "Tarefa do atendimento", "normal", "", "")
+        .unwrap()
+        .unwrap();
+    sync(&mut a);
+    sync(&mut b);
+    sync(&mut a);
+    dead_as_0_52(&a, "Tarefa do atendimento");
+    dead_as_0_52(&b, "Tarefa do atendimento");
+    let mut mine = att(&a, "Atendimento");
+    mine.observation = "edição na pasta".into();
+    a.save_saiop_attendance(&mine, None).unwrap();
+    sync(&mut a);
+    sync(&mut b);
+    sync(&mut a);
+    for store in [&a, &b] {
+        let there = att(store, "Atendimento");
+        assert_eq!(there.observation, "edição na pasta");
+        assert!(there.task_ids.is_empty(), "{:?}", there.task_ids);
+        assert!(cards(store).is_empty(), "{:?}", cards(store));
+    }
+}
+
+/// N1, the clean-up at opening: a library opened by this build takes the
+/// dead task numbers out of its atendimentos once (a second opening finds
+/// nothing to do and changes nothing).
+///
+/// Red on `7d03ac5`: nothing prunes what is already stored.
+#[test]
+fn recheck_n1_opening_prunes_dead_numbers_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("abrir.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let aid = new_attendance(&mut store, "Atendimento");
+    let live = store
+        .create_task_for_saiop(aid, "Viva", "normal", "", "")
+        .unwrap()
+        .unwrap();
+    store
+        .create_task_for_saiop(aid, "Morta", "normal", "", "")
+        .unwrap()
+        .unwrap();
+    dead_as_0_52(&store, "Morta");
+    // As 0.52.0 left it: never pruned.
+    store
+        .conn
+        .execute(
+            "DELETE FROM saiop_settings WHERE key=?1",
+            ["dead_task_ids_pruned"],
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(att(&store, "Atendimento").task_ids, vec![live]);
+    let payload: Vec<u8> = store
+        .conn
+        .query_row("SELECT payload FROM saiop_attendances", [], |r| r.get(0))
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let again: Vec<u8> = store
+        .conn
+        .query_row("SELECT payload FROM saiop_attendances", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(again, payload, "the second opening changes nothing");
+}
+
+/// N3: the old device's side carries a dead number this build's pruning did
+/// not remove, as 0.52.0 sends it (the change and its base name it, proved
+/// by its frame). Team, queued: the main computer of this build applies the
+/// edit, with no card, and keeps no dead number.
+///
+/// Guard on `7d03ac5` (the receiver half of F1).
+#[test]
+fn recheck_n3_old_client_queue_carries_a_dead_number() {
+    let mut t = Team::new();
+    on(true, || {
+        t.client.sync_from_host(false).unwrap();
+        t.client.sync_from_host(false).unwrap();
+    });
+    let aid = new_attendance(&mut t.host, "Atendimento");
+    t.host
+        .create_task_for_saiop(aid, "Tarefa do atendimento", "normal", "", "")
+        .unwrap()
+        .unwrap();
+    on(true, || t.client.sync_from_host(false).unwrap());
+    dead_as_0_52(&t.host, "Tarefa do atendimento");
+    let dead = dead_as_0_52(&t.client, "Tarefa do atendimento");
+    t.offline();
+    on(true, || {
+        let mut mine = att(&t.client, "Atendimento");
+        mine.observation = "edição antiga na fila".into();
+        t.client.save_saiop_attendance(&mine, None).unwrap();
+    });
+    // What 0.52.0 queues: the dead number in the change and in its base,
+    // proved by its frame.
+    edit_last_queued(&t.client, |entry| {
+        let with_dead = |m: &mut crate::intranet::IntranetMutation| {
+            if let crate::intranet::IntranetMutation::SaveSaiopAttendance { attendance, .. } = m {
+                attendance.task_ids = vec![dead];
+            }
+        };
+        with_dead(&mut entry.mutation);
+        if let Some(base) = entry.base.as_mut() {
+            with_dead(base);
+        }
+        let refs = entry.refs.as_mut().unwrap();
+        let site = crate::idrefs::Ref {
+            kind: IdKind::Task,
+            row: dead,
+            proof: Proof::Frame,
+            link: None,
+        };
+        refs.mutation.retain(|r| r.kind != IdKind::Task);
+        refs.mutation.push(site.clone());
+        refs.base.retain(|r| r.kind != IdKind::Task);
+        if entry.base.is_some() {
+            refs.base.push(site);
+        }
+    });
+    t.online();
+    on(true, || t.client.sync_from_host(false).unwrap());
+    assert_eq!(t.cards(), 0, "{:?}", t.client.list_sync_conflicts());
+    let there = att(&t.host, "Atendimento");
+    assert_eq!(there.observation, "edição antiga na fila");
+    assert!(there.task_ids.is_empty(), "{:?}", there.task_ids);
+}
+
+/// N4: when the copy carries both identities of one row here (its own and
+/// the one a binding gave it), the row of the copy with the row's own
+/// identity keeps the number here, whatever the copy's order.
+///
+/// Red on `7d03ac5`: the first in the copy's order keeps it.
+#[test]
+fn recheck_n4_the_own_identity_keeps_the_number() {
+    for alias_first in [true, false] {
+        let (_dir, _path, mut a, _b) = two();
+        let id = a.save_task(&loose("Ligada")).unwrap();
+        let mine = crate::f3a2_tests::ident(&a, "task", id);
+        let bound = crate::f3b2_tests::fresh_ident();
+        a.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS ident_alias(kind TEXT NOT NULL, alias TEXT NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(kind,alias));",
+            )
+            .unwrap();
+        a.conn
+            .execute(
+                "INSERT INTO ident_alias(kind,alias,ident) VALUES(?1,?2,?3)",
+                ["task", mine.as_str(), bound.as_str()],
+            )
+            .unwrap();
+        let epoch = crate::idents::origin(&a.conn)
+            .unwrap()
+            .2
+            .unwrap_or_default();
+        let mut copy = a.export_with_idents(&epoch).unwrap();
+        let top = copy.tasks.iter().map(|t| t.id).max().unwrap();
+        let mut twin = copy.tasks.iter().find(|t| t.id == id).unwrap().clone();
+        twin.id = top + 1;
+        twin.uid = uuid::Uuid::new_v4().to_string();
+        twin.title = "Gêmea".into();
+        copy.tasks.push(twin);
+        // One of the two copy rows carries the alias H, the other the
+        // row's own identity L.
+        let (h_row, l_row) = if alias_first {
+            (id, top + 1)
+        } else {
+            (top + 1, id)
+        };
+        copy.idents.retain(|r| !(r.0 == "task" && r.1 == id));
+        copy.idents
+            .push(crate::idents::IdentRow("task".into(), h_row, bound.clone()));
+        copy.idents
+            .push(crate::idents::IdentRow("task".into(), l_row, mine.clone()));
+        let tx = a.conn.unchecked_transaction().unwrap();
+        let floor = crate::idents::id_floor(&tx).unwrap();
+        let mapping = crate::mapper::plan(&tx, &copy, &floor).unwrap();
+        let mapped = crate::mapper::apply(&copy, &mapping);
+        drop(tx);
+        let own_title = copy
+            .tasks
+            .iter()
+            .find(|t| t.id == l_row)
+            .unwrap()
+            .title
+            .clone();
+        let kept = mapped.tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(kept.title, own_title, "alias first: {alias_first}");
+    }
+}
