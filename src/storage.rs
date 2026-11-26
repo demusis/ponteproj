@@ -42,6 +42,13 @@ const MAX_HUMAN_BYTES: usize = 500 * 1024;
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) suppress_remote: bool,
+    /// On a computer connected to a main one, a change made now must reach
+    /// the main computer or not be made at all: one that would be applied
+    /// here and queued without the main computer receiving it now is
+    /// refused with [`crate::intranet::WouldQueue`], with nothing written.
+    /// Off for every screen; `--revise-plan` sets it around the writes the
+    /// main computer does not check again (the record, the Lixeira).
+    pub(crate) send_only: bool,
     pub(crate) actor_override: String,
     /// Mutations applied locally and queued because the host was unreachable,
     /// not yet reported to the person. Saves in shared-folder mode are never
@@ -664,6 +671,7 @@ impl Store {
         Ok(Self {
             conn,
             suppress_remote: true,
+            send_only: false,
             actor_override: String::new(),
             offline_queued: 0,
             host_unreachable_until: None,
@@ -774,6 +782,7 @@ impl Store {
         let mut store = Self {
             conn,
             suppress_remote: false,
+            send_only: false,
             actor_override: String::new(),
             offline_queued: 0,
             host_unreachable_until: None,

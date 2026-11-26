@@ -35,8 +35,9 @@
 //!   the windows as `--sync` does. The main computer checks again the
 //!   version of a task, not the record nor the Lixeira (their changes carry
 //!   no version, and their format does not change): without that
-//!   synchronisation (the main computer out of reach, a window open) they
-//!   are held back (`sem_sincronia`, pending in the receipt), and with it
+//!   synchronisation (the main computer out of reach, a window open), or
+//!   when at the time of the write they would only be queued, they are
+//!   held back (`sem_sincronia`, pending in the receipt), and with it
 //!   the guarantee is the record form's on such a computer; the answer
 //!   says so (`avisos`).
 //! - Nothing is written for a file with a problem the author can fix (its
@@ -1038,7 +1039,12 @@ const FOLDER_NOTICE: &str = "Pasta compartilhada: o que foi aplicado está grava
 /// was applied went to it.
 const CLIENT_SENT: &str = "Computador conectado ao principal: as mudanças aplicadas foram enviadas a ele, depois de uma sincronização. As de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
 /// ... when it waits in the queue here.
-const CLIENT_QUEUED: &str = "Computador conectado ao principal: as mudanças aplicadas ficaram na fila deste computador e serão enviadas quando o principal responder (na próxima sincronização). As de tarefa (set, status) são conferidas de novo pelo computador principal quando chegarem lá, pela versão: uma que encontrar a tarefa mudada vira um cartão de conflito no Ponte.";
+const CLIENT_QUEUED: &str = "As outras mudanças aplicadas foram enviadas a ele. As de tarefa (set, status) que estão na fila são conferidas pelo computador principal quando chegarem lá, pela versão: uma que encontrar a tarefa mudada vira um cartão de conflito no Ponte. A edição do registro e a Lixeira não vão para a fila, porque lá não seriam conferidas: sem o principal na hora de gravar, ficam pendentes (sem_sincronia). Uma delas só aparece na fila quando o pedido chegou ao principal e a resposta se perdeu: ele pode já tê-la gravado, e a fila a reenvia com a mesma identidade.";
+/// What a change held back at the time of its write says.
+const NOT_SENT: &str = "na hora de gravar, o computador principal não respondeu (ou há alterações mais antigas esperando na fila deste computador), e esta mudança iria para a fila, onde chegaria a ele sem conferência";
+/// How long the synchronisation of a revision may take: what a window
+/// opened meanwhile is told, and kept (past it the revision ends).
+pub const SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// ... and in a dry run there.
 const CLIENT_DRY_RUN: &str = "Simulação: conferida com a cópia deste computador, sem sincronizar com o computador principal (a simulação não grava nada; ela só pergunta se ele responde); a execução real sincroniza antes de conferir.";
 /// Why a connected revision did not synchronise, with a window open.
@@ -1068,6 +1074,10 @@ struct Progress {
     new_tasks_number: Option<String>,
     #[serde(default)]
     new_tasks_result: Option<PlanResult>,
+    /// The changes applied that went to the queue of this computer (on a
+    /// connected computer whose main one did not answer them), by path.
+    #[serde(default)]
+    queued: Vec<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct StepMark {
@@ -1621,7 +1631,25 @@ impl Store {
                     if let Some(edit) = hooks::BEFORE_WRITE.with(|h| h.borrow_mut().take()) {
                         edit(self);
                     }
+                    let queue_before = self.queue_length()?;
                     match self.perform(*action) {
+                        // Would only have been queued (connected): held back,
+                        // nothing written, pending for the next run.
+                        Err(error)
+                            if error.chain().any(|cause| {
+                                cause.downcast_ref::<crate::intranet::WouldQueue>().is_some()
+                            }) =>
+                        {
+                            held_back = true;
+                            progress.steps[index].started = false;
+                            self.save_progress(&checked.request, &progress)?;
+                            let reason = format!("{NOT_SENT}. {NOT_SYNCED}");
+                            settled.push((
+                                Verdict::Refused,
+                                outcome.because("sem_sincronia", reason),
+                            ));
+                            continue;
+                        }
                         Ok(Performed {
                             refused: Some((motivo, reason)),
                             ..
@@ -1638,6 +1666,9 @@ impl Store {
                                 );
                                 (Verdict::Unchanged, outcome)
                             } else {
+                                if self.connected()? && self.queue_length()? > queue_before {
+                                    progress.queued.push(outcome.path.clone());
+                                }
                                 (Verdict::Applied, outcome)
                             }
                         }
@@ -1695,7 +1726,17 @@ impl Store {
             unchanged: Vec::new(),
             refused: Vec::new(),
             new_tasks: new_tasks_result,
-            avisos: self.team_notices(&sync, dry_run)?,
+            // What this run or an earlier one queued, while the queue still
+            // holds changes (an empty one sent them all).
+            avisos: self.team_notices(
+                &sync,
+                dry_run,
+                if self.queue_length()? == 0 {
+                    &[]
+                } else {
+                    &progress.queued
+                },
+            )?,
         };
         for (verdict, outcome) in settled {
             match verdict {
@@ -1711,60 +1752,130 @@ impl Store {
     }
 
     /// On a computer connected to a main one, the synchronisation before
-    /// anything is checked (a dry run writes nothing: it only asks whether
-    /// the main computer answers). It takes the place of the windows, as
-    /// `--sync` does, for as long as it lasts: with a window of the library
-    /// open (which exchanges with the main computer by itself) or another
-    /// command, it does not synchronise.
+    /// anything is checked. It takes the place of the windows, as `--sync`
+    /// does, while it lasts: with a window of the library open (which
+    /// exchanges with the main computer by itself) or another command, it
+    /// does not synchronise. It runs within [`SYNC_DEADLINE`], the time a
+    /// window opened meanwhile is told: past it the revision ends (exit code
+    /// 7), with nothing of it written, and the process with it. A dry run
+    /// writes nothing: it only asks whether it could take that place and
+    /// whether the main computer answers.
     fn sync_first(&mut self, dry_run: bool) -> Result<SyncState> {
         use crate::single_instance::{self, CommandInfo, CommandStart};
         if !self.connected()? {
             return Ok(SyncState::NotConnected);
         }
-        let data_dir = self
-            .conn
-            .path()
-            .and_then(|db| Path::new(db).parent().map(Path::to_path_buf))
+        let db = self.conn.path().map(std::path::PathBuf::from);
+        let data_dir = db
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
             .unwrap_or_else(|| Path::new(".").to_path_buf());
-        let guard = match single_instance::acquire_for_command(
-            &data_dir,
-            &CommandInfo::now(crate::cli_sync::DEADLINE),
-        ) {
-            CommandStart::Ready(guard) => guard,
-            CommandStart::WindowOpen => {
-                return Ok(SyncState::Unavailable(WINDOW_OPEN_WHY.to_owned()))
-            }
-            CommandStart::CommandRunning => {
-                return Ok(SyncState::Unavailable(COMMAND_RUNNING_WHY.to_owned()))
-            }
-            CommandStart::Unknown(error) => {
-                return Ok(SyncState::Unavailable(format!(
-                    "não foi possível confirmar que o Ponte está fechado neste computador ({error}), e a revisão não sincronizou com o computador principal"
-                )))
-            }
-        };
+        #[cfg(test)]
+        let deadline = hooks::SYNC_DEADLINE
+            .with(|h| h.borrow_mut().take())
+            .unwrap_or(SYNC_DEADLINE);
+        #[cfg(not(test))]
+        let deadline = SYNC_DEADLINE;
+        let guard =
+            match single_instance::acquire_for_command(&data_dir, &CommandInfo::now(deadline)) {
+                CommandStart::Ready(guard) => guard,
+                CommandStart::WindowOpen => {
+                    return Ok(SyncState::Unavailable(WINDOW_OPEN_WHY.to_owned()))
+                }
+                CommandStart::CommandRunning => {
+                    return Ok(SyncState::Unavailable(COMMAND_RUNNING_WHY.to_owned()))
+                }
+                CommandStart::Unknown(error) => {
+                    return Ok(SyncState::Unavailable(format!(
+                        "não foi possível confirmar que o Ponte está fechado neste computador ({error}), e a revisão não sincronizou com o computador principal"
+                    )))
+                }
+            };
         #[cfg(test)]
         if let Some(hook) = hooks::DURING_SYNC.with(|h| h.borrow_mut().take()) {
             hook(&data_dir);
         }
-        let answered = if dry_run {
-            let cfg = self.load_intranet_config()?;
-            crate::intranet::ping_host_from(self, &cfg).map(|_| SyncState::Answered)
-        } else {
-            self.sync_from_host(false).map(|_| SyncState::Synced)
-        };
-        drop(guard);
-        Ok(answered.unwrap_or_else(|error| {
+        let failed = |error: anyhow::Error| {
             SyncState::Unavailable(format!(
-                "o computador principal não respondeu ({error:#}), e a revisão não sincronizou com ele"
+                "a sincronização com o computador principal não deu certo ({error:#}), e a revisão conferiu sem ela"
             ))
-        }))
+        };
+        if dry_run {
+            drop(guard);
+            let cfg = self.load_intranet_config()?;
+            return Ok(crate::intranet::ping_host_from(self, &cfg)
+                .map(|_| SyncState::Answered)
+                .unwrap_or_else(failed));
+        }
+        let Some(db) = db else {
+            drop(guard);
+            return Ok(SyncState::Unavailable(
+                "o acervo não tem arquivo, e a revisão não sincronizou com o computador principal"
+                    .into(),
+            ));
+        };
+        #[cfg(test)]
+        let slow = hooks::SLOW_SYNC.with(|h| h.borrow_mut().take());
+        // The exchange runs on a connection and a thread of its own, so that
+        // the deadline ends the revision whatever the exchange waits for.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("ponte-revisao-sincronia".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(pause) = slow {
+                    std::thread::sleep(pause);
+                }
+                let outcome =
+                    Store::open_service(&db).and_then(|mut store| store.sync_from_host(false));
+                let _ = sender.send(outcome.map(|_| ()));
+            })
+            .map_err(|e| {
+                anyhow!("Não foi possível começar a sincronização: {e}. Nada foi revisado.")
+            })?;
+        match receiver.recv_timeout(deadline) {
+            Ok(Ok(())) => {
+                drop(guard);
+                Ok(SyncState::Synced)
+            }
+            Ok(Err(error)) => {
+                drop(guard);
+                Ok(failed(error))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                drop(guard);
+                Ok(failed(anyhow!("ela parou por um erro interno do Ponte")))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The exchange may still be writing: the place of the windows
+                // stays taken until this process ends, which it does now.
+                std::mem::forget(guard);
+                Err(Refusal {
+                    motivo: "prazo_esgotado",
+                    exit_code: crate::cli_sync::EXIT_DEADLINE,
+                    message: format!(
+                        "A sincronização com o computador principal, que a revisão faz antes de conferir, passou de {} e foi encerrada. Nada foi revisado (o recibo nem foi reservado). Sincronize pela janela, que não tem esse prazo, feche o Ponte e repita o mesmo comando.",
+                        match deadline.as_secs().div_ceil(60) {
+                            0 | 1 => "1 minuto".to_owned(),
+                            n => format!("{n} minutos"),
+                        }
+                    ),
+                }
+                .into())
+            }
+        }
     }
 
     /// What the answer tells of the team: in a shared folder, that what was
     /// applied is queued; on a connected computer, whether the changes were
     /// sent or wait in the queue here, and what the main computer checks.
-    fn team_notices(&self, sync: &SyncState, dry_run: bool) -> Result<Vec<String>> {
+    fn team_notices(
+        &self,
+        sync: &SyncState,
+        dry_run: bool,
+        queued: &[String],
+    ) -> Result<Vec<String>> {
         use crate::intranet::IntranetMode;
         let mut notices = Vec::new();
         match self.load_intranet_config()?.mode {
@@ -1777,10 +1888,13 @@ impl Store {
                 }
                 if dry_run {
                     notices.push(CLIENT_DRY_RUN.to_owned());
-                } else if self.list_offline_outbox()?.is_empty() {
+                } else if queued.is_empty() {
                     notices.push(CLIENT_SENT.to_owned());
                 } else {
-                    notices.push(CLIENT_QUEUED.to_owned());
+                    notices.push(format!(
+                        "Computador conectado ao principal: ficaram na fila deste computador, e serão enviadas quando o principal responder (na próxima sincronização), estas mudanças aplicadas: {}. {CLIENT_QUEUED}",
+                        queued.join(", ")
+                    ));
                 }
             }
             IntranetMode::Local | IntranetMode::Host => {}
@@ -2345,28 +2459,29 @@ impl Store {
         }
     }
 
-    /// `work` in one transaction of the library, except when it is a
-    /// request to a main computer, which no local transaction holds (it is
-    /// checked right before it is sent, against this computer's copy). A
-    /// write that a connected computer applies here and queues is in one
-    /// transaction, as in the other modes.
+    /// `work` in one transaction of the library, except on a computer
+    /// connected to a main one. There the write is a request to the main
+    /// computer, which no local transaction holds: it is checked right
+    /// before it is sent, against this computer's copy, and it is sent or
+    /// not made at all ([`Store::send_only`], decided where the write is
+    /// made): one that would only be queued is refused with
+    /// [`crate::intranet::WouldQueue`], nothing written.
     fn checked_write(
         &mut self,
         work: impl FnOnce(&mut Store) -> Result<Performed>,
     ) -> Result<Performed> {
-        let sent = match self.client_config()? {
-            Some(cfg) if cfg.mode == crate::intranet::IntranetMode::Client => {
-                !self.queues_without_sending(&cfg)?
-            }
-            _ => false,
-        };
-        if sent {
-            work(self)
-        } else {
-            // Here, or queued here (as in a shared folder, or on a connected
-            // computer whose main one is out of reach): one transaction.
-            self.in_one_transaction(work)
+        if !self.connected()? {
+            return self.in_one_transaction(work);
         }
+        let before = std::mem::replace(&mut self.send_only, true);
+        let result = work(self);
+        self.send_only = before;
+        result
+    }
+
+    /// How many changes wait in the queue of this computer.
+    fn queue_length(&self) -> Result<usize> {
+        Ok(self.list_offline_outbox()?.len())
     }
 
     /// This computer sends its changes to a main computer.
@@ -2530,6 +2645,7 @@ pub(crate) mod hooks {
     use std::cell::RefCell;
 
     type Edit = Box<dyn FnOnce(&mut Store)>;
+    type WithFolder = Box<dyn FnOnce(&Path)>;
     thread_local! {
         /// Runs once, on the library, right before the next change is
         /// written (after its check): what a save of the window does when
@@ -2540,7 +2656,7 @@ pub(crate) mod hooks {
         pub(crate) static INSIDE_CHECKED_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         /// Runs once, with the folder of the library, while the revision
         /// holds the place of the windows to synchronise.
-        pub(crate) static DURING_SYNC: RefCell<Option<Box<dyn FnOnce(&Path)>>> = RefCell::new(None);
+        pub(crate) static DURING_SYNC: RefCell<Option<WithFolder>> = RefCell::new(None);
         /// The deadline of the synchronisation of the revision, for a test.
         pub(crate) static SYNC_DEADLINE: RefCell<Option<std::time::Duration>> = const { RefCell::new(None) };
         /// How long the synchronisation of the revision waits before it

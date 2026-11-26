@@ -2246,6 +2246,7 @@ mod planning_tests {
             let mut partial = Store {
                 conn,
                 suppress_remote: false,
+                send_only: false,
                 actor_override: String::new(),
                 offline_queued: 0,
                 host_unreachable_until: None,

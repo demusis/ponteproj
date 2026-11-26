@@ -2290,6 +2290,18 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// The refusal of a change that would be queued without reaching the main
+/// computer now, asked for by [`Store::send_only`]: nothing was written,
+/// here or there.
+#[derive(Debug)]
+pub struct WouldQueue;
+impl std::fmt::Display for WouldQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A alteração não chegaria agora ao computador principal (ele não respondeu, ou há alterações mais antigas esperando na fila deste computador) e ficaria na fila; nada foi gravado.")
+    }
+}
+impl std::error::Error for WouldQueue {}
+
 /// The words that start the refusal of a save whose version moved after it
 /// was read ([`record_mutation`], and the same refusal said by a screen,
 /// `edit_check::changed_then`). A screen or a command knows the refusal by
@@ -8191,19 +8203,13 @@ impl Store {
         self.remote_mutate_to(cfg, mutation, None)
     }
 
-    /// Whether a change made now on a computer connected to a main one is
-    /// applied here and queued without being sent: the cases in which
-    /// [`Store::remote_mutate_to`] does not ask the main computer (a library
-    /// open only to look, a first connection not confirmed, older changes
-    /// still waiting or numbers of its own, the main computer found out of
-    /// reach a moment ago). A change it sends may still be queued, when the
-    /// main computer does not answer it.
-    pub(crate) fn queues_without_sending(&self, cfg: &IntranetConfig) -> Result<bool> {
-        Ok(self.transport_off
-            || cfg.join_pending()
-            || !self.list_offline_outbox()?.is_empty()
-            || crate::idmap::has_pending(&self.conn)?
-            || self.host_known_unreachable())
+    /// With [`Store::send_only`], the refusal of a change that would be
+    /// queued here without reaching the main computer now (nothing written).
+    fn refuse_unsent(&self) -> Result<()> {
+        if self.send_only {
+            return Err(WouldQueue.into());
+        }
+        Ok(())
     }
 
     /// [`Store::remote_mutate`] of a numbered manual edit of the record
@@ -8249,6 +8255,7 @@ impl Store {
             // the change is kept here, in the queue, exactly as when the
             // main computer is out of reach (without saying it is). After a
             // confirmed replacement it becomes a conflict to redo or discard.
+            self.refuse_unsent()?;
             let reply = self.queue_locally_as(&actor, mutation, None, target)?;
             self.offline_queued = self.offline_queued.saturating_sub(1);
             return Ok(reply);
@@ -8257,6 +8264,7 @@ impl Store {
             // Older changes still wait (or this library still uses its own
             // numbers): this one goes after them, in order, with the next
             // synchronization.
+            self.refuse_unsent()?;
             return self.queue_locally_as(&actor, mutation, None, target);
         }
         // The identity is made before the first attempt: if the answer is
@@ -8394,6 +8402,8 @@ impl Store {
             Ok(RpcResponse::Error { message }) | Err(RpcError::Rejected(message))
                 if message == HISTORY_CHANGED =>
             {
+                // Refused there, never applied: with `send_only` not kept.
+                self.refuse_unsent()?;
                 self.queue_locally_as(&actor, mutation, Some((uid, false)), target)
             }
             Ok(RpcResponse::Error { message }) | Err(RpcError::Rejected(message)) => {
@@ -8406,6 +8416,12 @@ impl Store {
                 // Se o pedido pode ter chegado (a resposta é que se perdeu), a
                 // fila guarda a mesma identidade para o envio seguinte.
                 self.note_host_reachability(false);
+                // Never sent: with `send_only` not kept. One that may have
+                // reached it (the answer was lost) is queued under the same
+                // identity whatever is asked: the main computer may hold it.
+                if !reached {
+                    self.refuse_unsent()?;
+                }
                 self.queue_locally_as(&actor, mutation, Some((uid, reached)), target)
             }
         }
