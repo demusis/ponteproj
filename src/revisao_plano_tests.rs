@@ -1771,21 +1771,22 @@ fn the_connected_notice_says_sent_or_queued() {
     drop(server);
 }
 
-/// N3. When a connected write is going to land here (queued: the main
-/// computer stopped answering after the synchronisation), the record is
-/// checked and written in one transaction of the library, as in the other
-/// modes: no other writer gets in between.
+/// R1 and R3 (replacing N3). On a connected computer, a record edit that
+/// would only be queued (an older change waits in the queue, the main
+/// computer stopped answering after the synchronisation) is held back with
+/// `sem_sincronia`: in the queue it would reach the main computer with no
+/// check. And no local transaction is open around a write that may be a
+/// request to the main computer: the decision to send or queue is taken
+/// where the write is made, not foreseen outside.
 ///
-/// Red on `9424c1c`: on a connected computer the check and the write are
-/// never in a transaction.
+/// Red on `52bc3d4`: the edit is foreseen as queued, written in a local
+/// transaction and queued.
 #[test]
-fn a_connected_write_that_stays_here_is_checked_and_written_in_one_transaction() {
+fn a_connected_record_edit_that_would_only_be_queued_is_held_back() {
     let (dir, _host, _server, mut client) = team();
     post(&mut client);
     client.sync_from_host(false).unwrap();
     let read = state(&client, PLAN);
-    // After the synchronisation of the revision, the main computer stops
-    // answering and an older change waits in the queue.
     between_check_and_write(|store| {
         reach(store, NOWHERE);
         let mut task = task_of(store, 2);
@@ -1794,26 +1795,161 @@ fn a_connected_write_that_stays_here_is_checked_and_written_in_one_transaction()
         assert!(!store.list_offline_outbox().unwrap().is_empty());
     });
     let path = dir.path().join("client.sqlite3");
-    let blocked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let blocked = std::rc::Rc::new(std::cell::Cell::new(None));
     let seen = blocked.clone();
     crate::plan_revision::hooks::INSIDE_CHECKED_WRITE.with(|h| {
         *h.borrow_mut() = Some(Box::new(move || {
             let other = rusqlite::Connection::open(&path).unwrap();
             other.busy_timeout(std::time::Duration::ZERO).unwrap();
             match other.execute_batch("BEGIN IMMEDIATE") {
-                Ok(()) => other.execute_batch("ROLLBACK").unwrap(),
-                Err(_) => seen.set(true),
+                Ok(()) => {
+                    other.execute_batch("ROLLBACK").unwrap();
+                    seen.set(Some(false));
+                }
+                Err(_) => seen.set(Some(true)),
             }
         }))
     });
+    let queued_before = client.list_offline_outbox().unwrap().len();
     let revision = json!({
         "request_id": REVISION,
         "changes": {"document": with(doc_reading(&read), json!({"text": NEW_TEXT}))}
     });
     let result = revise(&mut client, &revision, false);
-    assert_eq!(paths(&result, "applied"), ["changes.document"], "{result}");
-    assert!(blocked.get(), "the check and the write hold the write lock");
-    assert_eq!(record_text(&client), NEW_TEXT);
+    assert_eq!(paths(&result, "refused"), ["changes.document"], "{result}");
+    assert_eq!(entries(&result, "refused")[0]["motivo"], "sem_sincronia");
+    assert_eq!(
+        blocked.get(),
+        Some(false),
+        "no local transaction around a write that may go to the main computer"
+    );
+    assert_eq!(record_text(&client), ORIGINAL_TEXT);
+    // Only the older change waits: the edit was not queued.
+    assert_eq!(
+        client.list_offline_outbox().unwrap().len(),
+        queued_before + 1
+    );
+}
+
+/// R1. The reviewer's scenario: the synchronisation works, and the main
+/// computer stops answering right before the first write. The record edit
+/// and the Lixeira are held back (`sem_sincronia`), `set` goes to the queue
+/// and the answer names it. Hours later the colleague changes the task and
+/// the record there; the main computer answers again, and the same command
+/// checks the pending changes: the colleague's work stays, and the task is
+/// not sent to the Lixeira.
+///
+/// Red on `52bc3d4`: the three changes go to the queue, and on the way
+/// there the task the colleague changed goes to the Lixeira, with no card.
+#[test]
+fn the_main_computer_gone_before_the_write_holds_back_the_record_and_the_lixeira() {
+    let (_dir, mut host, server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    between_check_and_write(|store| reach(store, NOWHERE));
+    let result = revise(&mut client, &connected_revision(&read), false);
+    assert_eq!(
+        paths(&result, "refused"),
+        ["changes.document", "changes.tasks[1]"],
+        "{result}"
+    );
+    assert!(entries(&result, "refused")
+        .iter()
+        .all(|r| r["motivo"] == "sem_sincronia"));
+    assert_eq!(paths(&result, "applied"), ["changes.tasks[2]"]);
+    let notices = result["avisos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        notices.contains("na fila") && notices.contains("changes.tasks[2]"),
+        "{notices}"
+    );
+    assert!(!notices.contains("changes.tasks[1] ficaram"), "{notices}");
+    colleague_edits(&mut host);
+    reach(&mut client, &format!("http://{}", server.local_addr()));
+    let again = revise(&mut client, &connected_revision(&read), false);
+    assert_eq!(
+        paths(&again, "refused"),
+        ["changes.document", "changes.tasks[1]"],
+        "{again}"
+    );
+    assert!(entries(&again, "refused")
+        .iter()
+        .all(|r| r["motivo"] == "alterado_depois_da_leitura"));
+    client.sync_from_host(false).unwrap();
+    assert_eq!(record_text(&host), "Escrito no principal.");
+    let fourth = task_of(&host, 3);
+    assert_eq!(fourth.notes, "anotada no principal");
+    assert!(!crate::trash::contains(&host.conn, Kind::Task, fourth.id).unwrap());
+    assert_eq!(task_of(&host, 0).notes, "nota 1 revista");
+}
+
+/// R2. While the revision synchronises in the place of the windows, a
+/// window is told a deadline the revision keeps: its own, short.
+///
+/// Red on `52bc3d4`: the window is told the 15 minutes of `--sync`.
+#[test]
+fn the_window_is_told_a_short_deadline_of_the_revision() {
+    let (dir, _host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    let told = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = told.clone();
+    crate::plan_revision::hooks::DURING_SYNC.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |data: &std::path::Path| {
+            *seen.borrow_mut() = crate::single_instance::command_info(data);
+        }))
+    });
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 0), json!({"set": {"notes": "x"}}))]}
+    });
+    revise(&mut client, &revision, false);
+    let info = told.borrow().clone().expect("the command named itself");
+    let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap();
+    let span = at(&info.deadline) - at(&info.started_at);
+    assert!(span <= chrono::Duration::minutes(5), "{info:?}");
+    assert_eq!(info.pid, std::process::id());
+    drop(dir);
+}
+
+/// R2. The revision keeps that deadline: a synchronisation that passes it
+/// ends the revision (exit code 7), with nothing of it written.
+///
+/// Red on `52bc3d4`: nothing ends the synchronisation of the revision.
+#[test]
+fn a_synchronisation_past_its_deadline_ends_the_revision() {
+    let (_dir, _host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    crate::plan_revision::hooks::SYNC_DEADLINE
+        .with(|h| *h.borrow_mut() = Some(std::time::Duration::from_millis(300)));
+    crate::plan_revision::hooks::SLOW_SYNC
+        .with(|h| *h.borrow_mut() = Some(std::time::Duration::from_secs(2)));
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 0), json!({"set": {"notes": "x"}}))]}
+    });
+    let parsed = parse_revision(&serde_json::to_vec(&revision).unwrap()).unwrap();
+    let error = client.revise_plan(&parsed, false).unwrap_err();
+    assert_eq!(
+        crate::cli_output::motivo_of(&error),
+        "prazo_esgotado",
+        "{error:#}"
+    );
+    let refusal = error
+        .downcast_ref::<crate::cli_output::Refusal>()
+        .expect("a refusal with its exit code");
+    assert_eq!(refusal.exit_code, crate::cli_sync::EXIT_DEADLINE);
+    assert_eq!(task_of(&client, 0).notes, "nota 1");
+    assert!(!client.revision_uses(REVISION).unwrap(), "nothing reserved");
 }
 
 /// N4. A revision refused for its file (a name to correct) synchronises

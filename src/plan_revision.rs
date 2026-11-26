@@ -1743,6 +1743,10 @@ impl Store {
                 )))
             }
         };
+        #[cfg(test)]
+        if let Some(hook) = hooks::DURING_SYNC.with(|h| h.borrow_mut().take()) {
+            hook(&data_dir);
+        }
         let answered = if dry_run {
             let cfg = self.load_intranet_config()?;
             crate::intranet::ping_host_from(self, &cfg).map(|_| SyncState::Answered)
@@ -2534,6 +2538,14 @@ pub(crate) mod hooks {
         /// Runs once inside the write of the record or of the Lixeira, right
         /// after the item was checked again and before it is written.
         pub(crate) static INSIDE_CHECKED_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        /// Runs once, with the folder of the library, while the revision
+        /// holds the place of the windows to synchronise.
+        pub(crate) static DURING_SYNC: RefCell<Option<Box<dyn FnOnce(&Path)>>> = RefCell::new(None);
+        /// The deadline of the synchronisation of the revision, for a test.
+        pub(crate) static SYNC_DEADLINE: RefCell<Option<std::time::Duration>> = const { RefCell::new(None) };
+        /// How long the synchronisation of the revision waits before it
+        /// starts, for a test.
+        pub(crate) static SLOW_SYNC: RefCell<Option<std::time::Duration>> = const { RefCell::new(None) };
     }
 
     /// Runs [`INSIDE_CHECKED_WRITE`] when one is set.
