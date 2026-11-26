@@ -22,11 +22,19 @@
 //! - Every write is the store function of a screen, one per change (its own
 //!   transaction, or its own queued or sent change): the record form's
 //!   `update_manual_document_expecting`, the task form's
-//!   `save_task_checked` on the version just verified, the list's
-//!   `complete_task` / `reopen_task`, `trash_item` (never a purge). So the
-//!   shared-folder queue, the connected mode and the F3 identity proofs
-//!   behave as for a save on a screen, and a record edit keeps the previous
-//!   text in Versões.
+//!   `save_task_checked` on the version just verified (for `set`, `status`
+//!   or both: the store refuses it when the version moved, here and on the
+//!   main computer), `trash_item` (never a purge). So the shared-folder
+//!   queue, the connected mode and the F3 identity proofs behave as for a
+//!   save on a screen, and a record edit keeps the previous text in
+//!   Versões. The record and the Lixeira, which carry no version to check,
+//!   are checked again and written in one transaction of the library
+//!   ([`Store::in_one_transaction`]), from what is read inside it.
+//! - A computer connected to a main one synchronises before it checks (a
+//!   real run). The main computer checks again the version of a task, not
+//!   the record nor the Lixeira (their changes carry no version, and their
+//!   format does not change): that is the guarantee of the record form on
+//!   such a computer, and the answer says so (`avisos`).
 //! - Nothing is written for a file with a problem the author can fix (its
 //!   shape, its values, a category or project it names wrongly, new tasks
 //!   the import would refuse) nor for a dry run, which gives the same
@@ -112,7 +120,9 @@ pub struct DocumentChange {
 pub struct TaskChange {
     pub uid: String,
     pub version: i64,
-    pub content_sha256: String,
+    /// `null` when `--export-state` gave none (the change is then refused
+    /// as `sem_resumo`, never applied).
+    pub content_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<TaskSet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,10 +382,21 @@ fn change_shape(change: &serde_json::Map<String, Value>, path: &str) -> Option<S
             "{path}.uid: campo obrigatório (o uid da tarefa que o --export-state deu)"
         ));
     }
-    if let Some(message) = reading_shape(change, path)
-        .or_else(|| plan_import::texts(change, &["uid", "content_sha256", "status"], path))
+    if let Some(message) =
+        reading_shape(change, path).or_else(|| plan_import::texts(change, &["uid", "status"], path))
     {
         return Some(message);
+    }
+    // The digest of a task may be `null`, as `--export-state` gives it.
+    match &change["content_sha256"] {
+        Value::Null | Value::String(_) => {}
+        value => {
+            return Some(wrong_type(
+                &format!("{path}.content_sha256"),
+                "um texto entre aspas (o content_sha256 que o --export-state deu) ou null",
+                value,
+            ))
+        }
     }
     match change.get("trash") {
         None | Some(Value::Bool(_)) => {}
@@ -492,7 +513,8 @@ struct CheckedTask {
     path: String,
     uid: String,
     version: i64,
-    sha: String,
+    /// `None`: the reading had no digest.
+    sha: Option<String>,
     op: TaskOp,
 }
 
@@ -731,7 +753,11 @@ fn check_task_change(change: &TaskChange, index: usize) -> Result<CheckedTask> {
         })?
         .hyphenated()
         .to_string();
-    let sha = sha_of(&change.content_sha256, &path)?;
+    let sha = change
+        .content_sha256
+        .as_deref()
+        .map(|sha| sha_of(sha, &path))
+        .transpose()?;
     let op = match (change.trash, &change.set, &change.status) {
         (Some(false), _, _) => {
             return Err(invalid(format!(
@@ -981,6 +1007,10 @@ pub struct RevisionResult {
     pub refused: Vec<ChangeOutcome>,
     /// The answer of `--import-plan` for the new tasks.
     pub new_tasks: Option<PlanResult>,
+    /// What the person must know of how the team gets the changes (shared
+    /// folder, connected computer); empty for a library used alone.
+    #[serde(default)]
+    pub avisos: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -997,6 +1027,18 @@ const REVISION_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_revision_log(
             )";
 const CHANGED_REVISION: &str = "request_id: este identificador já foi usado por uma revisão diferente (o conteúdo do arquivo mudou desde a primeira execução). Para repetir a revisão use o arquivo original; para uma revisão nova use um request_id novo. Nada foi gravado.";
 const USED_BY_IMPORT: &str = "request_id: este identificador já foi usado por um --import-plan neste computador. Cada revisão tem o seu próprio request_id, novo; o do plano que criou o registro não serve. Nada foi gravado.";
+/// What the answer says in a shared folder.
+const FOLDER_NOTICE: &str = "Pasta compartilhada: o que foi aplicado está gravado neste computador e na fila; os outros aparelhos (e o celular) o recebem na próxima sincronização. A revisão confere o que este computador tem: rode --sync (ou Sincronizar na janela) antes do --export-state e antes do --revise-plan. Uma mudança feita em outro aparelho que ainda não chegou aqui não é vista, e na troca seguinte pode aparecer como conflito no Ponte.";
+/// What the answer says on a computer connected to a main one.
+const CLIENT_NOTICE: &str = "Computador conectado ao principal: as mudanças foram enviadas a ele. As mudanças de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
+/// ... and in a dry run there.
+const CLIENT_DRY_RUN: &str = "Simulação: conferida com a cópia deste computador, sem sincronizar com o computador principal (a simulação não grava nada); a execução real sincroniza antes de conferir.";
+/// The refusal of an item whose content has no stable digest.
+const NO_DIGEST: &str = "este item não tem resumo estável de conteúdo: o --export-state dá content_sha256 nulo para ele (o registro dele não tem identidade estável, ou uma dependência ou a tarefa-mãe não tem uid), e a revisão não tem como conferir que ele não mudou depois da leitura. Nada foi gravado nesta mudança; edite-o no Ponte.";
+/// The same when the reading had no digest and the item has one now.
+const NO_DIGEST_READ: &str = "a leitura deste item não tinha resumo de conteúdo (content_sha256 nulo), e por isso não há como conferir que ele não mudou depois dela; agora ele tem um. Nada foi gravado nesta mudança; leia de novo com o --export-state.";
+/// The Lixeira asked for a task whose record is there.
+const TASK_OF_RECORD_IN_LIXEIRA: &str = "a tarefa não está na Lixeira, mas o registro dela está: se o registro for restaurado, ela volta com ele. A Lixeira não recebe uma tarefa sozinha enquanto o registro dela está lá (nem na tela). Nada foi gravado; para que ela não volte, restaure o registro e mande a tarefa para a Lixeira com uma leitura nova.";
 /// What `--import-plan` says of a request id that a revision took.
 pub(crate) const USED_BY_REVISION: &str = "request_id: este identificador já foi usado por uma revisão (--revise-plan) neste computador. Um plano novo usa um request_id novo. Nada foi gravado.";
 
@@ -1159,33 +1201,52 @@ struct Names {
     project: Option<String>,
 }
 
-/// What a change writes, through the store function of its screen.
+/// What a change writes, through the store function of its screen. The
+/// ones without a version the store checks (the record and the Lixeira)
+/// carry the digest and the version that were read, checked again in the
+/// transaction of the write.
 enum Action {
     EditDocument {
         id: i64,
-        fields: ManualFields,
+        edit: DocumentEdit,
+        read: Reading,
         opened: crate::renumber::ManualRecordRef,
     },
-    TrashDocument(i64),
+    TrashDocument {
+        id: i64,
+        read: Reading,
+    },
+    /// A task saved by its form on the version checked (`set`, `status` or
+    /// both): the store refuses it when the version moved.
     SaveTask {
         task: Box<Task>,
         expected: i64,
         clearing_project: bool,
     },
-    Complete(i64),
-    Reopen(i64),
-    TrashTask(i64),
+    TrashTask {
+        id: i64,
+        read: Reading,
+    },
+}
+/// What `--export-state` gave of an item: its digest and its version.
+struct Reading {
+    sha: String,
+    version: i64,
 }
 enum Evaluation {
     Apply(Box<Action>, ChangeOutcome),
     Settled(Verdict, ChangeOutcome),
 }
 /// What a write left.
+#[derive(Default)]
 struct Performed {
     version_after: Option<i64>,
     /// The store saved nothing new (an identical record version).
     unchanged: bool,
     note: Option<String>,
+    /// Checked again in the transaction of the write, the item had changed
+    /// after the reading: nothing was written (motive, reason).
+    refused: Option<(String, String)>,
 }
 
 /// The steps of a revision, in the order they run: the edit of the
@@ -1243,6 +1304,46 @@ fn diff_line(field: &str, before: &str, after: &str) -> String {
         b.len(),
         a.len()
     )
+}
+/// The fields of the record form, as `capture` has them, with what the
+/// revision changes.
+fn merged_fields(capture: &Capture, edit: &DocumentEdit) -> ManualFields {
+    let mut fields = ManualFields::from_capture(capture);
+    if let Some(title) = &edit.title {
+        fields.title = title.clone();
+    }
+    if let Some(text) = &edit.text {
+        fields.text = text.clone();
+    }
+    if let Some(origin) = &edit.origin {
+        fields.origin = origin.clone();
+    }
+    if let Some(date) = &edit.date {
+        fields.document_date = date.clone();
+    }
+    fields
+}
+/// What the revision changes in the record, field by field, compared as a
+/// version stores them (`fields_as_saved`).
+fn record_diff(capture: &Capture, edit: &DocumentEdit) -> Vec<String> {
+    let current = ManualFields::from_capture(capture);
+    let fields = merged_fields(capture, edit);
+    let mut lines = Vec::new();
+    for (field, before, after) in [
+        ("title", current.title.trim(), fields.title.trim()),
+        ("text", current.text.trim_end(), fields.text.trim_end()),
+        ("origin", current.origin.trim(), fields.origin.trim()),
+        (
+            "date",
+            current.document_date.trim(),
+            fields.document_date.trim(),
+        ),
+    ] {
+        if before != after {
+            lines.push(diff_line(field, before, after));
+        }
+    }
+    lines
 }
 fn checklist_text(items: &[(bool, String)]) -> String {
     items
@@ -1387,6 +1488,11 @@ impl Store {
         } else if self.plan_receipt_exists(&checked.request)? {
             bail!(USED_BY_IMPORT);
         }
+        // A computer connected to a main one first brings what the main
+        // computer has (a dry run writes nothing, so it does not): the
+        // record and the Lixeira, which the main computer cannot check
+        // again, are checked against it, not against an old copy.
+        let avisos = self.team_notices(dry_run);
         // What the file names in the library, settled before anything is
         // reserved: a revision with a name to correct leaves no trace.
         let names = self.resolve_names(&checked)?;
@@ -1449,6 +1555,10 @@ impl Store {
                         edit(self);
                     }
                     match self.perform(*action) {
+                        Ok(Performed {
+                            refused: Some((motivo, reason)),
+                            ..
+                        }) => (Verdict::Refused, outcome.because(&motivo, reason)),
                         Ok(done) => {
                             outcome.version_after = done.version_after;
                             if let Some(note) = done.note {
@@ -1467,6 +1577,15 @@ impl Store {
                         // A busy library: the run stops here, unfinished, and
                         // the same command goes on from this change.
                         Err(error) if busy(&error) => return Err(error),
+                        // The store (here or on the main computer) refused
+                        // the save because the version moved after the check.
+                        Err(error) if version_conflict(&error) => (
+                            Verdict::Refused,
+                            outcome.because(
+                                "alterado_depois_da_leitura",
+                                format!("alterado depois da leitura; leia de novo. O item mudou entre a conferência e a gravação, e a gravação foi recusada ({error:#}). Nada foi gravado nesta mudança."),
+                            ),
+                        ),
                         Err(error) => (
                             Verdict::Refused,
                             outcome.because("recusado_pelo_acervo", format!("{error:#}")),
@@ -1509,6 +1628,7 @@ impl Store {
             unchanged: Vec::new(),
             refused: Vec::new(),
             new_tasks: new_tasks_result,
+            avisos,
         };
         for (verdict, outcome) in settled {
             match verdict {
@@ -1521,6 +1641,33 @@ impl Store {
             self.finish_revision(&checked.request, &result)?;
         }
         Ok(result)
+    }
+
+    /// What the answer tells of the team, after the synchronization with
+    /// the main computer that a real run on a connected computer makes
+    /// before it checks anything.
+    fn team_notices(&mut self, dry_run: bool) -> Vec<String> {
+        use crate::intranet::IntranetMode;
+        let mode = match self.load_intranet_config() {
+            Ok(cfg) => cfg.mode,
+            Err(_) => return Vec::new(),
+        };
+        let mut notices = Vec::new();
+        match mode {
+            IntranetMode::SharedFolder => notices.push(FOLDER_NOTICE.to_owned()),
+            IntranetMode::Client => {
+                if dry_run {
+                    notices.push(CLIENT_DRY_RUN.to_owned());
+                } else if let Err(error) = self.sync_from_host(false) {
+                    notices.push(format!(
+                        "Não foi possível sincronizar com o computador principal antes de conferir ({error:#}); a revisão conferiu a cópia deste computador, que pode estar desatualizada."
+                    ));
+                }
+                notices.push(CLIENT_NOTICE.to_owned());
+            }
+            IntranetMode::Local | IntranetMode::Host => {}
+        }
+        notices
     }
 
     /// The record as it is now, for the answer.
@@ -1630,36 +1777,7 @@ impl Store {
                 ),
             ));
         }
-        let current = ManualFields::from_capture(&row.capture);
-        let mut fields = current.clone();
-        let edit = &change.edit;
-        if let Some(title) = &edit.title {
-            fields.title = title.clone();
-        }
-        if let Some(text) = &edit.text {
-            fields.text = text.clone();
-        }
-        if let Some(origin) = &edit.origin {
-            fields.origin = origin.clone();
-        }
-        if let Some(date) = &edit.date {
-            fields.document_date = date.clone();
-        }
-        // As a version stores them (`fields_as_saved`).
-        for (field, before, after) in [
-            ("title", current.title.trim(), fields.title.trim()),
-            ("text", current.text.trim_end(), fields.text.trim_end()),
-            ("origin", current.origin.trim(), fields.origin.trim()),
-            (
-                "date",
-                current.document_date.trim(),
-                fields.document_date.trim(),
-            ),
-        ] {
-            if before != after {
-                outcome.diff.push(diff_line(field, before, after));
-            }
-        }
+        outcome.diff = record_diff(&row.capture, &change.edit);
         if outcome.diff.is_empty() {
             return Ok(Evaluation::Settled(
                 Verdict::Unchanged,
@@ -1680,7 +1798,11 @@ impl Store {
         Ok(Evaluation::Apply(
             Box::new(Action::EditDocument {
                 id: row.id,
-                fields,
+                edit: change.edit.clone(),
+                read: Reading {
+                    sha: change.sha.clone(),
+                    version: change.version,
+                },
                 opened,
             }),
             outcome,
@@ -1734,7 +1856,13 @@ impl Store {
             ));
         }
         Ok(Evaluation::Apply(
-            Box::new(Action::TrashDocument(row.id)),
+            Box::new(Action::TrashDocument {
+                id: row.id,
+                read: Reading {
+                    sha: change.sha.clone(),
+                    version: change.version,
+                },
+            }),
             outcome,
         ))
     }
@@ -1778,31 +1906,61 @@ impl Store {
         };
         outcome.title = now["title"].as_str().map(str::to_owned);
         outcome.version_now = now["version"].as_i64();
+        // In the Lixeira by itself, or with its record.
         let trashed = now["state"] == json!("trashed");
-        let same = now["content_sha256"].as_str() == Some(change.sha.as_str());
-        let changed_after = |outcome: ChangeOutcome| {
-            let said = self.changed_after_reading("task", id, change.version);
-            Evaluation::Settled(
-                Verdict::Refused,
-                outcome.because("alterado_depois_da_leitura", said),
-            )
+        let now_sha = now["content_sha256"].as_str().map(str::to_owned);
+        // The content checked against the reading: refused when it moved,
+        // or when either side has no digest to compare.
+        let check = |outcome: ChangeOutcome| -> std::result::Result<Reading, Box<Evaluation>> {
+            match (&change.sha, &now_sha) {
+                (Some(read), Some(now)) if read == now => Ok(Reading {
+                    sha: read.clone(),
+                    version: change.version,
+                }),
+                (Some(_), Some(_)) => {
+                    let said = self.changed_after_reading("task", id, change.version);
+                    Err(Box::new(Evaluation::Settled(
+                        Verdict::Refused,
+                        outcome.because("alterado_depois_da_leitura", said),
+                    )))
+                }
+                (_, None) => Err(Box::new(Evaluation::Settled(
+                    Verdict::Refused,
+                    outcome.because("sem_resumo", NO_DIGEST),
+                ))),
+                (None, Some(_)) => Err(Box::new(Evaluation::Settled(
+                    Verdict::Refused,
+                    outcome.because("sem_resumo", NO_DIGEST_READ),
+                ))),
+            }
         };
         let (set, status) = match &change.op {
             TaskOp::Trash => {
-                if trashed {
+                if crate::trash::contains(&self.conn, Kind::Task, id)? {
                     return Ok(Evaluation::Settled(
                         Verdict::Unchanged,
                         outcome.because(
                             "ja_estava_assim",
-                            "a tarefa já está na Lixeira (ela ou o documento dela); nada foi gravado.",
+                            "a tarefa já está na Lixeira; nada foi gravado.",
                         ),
                     ));
                 }
-                outcome.diff.push("situação: presente → na Lixeira (restaurável pela Lixeira do Ponte; nada é apagado de vez)".into());
-                if !same {
-                    return Ok(changed_after(outcome));
+                if trashed {
+                    // Only its record is there: restored, it comes back with
+                    // the task. The Lixeira takes no task alone while its
+                    // record is there (nor on the screens).
+                    return Ok(Evaluation::Settled(
+                        Verdict::Refused,
+                        outcome.because("na_lixeira", TASK_OF_RECORD_IN_LIXEIRA),
+                    ));
                 }
-                return Ok(Evaluation::Apply(Box::new(Action::TrashTask(id)), outcome));
+                outcome.diff.push("situação: presente → na Lixeira (restaurável pela Lixeira do Ponte; nada é apagado de vez)".into());
+                return Ok(match check(outcome.clone()) {
+                    Ok(read) => {
+                        Evaluation::Apply(Box::new(Action::TrashTask { id, read }), outcome)
+                    }
+                    Err(refused) => *refused,
+                });
             }
             TaskOp::Change { set, status } => (set, status),
         };
@@ -1893,19 +2051,19 @@ impl Store {
                 ),
             ));
         }
-        if !same {
-            return Ok(changed_after(outcome));
+        if let Err(refused) = check(outcome.clone()) {
+            return Ok(*refused);
         }
-        let action = match (set, status) {
-            (None, Some(Status::Concluded)) => Action::Complete(id),
-            (None, Some(Status::Pending)) => Action::Reopen(id),
-            _ => Action::SaveTask {
-                clearing_project: task.project_uid.is_empty() && !current.project_uid.is_empty(),
-                task: Box::new(task),
-                // The content is the one read: the save goes on the version
-                // it has now (`edit_check`).
-                expected: outcome.version_now.unwrap_or_default(),
-            },
+        // `set`, `status` or both: one save of the task form on the version
+        // checked (the content is the one read, so the save goes on the
+        // version it has now, as `edit_check` says). The store refuses it
+        // when the version moved meanwhile, here and on the main computer;
+        // the status is changed as the list changes it, and a conclusion
+        // still concludes the joined documents (`save_task_inner`).
+        let action = Action::SaveTask {
+            clearing_project: task.project_uid.is_empty() && !current.project_uid.is_empty(),
+            task: Box::new(task),
+            expected: outcome.version_now.unwrap_or_default(),
         };
         Ok(Evaluation::Apply(Box::new(action), outcome))
     }
@@ -1980,33 +2138,70 @@ impl Store {
         Ok(lines)
     }
 
-    /// Writes one change through the store function of its screen.
+    /// Writes one change through the store function of its screen. The
+    /// record and the Lixeira, which the store writes with no version to
+    /// check, are checked again and written in ONE transaction of the
+    /// library (`BEGIN IMMEDIATE`): no save of the window lands between the
+    /// check and the write, and the record is written from the content read
+    /// inside it. A task saved by its form is checked by the store itself,
+    /// on the version checked.
     fn perform(&mut self, action: Action) -> Result<Performed> {
         let version = |store: &Store, kind: &str, id: i64| {
             store.item_version(kind, id).ok().map(|m| m.version)
         };
-        Ok(match action {
-            Action::EditDocument { id, fields, opened } => {
-                let receipt = self.update_manual_document_expecting(id, Some(&opened), &fields)?;
-                Performed {
-                    version_after: version(self, "document", receipt.document_id),
+        match action {
+            Action::EditDocument {
+                id,
+                edit,
+                read,
+                opened,
+            } => self.checked_write(|store| {
+                let (_, sha) = store.record_reading(id)?;
+                if sha.as_deref() != Some(read.sha.as_str()) {
+                    return Ok(store.refused_now("document", id, read.version));
+                }
+                let row = store
+                    .doc_row(id)?
+                    .context("O registro não foi encontrado.")?;
+                let fields = merged_fields(&row.capture, &edit);
+                let receipt = store.update_manual_document_expecting(id, Some(&opened), &fields)?;
+                Ok(Performed {
+                    version_after: version(store, "document", receipt.document_id),
                     unchanged: crate::manual::unchanged(&receipt),
                     note: (receipt.document_id != id).then(|| {
                         "o registro mudou de lugar ao sincronizar: a versão nova foi gravada no registro onde ele está agora.".to_owned()
                     }),
+                    refused: None,
+                })
+            }),
+            Action::TrashDocument { id, read } => self.checked_write(|store| {
+                let (_, sha) = store.record_reading(id)?;
+                if sha.as_deref() != Some(read.sha.as_str()) {
+                    return Ok(store.refused_now("document", id, read.version));
                 }
-            }
-            Action::TrashDocument(id) => {
-                self.trash_item(Target {
+                store.trash_item(Target {
                     kind: Kind::Document,
                     id,
                 })?;
-                Performed {
-                    version_after: version(self, "document", id),
-                    unchanged: false,
-                    note: None,
+                Ok(Performed {
+                    version_after: version(store, "document", id),
+                    ..Performed::default()
+                })
+            }),
+            Action::TrashTask { id, read } => self.checked_write(|store| {
+                let now = crate::state_export::task_now(store, id)?.unwrap_or(Value::Null);
+                if now["content_sha256"].as_str() != Some(read.sha.as_str()) {
+                    return Ok(store.refused_now("task", id, read.version));
                 }
-            }
+                store.trash_item(Target {
+                    kind: Kind::Task,
+                    id,
+                })?;
+                Ok(Performed {
+                    version_after: version(store, "task", id),
+                    ..Performed::default()
+                })
+            }),
             Action::SaveTask {
                 task,
                 expected,
@@ -2017,40 +2212,47 @@ impl Store {
                 } else {
                     self.save_task_checked(&task, Some(expected))?
                 };
-                Performed {
+                Ok(Performed {
                     version_after: version(self, "task", id),
-                    unchanged: false,
                     note: self.take_cascade_notes().first().cloned(),
-                }
+                    ..Performed::default()
+                })
             }
-            Action::Complete(id) => {
-                self.complete_task(id)?;
-                Performed {
-                    version_after: version(self, "task", id),
-                    unchanged: false,
-                    note: self.take_cascade_notes().first().cloned(),
-                }
-            }
-            Action::Reopen(id) => {
-                self.reopen_task(id)?;
-                Performed {
-                    version_after: version(self, "task", id),
-                    unchanged: false,
-                    note: None,
-                }
-            }
-            Action::TrashTask(id) => {
-                self.trash_item(Target {
-                    kind: Kind::Task,
-                    id,
-                })?;
-                Performed {
-                    version_after: version(self, "task", id),
-                    unchanged: false,
-                    note: None,
-                }
-            }
-        })
+        }
+    }
+
+    /// `work` in one transaction of the library, except on a computer
+    /// connected to a main one: there the write is a request to the main
+    /// computer, which no local transaction holds (it is checked right
+    /// before it is sent, against this computer's copy).
+    fn checked_write(
+        &mut self,
+        work: impl FnOnce(&mut Store) -> Result<Performed>,
+    ) -> Result<Performed> {
+        if self.connected()? {
+            work(self)
+        } else {
+            self.in_one_transaction(work)
+        }
+    }
+
+    /// This computer sends its changes to a main computer.
+    fn connected(&self) -> Result<bool> {
+        Ok(self
+            .client_config()?
+            .is_some_and(|cfg| cfg.mode == crate::intranet::IntranetMode::Client))
+    }
+
+    /// A write that, checked again in its transaction, met the item changed
+    /// after the reading.
+    fn refused_now(&self, kind: &str, id: i64, read: i64) -> Performed {
+        Performed {
+            refused: Some((
+                "alterado_depois_da_leitura".into(),
+                self.changed_after_reading(kind, id, read),
+            )),
+            ..Performed::default()
+        }
     }
 
     /// The number of the record the new tasks go to, or why they cannot go.
@@ -2165,6 +2367,12 @@ impl Store {
         };
         Ok((verdict, outcome, Some(result)))
     }
+}
+
+/// The refusal of a save whose version moved (`record_mutation`, here or on
+/// the main computer).
+fn version_conflict(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Conflito de edição simultânea")
 }
 
 /// A busy library (the window is writing), not a refusal of the change.
