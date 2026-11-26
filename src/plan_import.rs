@@ -1212,7 +1212,14 @@ struct PlanRun {
 /// written (and committed) BEFORE any of them is created: the uid of each
 /// project and category, found or drawn, whether the plan creates it, and
 /// whether its creation is done. So a rerun or a resume always finds the
-/// plan's own item, and never draws a second one.
+/// plan's own item, and never draws a second one. Right before each
+/// creation the attempt is marked too (committed on its own), with whether
+/// it went to the main computer (`remote`): there the item may exist on the
+/// main computer before its row reaches this one. Alone, on the main
+/// computer and in a shared folder the creation is applied here, row and
+/// version in one transaction, so a row that is not here was not written
+/// (in a shared folder the change is queued right after, as for every
+/// screen).
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct RecordedEntries {
     projects: Vec<RecordedEntry>,
@@ -1223,6 +1230,12 @@ struct RecordedEntry {
     uid: String,
     created: bool,
     done: bool,
+    /// The creation was started (the store was called).
+    #[serde(default)]
+    attempted: bool,
+    /// ... on a computer connected to the main one (sent there).
+    #[serde(default)]
+    remote: bool,
 }
 /// Where a project or a category of the plan stands.
 #[derive(Clone)]
@@ -1232,6 +1245,11 @@ struct EntryState {
     uid: Option<String>,
     /// It is in the library and archived.
     archived: bool,
+    /// Its creation was sent to the main computer by an earlier run, and its
+    /// row has not reached this library: it may be there already. It is
+    /// never sent again (that could write over an edit made there) nor
+    /// drawn again; the run is refused until a synchronization brings it.
+    unconfirmed: bool,
     /// The name in the plan (what tasks and the record name it by).
     plan_name: String,
     /// The name in the library now, when it is there.
@@ -1661,8 +1679,9 @@ impl Store {
         else {
             return false;
         };
+        // Sent to the main computer counts as written: it may be there.
         let made = |e: &RecordedEntry, exists: &dyn Fn(&str) -> bool| {
-            e.created && (e.done || exists(&e.uid))
+            e.created && (e.done || (e.attempted && e.remote) || exists(&e.uid))
         };
         record
             .projects
@@ -1714,6 +1733,10 @@ impl Store {
                 out.push(EntryState {
                     uid: Some(kept.uid.clone()),
                     archived: here.is_some_and(|e| e.archived),
+                    unconfirmed: here.is_none()
+                        && state == ItemState::ToCreate
+                        && kept.attempted
+                        && kept.remote,
                     plan_name: plan_name.clone(),
                     name: here.map(|e| e.name.clone()),
                     created: kept.created,
@@ -1755,6 +1778,7 @@ impl Store {
                 Some(entry) => EntryState {
                     uid: Some(entry.uid.clone()),
                     archived: entry.archived,
+                    unconfirmed: false,
                     plan_name: plan_name.clone(),
                     name: Some(entry.name.clone()),
                     created: false,
@@ -1763,6 +1787,7 @@ impl Store {
                 None => EntryState {
                     uid: None,
                     archived: false,
+                    unconfirmed: false,
                     plan_name: plan_name.clone(),
                     name: None,
                     created: true,
@@ -2241,6 +2266,18 @@ impl Store {
         let Some(run) = run else {
             return Ok(());
         };
+        for (section, what, entries) in [
+            ("projects", "o projeto", &state.projects),
+            ("categories", "a categoria", &state.categories),
+        ] {
+            if let Some((index, entry)) = entries.iter().enumerate().find(|(_, e)| e.unconfirmed) {
+                bail!(
+                    "{section}[{}]: {what} \"{}\" foi enviado ao computador principal por uma execução anterior, e a resposta não chegou aqui: ele pode já estar lá. Nada foi gravado, para não criá-lo duas vezes nem gravar por cima de uma edição feita lá. Sincronize (ou espere a conexão com o principal voltar), deixe o item chegar a este computador e repita o mesmo comando. Se depois da sincronização ele continuar faltando, crie o que falta à mão ou use um request_id novo.",
+                    index + 1,
+                    entry.plan_name.trim()
+                );
+            }
+        }
         if plan.without_document {
             // No record to find again: the tasks hang from none.
             return Ok(());
@@ -2465,6 +2502,8 @@ impl Store {
                         uid: e.uid.clone().unwrap_or_else(new_entry_uid),
                         created: e.created,
                         done: !e.created,
+                        attempted: false,
+                        remote: false,
                     })
                     .collect()
             };
@@ -2495,10 +2534,16 @@ impl Store {
                 .recorded
                 .clone()
                 .context("O recibo do plano não guardou os projetos e categorias.")?;
+            let remote = self
+                .client_config()?
+                .is_some_and(|cfg| cfg.mode == crate::intranet::IntranetMode::Client);
             for (index, entry) in state.projects.iter().enumerate() {
                 if entry.state == ItemState::ToCreate {
                     let mut project = checked.projects[index].clone();
                     project.uid = record.projects[index].uid.clone();
+                    record.projects[index].attempted = true;
+                    record.projects[index].remote = remote;
+                    self.set_plan_entries(request, &record)?;
                     self.save_project(&project).map_err(|e| {
                         anyhow!(
                             "projects[{}]: não foi possível criar o projeto: {e}",
@@ -2514,6 +2559,9 @@ impl Store {
                 if entry.state == ItemState::ToCreate {
                     let mut category = checked.categories[index].clone();
                     category.uid = record.categories[index].uid.clone();
+                    record.categories[index].attempted = true;
+                    record.categories[index].remote = remote;
+                    self.set_plan_entries(request, &record)?;
                     category.color = crate::category_ui::next_color(&self.list_categories()?);
                     self.save_category(&category).map_err(|e| {
                         anyhow!(
@@ -4085,6 +4133,213 @@ mod tests {
         assert!(!again.created);
         assert_eq!(ids(&again), ids(&first));
         assert_eq!(host.list_tasks().unwrap().len(), before);
+    }
+
+    /// A plan with one project and one category of its own; the first task
+    /// is in the project and has the category.
+    fn plan_with_sections() -> Plan {
+        let mut input = plan();
+        input.projects = vec![PlanProject {
+            name: "Projeto do plano".into(),
+            objective: String::new(),
+            assignee: String::new(),
+            status: String::new(),
+            start_date: String::new(),
+            target_date: String::new(),
+        }];
+        input.categories = vec![PlanCategory {
+            name: "Categoria do plano".into(),
+        }];
+        input.tasks[0].project = "Projeto do plano".into();
+        input.tasks[0].categories = vec!["Categoria do plano".into()];
+        input
+    }
+
+    /// What a client holds when it dies after the main computer accepted the
+    /// creation of an item and before it applied the answer and marked the
+    /// receipt: the send is marked attempted, not done, and neither the row
+    /// nor its version is here.
+    fn died_after_the_send(client: &Store, request: &str, section: &str, uid: &str) {
+        let run = client.plan_run(request).unwrap().unwrap();
+        let mut record: RecordedEntries = serde_json::from_str(&run.entries).unwrap();
+        let (table, kind) = if section == "projects" {
+            (&mut record.projects, "project")
+        } else {
+            (&mut record.categories, "category")
+        };
+        let entry = table.iter_mut().find(|e| e.uid == uid).unwrap();
+        entry.done = false;
+        entry.attempted = true;
+        entry.remote = true;
+        client.set_plan_entries(request, &record).unwrap();
+        let rows = if kind == "project" {
+            "projects"
+        } else {
+            "categories"
+        };
+        client
+            .conn
+            .execute(&format!("DELETE FROM {rows} WHERE uid=?1"), [uid])
+            .unwrap();
+        client
+            .conn
+            .execute(
+                "DELETE FROM item_versions WHERE kind=?1 AND item_id=?2",
+                rusqlite::params![kind, crate::work_templates::version_key(uid)],
+            )
+            .unwrap();
+    }
+
+    /// Defect A of the re-check, for a project and for a category: a resume
+    /// on the connected computer never sends again an item whose send was
+    /// attempted and whose row has not arrived; it refuses, naming the item
+    /// (the simulation too), and the edit made on the main computer stays.
+    /// After a synchronization the rerun finishes, with no duplicate.
+    #[test]
+    fn a_resume_never_sends_again_what_the_main_computer_may_have_accepted() {
+        for section in ["projects", "categories"] {
+            let (_dir, mut host, _server, mut client) = team();
+            let input = plan_with_sections();
+            let first = client.import_plan(&input, false).unwrap();
+            let results = if section == "projects" {
+                &first.project_results
+            } else {
+                &first.category_results
+            };
+            let uid = results[0].uid.clone().unwrap();
+            died_after_the_send(&client, &first.request_id, section, &uid);
+            // The person edits the item on the main computer meanwhile.
+            if section == "projects" {
+                let mut project = host.get_project(&uid).unwrap().unwrap();
+                project.name = "Renomeado no principal".into();
+                project.status = crate::projects::ProjectStatus::Pausado;
+                project.objective = "Escrito no principal.".into();
+                host.save_project(&project).unwrap();
+            } else {
+                let mut category = host
+                    .list_categories()
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.uid == uid)
+                    .unwrap();
+                category.name = "Renomeada no principal".into();
+                category.color = 9;
+                host.save_category(&category).unwrap();
+            }
+            let edited = |host: &Store| {
+                if section == "projects" {
+                    let p = host.get_project(&uid).unwrap().unwrap();
+                    p.name == "Renomeado no principal"
+                        && p.status == crate::projects::ProjectStatus::Pausado
+                        && p.objective == "Escrito no principal."
+                } else {
+                    host.list_categories()
+                        .unwrap()
+                        .iter()
+                        .any(|c| c.uid == uid && c.name == "Renomeada no principal" && c.color == 9)
+                }
+            };
+
+            let dry = client.import_plan(&input, true).unwrap_err().to_string();
+            let real = client.import_plan(&input, false).unwrap_err().to_string();
+            assert_eq!(dry, real, "{section}");
+            assert!(real.contains(&format!("{section}[1]")), "{real}");
+            assert!(real.contains("computador principal"), "{real}");
+            assert!(real.contains("Sincronize"), "{real}");
+            assert!(
+                edited(&host),
+                "{section}: the edit on the main computer stays"
+            );
+
+            client.sync_from_host(false).unwrap();
+            let again = client.import_plan(&input, false).unwrap();
+            assert!(!again.created, "{section}");
+            assert!(edited(&host), "{section}");
+            assert_eq!(host.list_projects().unwrap().len(), 1, "{section}");
+            assert_eq!(host.list_categories().unwrap().len(), 1, "{section}");
+        }
+    }
+
+    /// Defect B of the re-check: the main computer accepts the project, but
+    /// the client cannot apply the answer, so the creation fails here. The
+    /// reservation and its uids are kept; the rerun before a synchronization
+    /// refuses (the simulation too) instead of creating "Nome (2)", and after
+    /// one it finishes the plan with the one project.
+    #[test]
+    fn an_answer_that_cannot_be_applied_keeps_the_reservation_and_creates_no_second_project() {
+        let (_dir, host, _server, mut client) = team();
+        let input = plan_with_sections();
+        client
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER falha_simulada BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT,'falha simulada'); END;",
+            )
+            .unwrap();
+        assert!(client.import_plan(&input, false).is_err());
+        client
+            .conn
+            .execute_batch("DROP TRIGGER falha_simulada")
+            .unwrap();
+        assert_eq!(
+            host.list_projects().unwrap().len(),
+            1,
+            "the main one has it"
+        );
+        let checked = check_plan(&input).unwrap();
+        assert!(
+            client.plan_run(&checked.request).unwrap().is_some(),
+            "the reservation is kept"
+        );
+
+        let dry = client.import_plan(&input, true).unwrap_err().to_string();
+        let real = client.import_plan(&input, false).unwrap_err().to_string();
+        assert_eq!(dry, real);
+        assert!(real.contains("projects[1]"), "{real}");
+        assert_eq!(host.list_projects().unwrap().len(), 1);
+
+        client.sync_from_host(false).unwrap();
+        let done = client.import_plan(&input, false).unwrap();
+        assert!(done.created);
+        let projects = host.list_projects().unwrap();
+        assert_eq!(projects.len(), 1, "{projects:?}");
+        assert_eq!(projects[0].name, "Projeto do plano");
+        assert_eq!(
+            done.project_results[0].uid.as_deref(),
+            Some(projects[0].uid.as_str())
+        );
+        let in_project = host
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.project_uid == projects[0].uid)
+            .count();
+        assert_eq!(in_project, 1);
+    }
+
+    /// In a shared folder (and on the main computer) the creation is applied
+    /// here in one transaction with its journal: a run that died after the
+    /// mark and before the write left nothing, and the resume creates the
+    /// item with the uid the receipt holds.
+    #[test]
+    fn in_a_shared_folder_an_attempt_that_wrote_nothing_is_made_on_the_resume() {
+        let (_dir, mut store) = library();
+        shared_folder(&mut store);
+        let input = plan_with_sections();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER falha_simulada BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT,'falha simulada'); END;",
+            )
+            .unwrap();
+        assert!(store.import_plan(&input, false).is_err());
+        store
+            .conn
+            .execute_batch("DROP TRIGGER falha_simulada")
+            .unwrap();
+        assert!(store.list_projects().unwrap().is_empty());
+        let result = store.import_plan(&input, false).unwrap();
+        assert_eq!(store.list_projects().unwrap().len(), 1);
+        assert!(result.project_results[0].created_now);
     }
 
     #[test]
