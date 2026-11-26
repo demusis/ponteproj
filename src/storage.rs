@@ -623,6 +623,7 @@ impl Store {
         store.ensure_trash()?;
         store.ensure_intranet()?;
         store.ensure_saiop()?;
+        crate::saiop::prune_dead_task_ids_once(&store.conn);
         store.ensure_ai_config()?;
         store.ensure_ai_consent()?;
         store.ensure_draft_conferences()?;
@@ -1777,12 +1778,20 @@ impl Store {
             "DELETE FROM draft_conferences WHERE document_identity IN (SELECT hex(identity_hash) FROM documents WHERE id=?1)",
             [id],
         )?;
+        let tasks: i64 = tx.query_row(
+            "SELECT count(*) FROM tasks WHERE document_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
         ensure!(
             tx.execute("DELETE FROM documents WHERE id=?1", [id])? == 1,
             "Documento não encontrado."
         );
-        // Its tasks went with it: no atendimento keeps their numbers.
-        crate::saiop::prune_dead_task_ids(&tx)?;
+        // Its tasks went with it: no atendimento keeps their numbers (no
+        // scan when it had none).
+        if tasks > 0 {
+            crate::saiop::prune_dead_task_ids(&tx)?;
+        }
         crate::intranet::record_mutation(
             &tx,
             &actor,

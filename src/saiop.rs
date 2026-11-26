@@ -622,6 +622,37 @@ pub(crate) fn live_task_ids(conn: &rusqlite::Connection, ids: &[i64]) -> Result<
     Ok(out)
 }
 
+/// [`prune_dead_task_ids`] once per library, when this version first opens
+/// it (re-check N1): the numbers of tasks purged under an older version
+/// stay in the atendimentos until then. Marked done in `saiop_settings`;
+/// later openings read the mark only. Best effort: a library that cannot be
+/// written now is cleaned at a later opening.
+pub(crate) fn prune_dead_task_ids_once(conn: &rusqlite::Connection) {
+    const MARK: &str = "dead_task_ids_pruned";
+    let done = conn
+        .query_row("SELECT 1 FROM saiop_settings WHERE key=?1", [MARK], |_| {
+            Ok(())
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if done {
+        return;
+    }
+    let run = || -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        prune_dead_task_ids(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO saiop_settings(key,value) VALUES(?1,'1')",
+            [MARK],
+        )?;
+        tx.commit()?;
+        Ok(())
+    };
+    let _ = run();
+}
+
 /// Takes out of every atendimento the numbers of the tasks this library no
 /// longer has: run in the transaction that purged them (a task, or the
 /// record its tasks belong to), on every device that replays the purge,

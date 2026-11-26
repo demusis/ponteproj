@@ -8837,11 +8837,16 @@ impl Store {
                 })
             }
             IntranetMutation::SaveSaiopAttendance { attendance, .. } if attendance.id > 0 => {
-                let current = self
+                let mut current = self
                     .list_saiop_attendances()
                     .ok()?
                     .into_iter()
                     .find(|a| a.id == attendance.id)?;
+                // The base names only tasks this library has, as the change
+                // does: a number stored before this version for a task
+                // purged since would be proved by nothing (re-check N1).
+                current.task_ids =
+                    crate::saiop::live_task_ids(&self.conn, &current.task_ids).ok()?;
                 Some(IntranetMutation::SaveSaiopAttendance {
                     attendance: current,
                     expected_version: None,

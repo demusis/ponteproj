@@ -794,9 +794,16 @@ impl Store {
                     "DELETE FROM draft_conferences WHERE document_identity IN (SELECT hex(identity_hash) FROM documents WHERE id=?1)",
                     [target.id],
                 )?;
+                let tasks: i64 = tx.query_row(
+                    "SELECT count(*) FROM tasks WHERE document_id=?1",
+                    [target.id],
+                    |r| r.get(0),
+                )?;
                 tx.execute("DELETE FROM documents WHERE id=?1", [target.id])?;
-                // Its tasks went with it.
-                crate::saiop::prune_dead_task_ids(&tx)?;
+                // Its tasks went with it (no scan when it had none).
+                if tasks > 0 {
+                    crate::saiop::prune_dead_task_ids(&tx)?;
+                }
             }
             Kind::Capture => {
                 let current: Option<i64> = tx
@@ -821,8 +828,9 @@ impl Store {
                     "DELETE FROM attachments WHERE owner_kind='task' AND owner_id=?1",
                     [target.id],
                 )?;
-                tx.execute("DELETE FROM tasks WHERE id=?1", [target.id])?;
-                crate::saiop::prune_dead_task_ids(&tx)?;
+                if tx.execute("DELETE FROM tasks WHERE id=?1", [target.id])? > 0 {
+                    crate::saiop::prune_dead_task_ids(&tx)?;
+                }
             }
             Kind::Attachment => {
                 tx.execute("DELETE FROM attachments WHERE id=?1", [target.id])?;

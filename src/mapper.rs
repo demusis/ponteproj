@@ -98,6 +98,8 @@ pub(crate) fn plan(
         } else {
             HashMap::new()
         };
+        // The rows here by their own identities.
+        let direct = here.clone();
         // A row here whose identity the main computer bound to the one its
         // copy of the row kept (a late receipt: `idents::learn_bindings`)
         // is that row of the copy too: it keeps its number here.
@@ -107,20 +109,37 @@ pub(crate) fn plan(
             }
         }
         let mut map = BTreeMap::new();
-        let mut rest = Vec::new();
         // A number here is given to one row of the copy only: a row here
         // found under two identities (its own and the one a binding gave
-        // it) never names two rows of the copy; the second gets a number of
-        // its own (review F3.2, F4).
+        // it) never names two rows of the copy (review F3.2, F4). The row of
+        // the copy with the row's own identity keeps it, whatever the copy's
+        // order (re-check N4); the other gets a number of its own.
         let mut given = std::collections::HashSet::new();
-        for (_, id) in rows.iter().filter(|(k, _)| k == kind) {
-            match carried.get(&(*kind, *id)).and_then(|i| here.get(*i)) {
-                Some(local) if given.insert(*local) => {
-                    map.insert(*id, *local);
+        let ids: Vec<i64> = rows
+            .iter()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, id)| *id)
+            .collect();
+        for own in [true, false] {
+            for id in &ids {
+                if map.contains_key(id) {
+                    continue;
                 }
-                _ => rest.push(*id),
+                let found = carried.get(&(*kind, *id)).and_then(|i| {
+                    if own {
+                        direct.get(*i)
+                    } else {
+                        here.get(*i)
+                    }
+                });
+                if let Some(local) = found {
+                    if given.insert(*local) {
+                        map.insert(*id, *local);
+                    }
+                }
             }
         }
+        let mut rest: Vec<i64> = ids.into_iter().filter(|id| !map.contains_key(id)).collect();
         // Every number here is at or below the floor: a reserved one meets
         // none of them.
         let mut top = high;
