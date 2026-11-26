@@ -898,6 +898,158 @@ fn new_tasks_are_created_on_the_record_as_the_import_creates_them() {
     assert_eq!(count, 1);
 }
 
+/// The example of `CONTRIBUINDO.md` (`tests/fixtures/revise-plan-exemplo.json`)
+/// is a valid file, names the items of `import-plan-exemplo.json` by their
+/// identities and, with the readings of `--export-state` in it, applies.
+#[test]
+fn the_example_revision_applies_to_the_example_plan_once_read() {
+    const IMPORT: &str = include_str!("../tests/fixtures/import-plan-exemplo.json");
+    const EXAMPLE: &str = include_str!("../tests/fixtures/revise-plan-exemplo.json");
+    const REQUEST: &str = "47f3f62f-404c-4931-ae04-bc7eb1108c07";
+    crate::plan_revision::check_revision(&parse_revision(EXAMPLE.as_bytes()).unwrap()).unwrap();
+    let (_dir, mut store) = library();
+    store
+        .import_plan(&serde_json::from_str(IMPORT).unwrap(), false)
+        .unwrap();
+    let read = state(&store, REQUEST);
+    let record = &read["documents"][0];
+    let mut revision: Value = serde_json::from_str(EXAMPLE).unwrap();
+    assert_eq!(
+        revision["changes"]["document"]["reference"],
+        record["reference"]
+    );
+    revision["changes"]["document"]["version"] = record["version"].clone();
+    revision["changes"]["document"]["content_sha256"] = record["content_sha256"].clone();
+    for (n, change) in revision["changes"]["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        assert_eq!(change["uid"], json!(uid(REQUEST, n)));
+        let task = record["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["uid"] == change["uid"])
+            .unwrap();
+        change["version"] = task["version"].clone();
+        change["content_sha256"] = task["content_sha256"].clone();
+    }
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(
+        paths(&result, "applied"),
+        [
+            "changes.document",
+            "changes.tasks[1]",
+            "changes.tasks[2]",
+            "tasks"
+        ],
+        "{result}"
+    );
+    assert!(entries(&result, "refused").is_empty());
+}
+
+/// A change the store itself refuses (here: concluding a task whose
+/// dependency is open, as the list refuses it) is refused alone, with the
+/// message of the screen.
+#[test]
+fn a_change_the_store_refuses_is_refused_alone_with_its_message() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let first = task_of(&store, 0).id;
+    let mut fourth = task_of(&store, 3);
+    fourth.dependencies = vec![first];
+    store.save_task(&fourth).unwrap();
+    let read = state(&store, PLAN);
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [
+            with(task_reading(&read, 3), json!({"status": "concluida"})),
+            with(task_reading(&read, 2), json!({"set": {"notes": "nota 3 revista"}})),
+        ]}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[1]"], "{result}");
+    let refused = &entries(&result, "refused")[0];
+    assert_eq!(refused["motivo"], "recusado_pelo_acervo");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Conclua as tarefas anteriores"),
+        "{refused}"
+    );
+    assert_eq!(paths(&result, "applied"), ["changes.tasks[2]"]);
+    assert_eq!(task_of(&store, 3).status, "pendente");
+    assert_eq!(task_of(&store, 2).notes, "nota 3 revista");
+}
+
+// ------------------------------------------------------- connected mode --
+
+fn team() -> (tempfile::TempDir, Store, crate::intranet::HostServer, Store) {
+    use crate::intranet::{HostServer, IntranetConfig, IntranetMode};
+    let dir = tempfile::tempdir().unwrap();
+    let host_path = dir.path().join("host.sqlite3");
+    let token = crate::intranet::generate_token();
+    let mut host = Store::open(&host_path).unwrap();
+    let mut host_config = IntranetConfig {
+        mode: IntranetMode::Host,
+        member_name: "ANFITRIAO".into(),
+        bind_addr: "127.0.0.1:0".into(),
+        host_url: "http://127.0.0.1:7878".into(),
+        cabinet_token: token.clone(),
+        auto_start_host: true,
+        ..IntranetConfig::default()
+    };
+    host.save_intranet_config(&host_config).unwrap();
+    let server = HostServer::start(host_path, "127.0.0.1:0").unwrap();
+    host_config.bind_addr = server.local_addr().to_string();
+    host.save_intranet_config(&host_config).unwrap();
+    let mut client = Store::open(&dir.path().join("client.sqlite3")).unwrap();
+    client
+        .save_intranet_config(&IntranetConfig {
+            mode: IntranetMode::Client,
+            member_name: "CLIENTE".into(),
+            bind_addr: "127.0.0.1:0".into(),
+            host_url: format!("http://{}", server.local_addr()),
+            cabinet_token: token,
+            ..IntranetConfig::default()
+        })
+        .unwrap();
+    (dir, host, server, client)
+}
+
+/// On a computer connected to a main one each change is sent to the main
+/// computer, as the screens send it; the task concluded there (by the
+/// phone, which talks to it) is refused alone.
+#[test]
+fn on_a_connected_computer_each_change_goes_to_the_main_one() {
+    let (_dir, mut host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    let there = task_of(&host, 1).id;
+    host.complete_task(there).unwrap();
+    client.sync_from_host(false).unwrap();
+    let result = revise(&mut client, &case_revision(&read), false);
+    assert_eq!(result["ids_provisional"], true);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document", "changes.tasks[1]", "changes.tasks[3]"],
+        "{result}"
+    );
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[2]"]);
+    assert_eq!(record_text(&host), NEW_TEXT);
+    assert_eq!(task_of(&host, 0).notes, "nota 1 revista");
+    assert_eq!(task_of(&host, 2).notes, "nota 3 revista");
+    let concluded = task_of(&host, 1);
+    assert_eq!(concluded.notes, "nota 2");
+    assert_eq!(concluded.status, "concluida");
+    let versions = host.capture_versions(record_id(&host)).unwrap();
+    assert!(versions.iter().any(|v| v.capture.text == ORIGINAL_TEXT));
+}
+
 // ------------------------------------------------------- shared folder --
 
 /// In shared-folder mode each change is an ordinary queued change, as the

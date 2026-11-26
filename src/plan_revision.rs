@@ -1,47 +1,2364 @@
-//! `--revise-plan` (stub: written before the code).
+//! `--revise-plan`: changes to what already exists in the library, from a
+//! JSON file: the title, text, origin and date of a manual record, the
+//! fields of its tasks, a conclusion or a reopening, the Lixeira; and new
+//! tasks on the record, created as `--import-plan` creates them.
+//!
+//! What the module keeps, and why:
+//!
+//! - Items are addressed by their stable identity, never by a number that
+//!   a synchronisation changes: the record by the `reference` that
+//!   `--export-state` gives (`pedido:<request id of its creation>` for a
+//!   manual record), each task by its `uid`. Each change carries the
+//!   `version` and the `content_sha256` it read there.
+//! - Each change is accepted or refused alone, by the rule of the screens
+//!   (`edit_check`): the content saved now ([`crate::content_digest`],
+//!   computed by the code of `--export-state`) equal to what was read is
+//!   accepted, even when the version moved (only stamps changed); another
+//!   content is refused with "alterado depois da leitura; leia de novo". A
+//!   change that asks for what the item already is writes nothing
+//!   (`unchanged`). A task uid held by two rows, a record that is not a
+//!   manual record (SIGADOC, imported e-mail or conversation), an item in
+//!   the Lixeira or not found: that change is refused, the others go.
+//! - Every write is the store function of a screen, one per change (its own
+//!   transaction, or its own queued or sent change): the record form's
+//!   `update_manual_document_expecting`, the task form's
+//!   `save_task_checked` on the version just verified, the list's
+//!   `complete_task` / `reopen_task`, `trash_item` (never a purge). So the
+//!   shared-folder queue, the connected mode and the F3 identity proofs
+//!   behave as for a save on a screen, and a record edit keeps the previous
+//!   text in Versões.
+//! - Nothing is written for a file with a problem the author can fix (its
+//!   shape, its values, a category or project it names wrongly, new tasks
+//!   the import would refuse) nor for a dry run, which gives the same
+//!   report, with the diff of each change, and writes nothing at all.
+//! - The receipt (`plan_revision_log`, a LOCAL table, sealed like the rest
+//!   of the library) is reserved before the first write. It keeps a digest
+//!   of the revision and, step by step, what each change gave: the same
+//!   revision again answers the recorded result and applies nothing; an
+//!   interrupted one goes on from where it stopped; the same request id
+//!   with another content is refused. A request id of an `--import-plan`
+//!   is never taken by a revision, nor the other way round. The new tasks
+//!   are the import's own (`plan_import_log`, under the revision's request
+//!   id, their uids derived from it as an import derives them).
+use crate::cli_output::{self, Place, Refusal};
+use crate::manual::ManualFields;
+use crate::model::{Capture, MAX_CAPTURE_TEXT_BYTES};
+use crate::plan_import::{self, Plan, PlanResult, PlanTask};
 use crate::storage::Store;
-use anyhow::{bail, Result};
+use crate::tasks::{Task, ACTIONS};
+use crate::trash::{Kind, Target};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::io::Write;
+use std::path::Path;
 
 pub const USAGE: &str = "--revise-plan ARQUIVO.json [--dry-run] [--saida RESULTADO.json]";
+
+/// Exit code of a revision whose report has refused changes (the others
+/// were applied, or would be in a dry run); the whole report is written.
 pub const EXIT_SOME_REFUSED: i32 = 8;
 
+// ---------------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Revision {
+    /// A new UUID, this revision's own.
     pub request_id: String,
+    pub changes: Changes,
+    /// New tasks on the record of `changes.document`, as `--import-plan`
+    /// takes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<PlanTask>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Changes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentChange>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trash_document: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskChange>,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+/// The record, as `--export-state` read it, and what changes in it (a field
+/// left out is not touched).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentChange {
+    pub reference: String,
+    pub version: i64,
+    pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+}
+/// A task, as `--export-state` read it, and what changes in it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskChange {
+    pub uid: String,
+    pub version: i64,
+    pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<TaskSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash: Option<bool>,
+}
+/// The fields `set` changes: only the ones given. The checklist is
+/// replaced whole.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checklist: Option<Vec<(bool, String)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+const REVISION_FIELDS: [&str; 3] = ["request_id", "changes", "tasks"];
+const CHANGES_FIELDS: [&str; 3] = ["document", "trash_document", "tasks"];
+const DOCUMENT_FIELDS: [&str; 7] = [
+    "reference",
+    "version",
+    "content_sha256",
+    "title",
+    "text",
+    "origin",
+    "date",
+];
+const CHANGE_FIELDS: [&str; 6] = ["uid", "version", "content_sha256", "set", "status", "trash"];
+const SET_FIELDS: [&str; 12] = [
+    "title",
+    "action",
+    "notes",
+    "due_date",
+    "priority",
+    "assignee",
+    "checklist",
+    "scheduled_start",
+    "scheduled_end",
+    "estimate_minutes",
+    "categories",
+    "project",
+];
+const SET_TEXTS: [&str; 9] = [
+    "title",
+    "action",
+    "notes",
+    "due_date",
+    "priority",
+    "assignee",
+    "scheduled_start",
+    "scheduled_end",
+    "project",
+];
+
+/// Said once in a message that names an item of a list: the count starts at 1.
+const COUNT_NOTE: &str = " (nas mensagens, changes.tasks[1] e tasks[1] são o primeiro item de cada lista: a contagem começa em 1)";
+fn invalid(message: String) -> anyhow::Error {
+    if message.contains("tasks[") && !message.contains("a contagem começa em 1") {
+        anyhow!("{message}{COUNT_NOTE}")
+    } else {
+        anyhow!(message)
+    }
+}
+
+/// Reads a revision from the bytes of a file: UTF-8 (or UTF-16 with BOM),
+/// strict JSON, unknown fields refused; every complaint is a Portuguese
+/// sentence naming the field (and the position in a list, from 1).
+pub fn parse_revision(bytes: &[u8]) -> Result<Revision> {
+    let text = plan_import::decode_text(bytes)?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| anyhow!("JSON inválido: {}", plan_import::syntax_message(&e)))?;
+    let typed = serde_json::from_str::<Revision>(&text);
+    if let Some(detail) = shape_problem(&value) {
+        let place = typed
+            .err()
+            .map(|e| format!(" (linha {}, coluna {})", e.line(), e.column()))
+            .unwrap_or_default();
+        return Err(invalid(format!("Revisão inválida: {detail}{place}")));
+    }
+    typed.map_err(|error| {
+        invalid(format!(
+            "Revisão inválida: {} (linha {}, coluna {})",
+            plan_import::serde_message(&error.to_string()),
+            error.line(),
+            error.column()
+        ))
+    })
+}
+
+/// The first thing wrong with the SHAPE of the revision (unknown or missing
+/// fields, wrong types), with the JSON path.
+fn shape_problem(root: &Value) -> Option<String> {
+    use plan_import::{unknown_field, wrong_type};
+    let Some(top) = root.as_object() else {
+        return Some(
+            "o arquivo deve conter um objeto JSON ({ ... }) com request_id e changes".into(),
+        );
+    };
+    if let Some(message) = unknown_field(top, &REVISION_FIELDS, "revisão") {
+        return Some(message);
+    }
+    match top.get("request_id") {
+        None | Some(Value::Null) => return Some(
+            "request_id: campo obrigatório (um UUID novo, próprio desta revisão, como a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d)"
+                .into(),
+        ),
+        Some(value) if !value.is_string() => {
+            return Some(wrong_type("request_id", "um texto entre aspas (um UUID)", value))
+        }
+        _ => {}
+    }
+    let changes = match top.get("changes") {
+        None | Some(Value::Null) => {
+            return Some(
+                "changes: campo obrigatório (um objeto com document, trash_document e tasks, o que a revisão muda)".into(),
+            )
+        }
+        Some(Value::Object(changes)) => changes,
+        Some(value) => return Some(wrong_type("changes", "um objeto { ... }", value)),
+    };
+    if let Some(message) = unknown_field(changes, &CHANGES_FIELDS, "changes") {
+        return Some(message);
+    }
+    match changes.get("trash_document") {
+        None | Some(Value::Bool(_)) => {}
+        Some(value) => {
+            return Some(wrong_type(
+                "changes.trash_document",
+                "true ou false (sem aspas)",
+                value,
+            ))
+        }
+    }
+    match changes.get("document") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(document)) => {
+            if let Some(message) = document_shape(document) {
+                return Some(message);
+            }
+        }
+        Some(value) => return Some(wrong_type("changes.document", "um objeto { ... }", value)),
+    }
+    match changes.get("tasks") {
+        None => {}
+        Some(Value::Array(items)) => {
+            for (index, item) in items.iter().enumerate() {
+                let path = format!("changes.tasks[{}]", index + 1);
+                let Some(change) = item.as_object() else {
+                    return Some(wrong_type(&path, "um objeto { \"uid\": ... }", item));
+                };
+                if let Some(message) = change_shape(change, &path) {
+                    return Some(message);
+                }
+            }
+        }
+        Some(value) => {
+            return Some(wrong_type(
+                "changes.tasks",
+                "uma lista [ ... ] de mudanças de tarefa",
+                value,
+            ))
+        }
+    }
+    match top.get("tasks") {
+        None => None,
+        // The new tasks are the ones of `--import-plan`: its own walk.
+        Some(tasks @ Value::Array(_)) => plan_import::shape_problem(
+            &json!({"request_id": "", "document_number": "", "tasks": tasks}),
+        ),
+        Some(value) => Some(wrong_type(
+            "tasks",
+            "uma lista [ ... ] de tarefas novas",
+            value,
+        )),
+    }
+}
+
+/// `version` and `content_sha256`, as `--export-state` gave them.
+fn reading_shape(object: &serde_json::Map<String, Value>, path: &str) -> Option<String> {
+    for required in ["version", "content_sha256"] {
+        if !object.contains_key(required) {
+            return Some(format!(
+                "{path}.{required}: campo obrigatório (o valor que o --export-state deu para este item)"
+            ));
+        }
+    }
+    let version = &object["version"];
+    if !version.as_i64().is_some_and(|n| n >= 0) {
+        return Some(if version.is_number() {
+            format!("{path}.version: esperava um número inteiro de 0 em diante (a versão que o --export-state deu)")
+        } else {
+            plan_import::wrong_type(
+                &format!("{path}.version"),
+                "um número inteiro sem aspas (a versão que o --export-state deu)",
+                version,
+            )
+        });
+    }
+    None
+}
+
+fn document_shape(document: &serde_json::Map<String, Value>) -> Option<String> {
+    let path = "changes.document";
+    if let Some(message) = plan_import::unknown_field(document, &DOCUMENT_FIELDS, path) {
+        return Some(message);
+    }
+    if !document.contains_key("reference") {
+        return Some(format!(
+            "{path}.reference: campo obrigatório (a referência do registro que o --export-state deu, como pedido:6f1d2c3b-…)"
+        ));
+    }
+    reading_shape(document, path).or_else(|| {
+        plan_import::texts(
+            document,
+            &[
+                "reference",
+                "content_sha256",
+                "title",
+                "text",
+                "origin",
+                "date",
+            ],
+            path,
+        )
+    })
+}
+
+fn change_shape(change: &serde_json::Map<String, Value>, path: &str) -> Option<String> {
+    use plan_import::wrong_type;
+    if let Some(message) = plan_import::unknown_field(change, &CHANGE_FIELDS, path) {
+        return Some(message);
+    }
+    if !change.contains_key("uid") {
+        return Some(format!(
+            "{path}.uid: campo obrigatório (o uid da tarefa que o --export-state deu)"
+        ));
+    }
+    if let Some(message) = reading_shape(change, path)
+        .or_else(|| plan_import::texts(change, &["uid", "content_sha256", "status"], path))
+    {
+        return Some(message);
+    }
+    match change.get("trash") {
+        None | Some(Value::Bool(_)) => {}
+        Some(value) => {
+            return Some(wrong_type(
+                &format!("{path}.trash"),
+                "true (sem aspas)",
+                value,
+            ))
+        }
+    }
+    let set = change.get("set")?;
+    let path = format!("{path}.set");
+    let Some(set) = set.as_object() else {
+        return Some(wrong_type(
+            &path,
+            "um objeto { ... } com os campos a trocar",
+            set,
+        ));
+    };
+    if let Some(message) = plan_import::unknown_field(set, &SET_FIELDS, &path)
+        .or_else(|| plan_import::texts(set, &SET_TEXTS, &path))
+        .or_else(|| plan_import::text_list(set, "categories", &path))
+    {
+        return Some(message);
+    }
+    if let Some(value) = set.get("estimate_minutes") {
+        if !value.as_u64().is_some_and(|n| n <= u64::from(u32::MAX)) {
+            return Some(format!(
+                "{path}.estimate_minutes: deve ser um número inteiro de 0 a 525600, sem aspas e sem casas decimais"
+            ));
+        }
+    }
+    if let Some(value) = set.get("checklist") {
+        let Some(items) = value.as_array() else {
+            return Some(wrong_type(
+                &format!("{path}.checklist"),
+                "uma lista de pares [concluído, \"texto\"]",
+                value,
+            ));
+        };
+        for (n, item) in items.iter().enumerate() {
+            let good = item
+                .as_array()
+                .is_some_and(|pair| pair.len() == 2 && pair[0].is_boolean() && pair[1].is_string());
+            if !good {
+                return Some(format!(
+                    "{path}.checklist[{}]: use um par [true ou false, \"texto do item\"]",
+                    n + 1
+                ));
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// What can be checked without the library
+// ---------------------------------------------------------------------------
+
+/// How a record is addressed: by the request id of its creation (a manual
+/// record) or by its number (an official document, whose number never
+/// changes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reference {
+    Request(String),
+    Number(String),
+}
+impl Reference {
+    fn text(&self) -> String {
+        match self {
+            Self::Request(request) => format!("pedido:{request}"),
+            Self::Number(number) => format!("numero:{number}"),
+        }
+    }
+}
+
+/// What changes in the fields of the record.
+#[derive(Clone, Debug, Default)]
+struct DocumentEdit {
+    title: Option<String>,
+    text: Option<String>,
+    origin: Option<String>,
+    date: Option<String>,
+}
+impl DocumentEdit {
+    fn any(&self) -> bool {
+        self.title.is_some() || self.text.is_some() || self.origin.is_some() || self.date.is_some()
+    }
+}
+#[derive(Clone, Debug)]
+struct CheckedDocument {
+    reference: Reference,
+    version: i64,
+    sha: String,
+    edit: DocumentEdit,
+    trash: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Concluded,
+    Pending,
+}
+#[derive(Clone, Debug)]
+enum TaskOp {
+    Trash,
+    Change {
+        set: Option<Box<TaskSet>>,
+        status: Option<Status>,
+    },
+}
+#[derive(Clone, Debug)]
+struct CheckedTask {
+    path: String,
+    uid: String,
+    version: i64,
+    sha: String,
+    op: TaskOp,
+}
+
+/// A revision that passed every check that does not need the library.
+pub struct Checked {
+    /// The request id as the library keeps it: lowercase, hyphenated.
+    pub request: String,
+    /// Digest of the canonical revision.
+    pub digest: String,
+    document: Option<CheckedDocument>,
+    tasks: Vec<CheckedTask>,
+    new_tasks: bool,
+}
+
+fn sha_of(value: &str, path: &str) -> Result<String> {
+    let sha = value.trim().to_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid(format!(
+            "{path}.content_sha256: informe o content_sha256 que o --export-state deu para este item (64 dígitos hexadecimais)."
+        )));
+    }
+    Ok(sha)
+}
+
+fn check_document(document: &DocumentChange, trash: bool) -> Result<CheckedDocument> {
+    let path = "changes.document";
+    let raw = document.reference.trim();
+    let reference = if let Some(request) = raw.strip_prefix("pedido:") {
+        Reference::Request(
+            uuid::Uuid::parse_str(request.trim())
+                .map_err(|_| {
+                    invalid(format!(
+                        "{path}.reference: \"{raw}\" não é uma referência válida; depois de pedido: vem o request_id da criação do registro, um UUID."
+                    ))
+                })?
+                .hyphenated()
+                .to_string(),
+        )
+    } else if let Some(number) = raw.strip_prefix("numero:") {
+        let number: String = number.split_whitespace().collect::<String>().to_uppercase();
+        ensure!(
+            !number.is_empty() && number.len() <= 160 && plan_import::is_clean(&number),
+            invalid(format!(
+                "{path}.reference: depois de numero: vem o número do documento (até 160 caracteres, sem quebras de linha)."
+            ))
+        );
+        Reference::Number(number)
+    } else {
+        return Err(invalid(format!(
+            "{path}.reference: use a referência do registro que o --export-state deu (o campo reference, como pedido:6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b). O número de um registro manual muda na sincronização e não o endereça."
+        )));
+    };
+    let edit = DocumentEdit {
+        title: document.title.clone(),
+        text: document.text.clone(),
+        origin: document.origin.clone(),
+        date: document.date.clone(),
+    };
+    if let Some(title) = &edit.title {
+        let title = title.trim();
+        ensure!(
+            title.chars().count() >= 3 && title.len() <= 1000 && plan_import::is_clean(title),
+            invalid(format!("{path}.title: informe um título com pelo menos 3 caracteres, até 1000 bytes e sem quebras de linha."))
+        );
+    }
+    if let Some(origin) = &edit.origin {
+        ensure!(
+            origin.len() <= 1000 && plan_import::is_clean(origin),
+            invalid(format!(
+                "{path}.origin: até 1000 bytes e sem quebras de linha."
+            ))
+        );
+    }
+    if let Some(date) = &edit.date {
+        ensure!(
+            date.is_empty() || plan_import::iso_date(date),
+            invalid(format!("{path}.date: data inválida \"{date}\"; use o formato AAAA-MM-DD (por exemplo 2026-11-22), com zeros à esquerda, ou \"\" para tirar a data."))
+        );
+    }
+    if let Some(text) = &edit.text {
+        ensure!(
+            text.len() <= MAX_CAPTURE_TEXT_BYTES,
+            invalid(format!(
+                "{path}.text: o texto passa de 500 KB; resuma-o ou anexe o arquivo original."
+            ))
+        );
+    }
+    Ok(CheckedDocument {
+        reference,
+        version: document.version,
+        sha: sha_of(&document.content_sha256, path)?,
+        edit,
+        trash,
+    })
+}
+
+fn check_set(set: &TaskSet, path: &str) -> Result<()> {
+    let path = format!("{path}.set");
+    let bad = |field: &str, message: String| invalid(format!("{path}.{field}: {message}"));
+    if *set == TaskSet::default() {
+        return Err(invalid(format!(
+            "{path}: informe ao menos um campo a trocar; os aceitos são: {}",
+            SET_FIELDS.join(", ")
+        )));
+    }
+    if let Some(title) = &set.title {
+        if title.trim().is_empty() {
+            return Err(bad("title", "informe o título da tarefa.".into()));
+        }
+        if title.len() > 1000 {
+            return Err(bad("title", "o título passa de 1000 bytes.".into()));
+        }
+    }
+    if set.notes.as_ref().is_some_and(|n| n.len() > 32000) {
+        return Err(bad("notes", "as observações passam de 32000 bytes.".into()));
+    }
+    if let Some(action) = &set.action {
+        if !ACTIONS.contains(&action.as_str()) {
+            return Err(bad(
+                "action",
+                format!(
+                    "valor inválido \"{action}\"; use uma de: {}",
+                    ACTIONS.join(", ")
+                ),
+            ));
+        }
+    }
+    if let Some(priority) = &set.priority {
+        if !plan_import::PRIORITIES.contains(&priority.as_str()) {
+            return Err(bad(
+                "priority",
+                format!(
+                    "valor inválido \"{priority}\"; use um de: {}",
+                    plan_import::PRIORITIES.join(", ")
+                ),
+            ));
+        }
+    }
+    if let Some(due) = &set.due_date {
+        if !due.is_empty() && !plan_import::iso_date(due) {
+            return Err(bad(
+                "due_date",
+                format!("data inválida \"{due}\"; use o formato AAAA-MM-DD (por exemplo 2026-12-01), com zeros à esquerda, ou \"\" para tirar o prazo."),
+            ));
+        }
+    }
+    if let Some(assignee) = &set.assignee {
+        if assignee.len() > 256 || !plan_import::is_clean(assignee) {
+            return Err(bad(
+                "assignee",
+                "até 256 bytes e sem quebras de linha.".into(),
+            ));
+        }
+    }
+    match (&set.scheduled_start, &set.scheduled_end) {
+        (None, None) => {}
+        (Some(start), Some(end)) => {
+            if start.is_empty() != end.is_empty() {
+                return Err(bad(
+                    "scheduled_start",
+                    "informe scheduled_start e scheduled_end juntos, os dois preenchidos ou os dois \"\" (sem planejamento).".into(),
+                ));
+            }
+            if !start.is_empty() {
+                let start_at = plan_import::iso_datetime(start).ok_or_else(|| {
+                    bad(
+                        "scheduled_start",
+                        format!("data e hora inválidas \"{start}\"; use AAAA-MM-DDTHH:MM (por exemplo 2026-12-01T09:30)."),
+                    )
+                })?;
+                let end_at = plan_import::iso_datetime(end).ok_or_else(|| {
+                    bad(
+                        "scheduled_end",
+                        format!("data e hora inválidas \"{end}\"; use AAAA-MM-DDTHH:MM (por exemplo 2026-12-01T10:30)."),
+                    )
+                })?;
+                if end_at <= start_at {
+                    return Err(bad(
+                        "scheduled_end",
+                        "deve ser posterior a scheduled_start.".into(),
+                    ));
+                }
+            }
+        }
+        _ => return Err(bad(
+            "scheduled_start",
+            "informe scheduled_start e scheduled_end juntos (o planejamento é trocado inteiro)."
+                .into(),
+        )),
+    }
+    if set.estimate_minutes.is_some_and(|m| m > 525_600) {
+        return Err(bad("estimate_minutes", "no máximo 525600 minutos.".into()));
+    }
+    if let Some(checklist) = &set.checklist {
+        if checklist.len() > 100 {
+            return Err(bad("checklist", "no máximo 100 itens.".into()));
+        }
+        if let Some(n) = checklist.iter().position(|(_, text)| text.len() > 1000) {
+            return Err(bad(
+                &format!("checklist[{}]", n + 1),
+                "o item passa de 1000 bytes.".into(),
+            ));
+        }
+    }
+    if set
+        .categories
+        .as_ref()
+        .is_some_and(|c| c.len() > crate::categories::MAX_PER_ITEM)
+    {
+        return Err(bad(
+            "categories",
+            format!(
+                "no máximo {} categorias por tarefa.",
+                crate::categories::MAX_PER_ITEM
+            ),
+        ));
+    }
+    if let Some(project) = &set.project {
+        if project.len() > 1000 || !plan_import::is_clean(project) {
+            return Err(bad(
+                "project",
+                "informe o nome ou o uid do projeto (sem quebras de linha), ou \"\" para tirar a tarefa do projeto.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_task_change(change: &TaskChange, index: usize) -> Result<CheckedTask> {
+    let path = format!("changes.tasks[{}]", index + 1);
+    let uid = uuid::Uuid::parse_str(change.uid.trim())
+        .map_err(|_| {
+            invalid(format!(
+                "{path}.uid: informe o uid da tarefa que o --export-state deu (um UUID)."
+            ))
+        })?
+        .hyphenated()
+        .to_string();
+    let sha = sha_of(&change.content_sha256, &path)?;
+    let op = match (change.trash, &change.set, &change.status) {
+        (Some(false), _, _) => {
+            return Err(invalid(format!(
+                "{path}.trash: use true para mandar a tarefa para a Lixeira, ou não informe o campo."
+            )))
+        }
+        (Some(true), None, None) => TaskOp::Trash,
+        (Some(true), _, _) => {
+            return Err(invalid(format!(
+                "{path}: trash manda a tarefa para a Lixeira; não informe também set ou status na mesma mudança."
+            )))
+        }
+        (None, None, None) => {
+            return Err(invalid(format!(
+                "{path}: informe o que muda na tarefa: set (os campos a trocar), status (concluida ou pendente) ou trash: true."
+            )))
+        }
+        (None, set, status) => {
+            let status = match status.as_deref() {
+                None => None,
+                Some("concluida") => Some(Status::Concluded),
+                Some("pendente") => Some(Status::Pending),
+                Some(other) => {
+                    return Err(invalid(format!(
+                        "{path}.status: valor inválido \"{other}\"; use concluida (conclui a tarefa) ou pendente (reabre uma tarefa concluída)."
+                    )))
+                }
+            };
+            if let Some(set) = set {
+                check_set(set, &path)?;
+            }
+            TaskOp::Change {
+                set: set.clone().map(Box::new),
+                status,
+            }
+        }
+    };
+    Ok(CheckedTask {
+        path,
+        uid,
+        version: change.version,
+        sha,
+        op,
+    })
+}
+
+/// The new tasks of a revision as a plan of `--import-plan` on the record
+/// with `number`.
+fn new_tasks_plan(request: &str, number: &str, tasks: &[PlanTask]) -> Plan {
+    Plan {
+        request_id: request.to_owned(),
+        document: None,
+        document_number: Some(number.to_owned()),
+        tasks: tasks.to_vec(),
+        complete_triage: false,
+        without_document: false,
+        projects: Vec::new(),
+        categories: Vec::new(),
+    }
+}
+
+/// Every rule of the revision that does not need the library. The first
+/// problem is reported, naming the JSON field and its position (from 1).
+pub fn check_revision(revision: &Revision) -> Result<Checked> {
+    let request = uuid::Uuid::parse_str(revision.request_id.trim())
+        .map_err(|_| {
+            anyhow!("request_id: informe um UUID válido, novo e próprio desta revisão, como a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d")
+        })?
+        .hyphenated()
+        .to_string();
+    let changes = &revision.changes;
+    let document = changes
+        .document
+        .as_ref()
+        .map(|d| check_document(d, changes.trash_document))
+        .transpose()?;
+    let edits = document.as_ref().is_some_and(|d| d.edit.any());
+    if changes.trash_document {
+        ensure!(
+            document.is_some(),
+            "changes.trash_document: informe changes.document (reference, version e content_sha256 que o --export-state deu) do registro que vai para a Lixeira."
+        );
+        ensure!(
+            !edits,
+            "changes.trash_document: o registro vai para a Lixeira; não informe também title, text, origin ou date em changes.document."
+        );
+        ensure!(
+            revision.tasks.is_empty(),
+            "changes.trash_document: o registro vai para a Lixeira; não crie tarefas novas (tasks) nele na mesma revisão."
+        );
+    }
+    ensure!(
+        revision.tasks.is_empty() || document.is_some(),
+        "tasks: as tarefas novas ficam no registro da revisão; informe changes.document (reference, version e content_sha256 que o --export-state deu)."
+    );
+    ensure!(
+        changes.tasks.len() <= plan_import::MAX_TASKS,
+        "changes.tasks: a revisão tem {} mudanças de tarefa; o máximo é {} por revisão. Divida em revisões menores, cada uma com o seu request_id.",
+        changes.tasks.len(),
+        plan_import::MAX_TASKS
+    );
+    let mut tasks: Vec<CheckedTask> = Vec::with_capacity(changes.tasks.len());
+    for (index, change) in changes.tasks.iter().enumerate() {
+        let checked = check_task_change(change, index)?;
+        if let Some(first) = tasks.iter().find(|t| t.uid == checked.uid) {
+            return Err(invalid(format!(
+                "{}.uid: a tarefa {} já aparece em {}; junte numa só mudança o que muda nela.",
+                checked.path, checked.uid, first.path
+            )));
+        }
+        tasks.push(checked);
+    }
+    ensure!(
+        edits || changes.trash_document || !tasks.is_empty() || !revision.tasks.is_empty(),
+        "changes: a revisão não pede nenhuma mudança; informe o que trocar no registro (changes.document), changes.trash_document, mudanças de tarefa (changes.tasks) ou tarefas novas (tasks)."
+    );
+    if !revision.tasks.is_empty() {
+        // The rules of `--import-plan` for the new tasks (the number of
+        // the record comes from the library).
+        plan_import::check_plan(&new_tasks_plan(&request, "REVISAO", &revision.tasks))?;
+    }
+    let mut canonical = revision.clone();
+    canonical.request_id = request.clone();
+    if let (Some(doc), Some(checked)) = (canonical.changes.document.as_mut(), &document) {
+        doc.reference = checked.reference.text();
+        doc.content_sha256 = checked.sha.clone();
+    }
+    for (change, checked) in canonical.changes.tasks.iter_mut().zip(&tasks) {
+        change.uid = checked.uid.clone();
+        change.content_sha256 = checked.sha.clone();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"ponte-revisao-digest-v1\n");
+    hasher.update(serde_json::to_vec(&canonical)?);
+    Ok(Checked {
+        request,
+        digest: format!("{:x}", hasher.finalize()),
+        document,
+        tasks,
+        new_tasks: !revision.tasks.is_empty(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------
+
+/// What became of a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Verdict {
+    /// Written (in a dry run: would be written).
+    Applied,
+    /// The item already is what the change asks: nothing written.
+    Unchanged,
+    /// Not written, for the reason given.
+    Refused,
+}
+
+/// One change of the revision and what became of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChangeOutcome {
+    /// Where the change is in the file: `changes.document`,
+    /// `changes.tasks[2]` (from 1) or `tasks` (the new tasks).
+    pub path: String,
+    /// `document`, `task` or `new_tasks`.
+    pub target: String,
+    /// The record's reference (a change of the record).
+    pub reference: Option<String>,
+    /// The task's uid (a change of a task).
+    pub uid: Option<String>,
+    /// The title of the item now.
+    pub title: Option<String>,
+    /// `edit`, `status`, `trash` or `create`.
+    pub operation: String,
+    /// The version the change read (`--export-state`).
+    pub version_read: Option<i64>,
+    /// The version of the item when the change was looked at.
+    pub version_now: Option<i64>,
+    /// The version after the write (an applied change of a real run).
+    pub version_after: Option<i64>,
+    /// What changes, from what to what, one line per field.
+    pub diff: Vec<String>,
+    /// Why it was refused, or why nothing was written, for a script:
+    /// `alterado_depois_da_leitura`, `uid_repetido`, `nao_encontrado`,
+    /// `na_lixeira`, `nao_manual`, `referencia_ambigua`,
+    /// `referencia_por_numero`, `situacao`, `recusado_pelo_acervo`,
+    /// `ja_estava_assim`.
+    pub motivo: Option<String>,
+    /// The same in words.
+    pub reason: Option<String>,
+}
+impl ChangeOutcome {
+    fn new(path: &str, target: &str, operation: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            target: target.to_owned(),
+            reference: None,
+            uid: None,
+            title: None,
+            operation: operation.to_owned(),
+            version_read: None,
+            version_now: None,
+            version_after: None,
+            diff: Vec::new(),
+            motivo: None,
+            reason: None,
+        }
+    }
+    fn because(mut self, motivo: &str, reason: impl Into<String>) -> Self {
+        self.motivo = Some(motivo.to_owned());
+        self.reason = Some(reason.into());
+        self
+    }
+}
+
+/// The record of the revision, as it is after it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RevisedDocument {
+    pub reference: String,
+    pub number: Option<String>,
+    pub title: Option<String>,
+    /// `present`, `trashed`, `missing` (not in this library) or `ambiguous`
+    /// (two records hold the reference).
+    pub state: String,
+    pub manual: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RevisionResult {
     pub ok: bool,
+    pub request_id: String,
+    pub dry_run: bool,
+    /// The recorded result of an earlier run of this same revision: nothing
+    /// was applied now.
+    pub repeated: bool,
+    /// The library follows a team: numbers and local ids may change at the
+    /// next synchronisation (the references and uids do not).
+    pub ids_provisional: bool,
+    /// The answer carries content of the library (titles, excerpts of what
+    /// changed) in clear.
+    pub content_in_clear: bool,
+    pub aviso: String,
+    pub document: Option<RevisedDocument>,
+    pub applied: Vec<ChangeOutcome>,
+    pub unchanged: Vec<ChangeOutcome>,
+    pub refused: Vec<ChangeOutcome>,
+    /// The answer of `--import-plan` for the new tasks.
+    pub new_tasks: Option<PlanResult>,
 }
 
-pub fn parse_revision(bytes: &[u8]) -> Result<Revision> {
-    Ok(serde_json::from_slice(bytes)?)
+// ---------------------------------------------------------------------------
+// The receipt
+// ---------------------------------------------------------------------------
+
+const REVISION_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_revision_log(
+                request_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                finished INTEGER NOT NULL DEFAULT 0,
+                progress BLOB,
+                result BLOB,
+                created_at TEXT NOT NULL
+            )";
+const CHANGED_REVISION: &str = "request_id: este identificador já foi usado por uma revisão diferente (o conteúdo do arquivo mudou desde a primeira execução). Para repetir a revisão use o arquivo original; para uma revisão nova use um request_id novo. Nada foi gravado.";
+const USED_BY_IMPORT: &str = "request_id: este identificador já foi usado por um --import-plan neste computador. Cada revisão tem o seu próprio request_id, novo; o do plano que criou o registro não serve. Nada foi gravado.";
+/// What `--import-plan` says of a request id that a revision took.
+pub(crate) const USED_BY_REVISION: &str = "request_id: este identificador já foi usado por uma revisão (--revise-plan) neste computador. Um plano novo usa um request_id novo. Nada foi gravado.";
+
+/// What a run did, step by step (sealed in the receipt).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Progress {
+    steps: Vec<StepMark>,
+    /// The number of the record the new tasks were sent to, kept before
+    /// their import starts (a resume after a renumbering uses the same).
+    #[serde(default)]
+    new_tasks_number: Option<String>,
+    #[serde(default)]
+    new_tasks_result: Option<PlanResult>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StepMark {
+    /// Its write was started (the store was called).
+    started: bool,
+    /// What it gave, once settled.
+    done: Option<(Verdict, ChangeOutcome)>,
+}
+/// A row of the receipt: digest, finished, progress and result (sealed).
+type ReceiptRow = (String, i64, Option<Vec<u8>>, Option<Vec<u8>>);
+struct RevisionRun {
+    digest: String,
+    finished: bool,
+    progress: Progress,
+    result: Option<RevisionResult>,
+}
+
+fn sealed<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    crate::protection::seal(&serde_json::to_vec(value)?)
+}
+fn unsealed<T: serde::de::DeserializeOwned>(blob: &[u8]) -> Result<T> {
+    serde_json::from_slice(&crate::protection::unseal(blob)?)
+        .context("O recibo da revisão está danificado.")
 }
 
 impl Store {
-    pub fn revise_plan(&mut self, _revision: &Revision, _dry_run: bool) -> Result<RevisionResult> {
-        bail!("--revise-plan ainda não foi implementado")
+    fn revision_table(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_revision_log')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    /// Whether a revision holds this request id here.
+    pub(crate) fn revision_uses(&self, request: &str) -> Result<bool> {
+        Ok(self.revision_table()?
+            && self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM plan_revision_log WHERE request_id=?1)",
+                [request],
+                |r| r.get(0),
+            )?)
+    }
+    fn revision_run(&self, request: &str) -> Result<Option<RevisionRun>> {
+        if !self.revision_table()? {
+            return Ok(None);
+        }
+        let row: Option<ReceiptRow> = self
+            .conn
+            .query_row(
+                "SELECT digest,finished,progress,result FROM plan_revision_log WHERE request_id=?1",
+                [request],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((digest, finished, progress, result)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(RevisionRun {
+            digest,
+            finished: finished != 0,
+            progress: progress
+                .map(|blob| unsealed(&blob))
+                .transpose()?
+                .unwrap_or_default(),
+            result: result.map(|blob| unsealed(&blob)).transpose()?,
+        }))
+    }
+    /// Reserves the request id, durably, before anything is written (a
+    /// transaction of its own; the id is UNIQUE).
+    fn reserve_revision(&mut self, request: &str, digest: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(REVISION_TABLE)?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT digest FROM plan_revision_log WHERE request_id=?1",
+                [request],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match stored {
+            None => {
+                tx.execute(
+                    "INSERT INTO plan_revision_log(request_id,digest,created_at) VALUES(?1,?2,?3)",
+                    rusqlite::params![request, digest, chrono::Utc::now().to_rfc3339()],
+                )?;
+            }
+            Some(stored) => ensure!(stored == digest, CHANGED_REVISION),
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn save_progress(&self, request: &str, progress: &Progress) -> Result<()> {
+        self.conn.execute(
+            "UPDATE plan_revision_log SET progress=?2 WHERE request_id=?1",
+            rusqlite::params![request, sealed(progress)?],
+        )?;
+        Ok(())
+    }
+    fn finish_revision(&self, request: &str, result: &RevisionResult) -> Result<()> {
+        self.conn.execute(
+            "UPDATE plan_revision_log SET finished=1,result=?2 WHERE request_id=?1",
+            rusqlite::params![request, sealed(result)?],
+        )?;
+        Ok(())
     }
 }
 
+// ---------------------------------------------------------------------------
+// The library
+// ---------------------------------------------------------------------------
+
+/// Where the reference of the file leads in this library.
+enum Located {
+    /// One record.
+    One(plan_import::DocRow),
+    /// None (deleted for good, or not here yet).
+    Nowhere,
+    /// Several records hold the reference.
+    Many(usize),
+    /// A manual record named by its number (which a synchronisation changes).
+    ByNumber(plan_import::DocRow),
+}
+
+/// The record is a manual record the person typed (or a plan posted), not
+/// a document of the SIGADOC nor a message imported from the e-mail or a
+/// conversation: `None`; otherwise what it is, in words.
+fn not_editable(capture: &Capture) -> Option<&'static str> {
+    if !capture.is_manual() {
+        return Some("é um documento do SIGADOC (ou de outra origem que não o registro manual)");
+    }
+    // Every import of a message (an e-mail, a conversation pasted or sent by
+    // the extension) says where it came from; the `wa_*` keys alone are the
+    // ones the record form derives for a conversation typed by hand.
+    let imported = capture
+        .metadata
+        .keys()
+        .any(|key| key == "imported_from" || key.starts_with("mail_"));
+    imported.then_some("é uma mensagem importada (e-mail ou conversa), guardada como chegou")
+}
+
+/// The categories and the project of a `set`, as uids.
+#[derive(Clone, Debug, Default)]
+struct Names {
+    categories: Option<Vec<String>>,
+    project: Option<String>,
+}
+
+/// What a change writes, through the store function of its screen.
+enum Action {
+    EditDocument {
+        id: i64,
+        fields: ManualFields,
+        opened: crate::renumber::ManualRecordRef,
+    },
+    TrashDocument(i64),
+    SaveTask {
+        task: Box<Task>,
+        expected: i64,
+        clearing_project: bool,
+    },
+    Complete(i64),
+    Reopen(i64),
+    TrashTask(i64),
+}
+enum Evaluation {
+    Apply(Box<Action>, ChangeOutcome),
+    Settled(Verdict, ChangeOutcome),
+}
+/// What a write left.
+struct Performed {
+    version_after: Option<i64>,
+    /// The store saved nothing new (an identical record version).
+    unchanged: bool,
+    note: Option<String>,
+}
+
+/// The steps of a revision, in the order they run: the edit of the
+/// record, each task change in the order of the file, the record to the
+/// Lixeira (after its tasks were changed) and the new tasks.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    EditDocument,
+    Task(usize),
+    TrashDocument,
+    NewTasks,
+}
+fn steps_of(checked: &Checked) -> Vec<Step> {
+    let mut steps = Vec::new();
+    if checked.document.as_ref().is_some_and(|d| d.edit.any()) {
+        steps.push(Step::EditDocument);
+    }
+    steps.extend((0..checked.tasks.len()).map(Step::Task));
+    if checked.document.as_ref().is_some_and(|d| d.trash) {
+        steps.push(Step::TrashDocument);
+    }
+    if checked.new_tasks {
+        steps.push(Step::NewTasks);
+    }
+    steps
+}
+
+/// A value of a diff, in quotes and short: a long one shows where it starts
+/// to differ, with its length.
+const SHOWN: usize = 80;
+fn diff_line(field: &str, before: &str, after: &str) -> String {
+    let flat = |text: &str| text.replace("\r\n", "\n").replace('\n', " ↵ ");
+    let (before, after) = (flat(before), flat(after));
+    let b: Vec<char> = before.chars().collect();
+    let a: Vec<char> = after.chars().collect();
+    if b.len() <= SHOWN && a.len() <= SHOWN {
+        return format!("{field}: \"{before}\" → \"{after}\"");
+    }
+    let common = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+    let start = common.saturating_sub(20);
+    let piece = |chars: &[char]| {
+        let start = start.min(chars.len());
+        let end = (start + SHOWN).min(chars.len());
+        format!(
+            "{}{}{}",
+            if start > 0 { "…" } else { "" },
+            chars[start..end].iter().collect::<String>(),
+            if end < chars.len() { "…" } else { "" }
+        )
+    };
+    format!(
+        "{field}: \"{}\" → \"{}\" ({} → {} caracteres)",
+        piece(&b),
+        piece(&a),
+        b.len(),
+        a.len()
+    )
+}
+fn checklist_text(items: &[(bool, String)]) -> String {
+    items
+        .iter()
+        .map(|(done, text)| format!("[{}] {text}", if *done { "x" } else { " " }))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+impl Store {
+    /// The record a reference of `--export-state` names here (the Lixeira
+    /// included).
+    fn locate(&self, reference: &Reference) -> Result<Located> {
+        match reference {
+            Reference::Number(number) => {
+                let Some((id, _)) = self.document_by_number_any(number)? else {
+                    return Ok(Located::Nowhere);
+                };
+                let Some(row) = self.doc_row(id)? else {
+                    return Ok(Located::Nowhere);
+                };
+                Ok(if row.capture.is_manual() {
+                    Located::ByNumber(row)
+                } else {
+                    Located::One(row)
+                })
+            }
+            Reference::Request(request) => {
+                let wanted = Some(request.clone());
+                let mut found: Vec<i64> = Vec::new();
+                // Where the request of the creation leads: the record whose
+                // creation it is (as `--export-state` says).
+                if let Some(id) = self.document_of_request(request)? {
+                    if self.record_creation(id)? == wanted
+                        && self.doc_row(id)?.is_some_and(|row| row.capture.is_manual())
+                    {
+                        found.push(id);
+                    }
+                }
+                if found.is_empty() {
+                    // The version of the creation was deleted for good: the
+                    // later versions carry the creation. Every manual record
+                    // is looked at.
+                    let ids: Vec<i64> = self
+                        .conn
+                        .prepare("SELECT id FROM documents WHERE latest_capture_id IS NOT NULL ORDER BY id")?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for id in ids {
+                        let manual = self
+                            .doc_row(id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| row.capture.is_manual());
+                        if manual && self.record_creation(id)? == wanted {
+                            found.push(id);
+                        }
+                    }
+                }
+                Ok(match found.as_slice() {
+                    [] => Located::Nowhere,
+                    [id] => match self.doc_row(*id)? {
+                        Some(row) => Located::One(row),
+                        None => Located::Nowhere,
+                    },
+                    many => Located::Many(many.len()),
+                })
+            }
+        }
+    }
+
+    /// The categories and projects the `set`s name, resolved as the import
+    /// resolves them (accents and case ignored; a uid always accepted). A
+    /// name that does not resolve refuses the whole revision before
+    /// anything is written.
+    fn resolve_names(&self, checked: &Checked) -> Result<Vec<Names>> {
+        let mut out = Vec::with_capacity(checked.tasks.len());
+        let mut library: Option<(Vec<plan_import::Entry>, Vec<plan_import::Entry>)> = None;
+        for task in &checked.tasks {
+            let TaskOp::Change { set: Some(set), .. } = &task.op else {
+                out.push(Names::default());
+                continue;
+            };
+            if set.categories.is_none() && set.project.is_none() {
+                out.push(Names::default());
+                continue;
+            }
+            if library.is_none() {
+                library = Some((self.library_categories()?, self.library_projects()?));
+            }
+            let (categories, projects) = library.as_ref().expect("just read");
+            let path = format!("{}.set", task.path);
+            let mut names = Names::default();
+            if let Some(values) = &set.categories {
+                let uids = Store::resolve_all(
+                    values,
+                    &[],
+                    categories,
+                    &format!("{path}.categories"),
+                    "categoria",
+                )?;
+                crate::categories::check_item_categories(&uids)
+                    .map_err(|e| invalid(format!("{path}.categories: {e}")))?;
+                names.categories = Some(uids);
+            }
+            if let Some(value) = &set.project {
+                names.project = Some(if value.trim().is_empty() {
+                    String::new()
+                } else {
+                    Store::resolve_entry(
+                        value,
+                        &[],
+                        projects,
+                        &format!("{path}.project"),
+                        "projeto",
+                    )?
+                });
+            }
+            out.push(names);
+        }
+        Ok(out)
+    }
+
+    /// Runs a revision: checks it, settles what it names in the library,
+    /// reserves its request id and applies each change alone, recording
+    /// what each one gave. A dry run does all of it but the reservation and
+    /// the writes.
+    pub fn revise_plan(&mut self, revision: &Revision, dry_run: bool) -> Result<RevisionResult> {
+        let checked = check_revision(revision)?;
+        let run = self.revision_run(&checked.request)?;
+        if let Some(run) = &run {
+            ensure!(run.digest == checked.digest, CHANGED_REVISION);
+            if run.finished {
+                let mut result = run
+                    .result
+                    .clone()
+                    .context("O recibo da revisão não guardou o resultado.")?;
+                result.repeated = true;
+                result.dry_run = dry_run;
+                return Ok(result);
+            }
+        } else if self.plan_receipt_exists(&checked.request)? {
+            bail!(USED_BY_IMPORT);
+        }
+        // What the file names in the library, settled before anything is
+        // reserved: a revision with a name to correct leaves no trace.
+        let names = self.resolve_names(&checked)?;
+        let located = match &checked.document {
+            Some(document) => Some(self.locate(&document.reference)?),
+            None => None,
+        };
+        let mut progress = run.map(|r| r.progress).unwrap_or_default();
+        let new_tasks = if checked.new_tasks {
+            Some(self.new_tasks_target(&checked, located.as_ref(), &progress)?)
+        } else {
+            None
+        };
+        if let Some(Ok(number)) = &new_tasks {
+            // The import's own checks (names of categories and projects
+            // of the new tasks), before anything is written.
+            self.import_plan_of_revision(
+                &new_tasks_plan(&checked.request, number, &revision.tasks),
+                true,
+            )?;
+        }
+        if !dry_run {
+            self.reserve_revision(&checked.request, &checked.digest)?;
+        }
+        let steps = steps_of(&checked);
+        progress.steps.resize(steps.len(), StepMark::default());
+        let mut settled: Vec<(Verdict, ChangeOutcome)> = Vec::with_capacity(steps.len());
+        let mut new_tasks_result = progress.new_tasks_result.clone();
+        for (index, step) in steps.iter().enumerate() {
+            if let Some(done) = progress.steps[index].done.clone() {
+                settled.push(done);
+                continue;
+            }
+            let interrupted = progress.steps[index].started;
+            let evaluation = match step {
+                Step::EditDocument => self.evaluate_document_edit(&checked, located.as_ref())?,
+                Step::TrashDocument => self.evaluate_document_trash(&checked, located.as_ref())?,
+                Step::Task(n) => self.evaluate_task(&checked.tasks[*n], &names[*n])?,
+                Step::NewTasks => {
+                    let (verdict, outcome, result) = self.new_tasks_step(
+                        revision,
+                        &checked,
+                        new_tasks.as_ref().expect("a revision with new tasks"),
+                        dry_run,
+                        &mut progress,
+                    )?;
+                    new_tasks_result = result;
+                    progress.new_tasks_result = new_tasks_result.clone();
+                    Evaluation::Settled(verdict, outcome)
+                }
+            };
+            let (mut verdict, mut outcome) = match evaluation {
+                Evaluation::Settled(verdict, outcome) => (verdict, outcome),
+                Evaluation::Apply(_, outcome) if dry_run => (Verdict::Applied, outcome),
+                Evaluation::Apply(action, mut outcome) => {
+                    progress.steps[index].started = true;
+                    self.save_progress(&checked.request, &progress)?;
+                    match self.perform(*action) {
+                        Ok(done) => {
+                            outcome.version_after = done.version_after;
+                            if let Some(note) = done.note {
+                                outcome.reason = Some(note);
+                            }
+                            if done.unchanged {
+                                outcome = outcome.because(
+                                    "ja_estava_assim",
+                                    "o registro já estava como a revisão pede; nenhuma versão nova foi gravada.",
+                                );
+                                (Verdict::Unchanged, outcome)
+                            } else {
+                                (Verdict::Applied, outcome)
+                            }
+                        }
+                        // A busy library: the run stops here, unfinished, and
+                        // the same command goes on from this change.
+                        Err(error) if busy(&error) => return Err(error),
+                        Err(error) => (
+                            Verdict::Refused,
+                            outcome.because("recusado_pelo_acervo", format!("{error:#}")),
+                        ),
+                    }
+                }
+            };
+            if interrupted {
+                // The run before stopped during this change.
+                if verdict == Verdict::Unchanged {
+                    verdict = Verdict::Applied;
+                    outcome.motivo = None;
+                    outcome.reason = Some(
+                        "aplicada pela execução anterior, que foi interrompida logo depois.".into(),
+                    );
+                } else if verdict == Verdict::Refused {
+                    let said = outcome.reason.clone().unwrap_or_default();
+                    outcome.reason = Some(format!("{said} (a execução anterior foi interrompida durante esta mudança: confira o item no Ponte.)"));
+                }
+            }
+            if !dry_run {
+                progress.steps[index].done = Some((verdict, outcome.clone()));
+                self.save_progress(&checked.request, &progress)?;
+            }
+            settled.push((verdict, outcome));
+        }
+        let mut result = RevisionResult {
+            ok: true,
+            request_id: checked.request.clone(),
+            dry_run,
+            repeated: false,
+            ids_provisional: self.client_config()?.is_some(),
+            content_in_clear: true,
+            aviso: crate::state_export::CLEAR_TEXT_NOTICE.to_owned(),
+            document: match &checked.document {
+                Some(document) => Some(self.revised_document(&document.reference)?),
+                None => None,
+            },
+            applied: Vec::new(),
+            unchanged: Vec::new(),
+            refused: Vec::new(),
+            new_tasks: new_tasks_result,
+        };
+        for (verdict, outcome) in settled {
+            match verdict {
+                Verdict::Applied => result.applied.push(outcome),
+                Verdict::Unchanged => result.unchanged.push(outcome),
+                Verdict::Refused => result.refused.push(outcome),
+            }
+        }
+        if !dry_run {
+            self.finish_revision(&checked.request, &result)?;
+        }
+        Ok(result)
+    }
+
+    /// The record as it is now, for the answer.
+    fn revised_document(&self, reference: &Reference) -> Result<RevisedDocument> {
+        let mut out = RevisedDocument {
+            reference: reference.text(),
+            number: None,
+            title: None,
+            state: "missing".into(),
+            manual: None,
+        };
+        match self.locate(reference)? {
+            Located::One(row) | Located::ByNumber(row) => {
+                out.number = Some(row.capture.document_number.clone());
+                out.title = Some(row.capture.title.clone());
+                out.state = if row.trashed { "trashed" } else { "present" }.into();
+                out.manual = Some(row.capture.is_manual());
+            }
+            Located::Many(_) => out.state = "ambiguous".into(),
+            Located::Nowhere => {}
+        }
+        Ok(out)
+    }
+
+    /// The one record the reference leads to, or the refusal of the change
+    /// (no record, several, or a manual record named by its number).
+    fn record_of<'a>(
+        located: Option<&'a Located>,
+        outcome: &ChangeOutcome,
+    ) -> std::result::Result<&'a plan_import::DocRow, Box<ChangeOutcome>> {
+        let reference = outcome.reference.clone().unwrap_or_default();
+        match located {
+            Some(Located::One(row)) => Ok(row),
+            Some(Located::ByNumber(_)) => Err(Box::new(outcome.clone().because(
+                "referencia_por_numero",
+                format!("um registro manual é endereçado pela referência pedido:… que o --export-state dá, não pelo número ({reference}), que muda na sincronização. Leia de novo e use o campo reference."),
+            ))),
+            Some(Located::Many(n)) => Err(Box::new(outcome.clone().because(
+                "referencia_ambigua",
+                format!("{n} registros têm a referência {reference} neste acervo (dois registros chegaram com a mesma identidade); nada foi gravado neles. Confira-os no Ponte."),
+            ))),
+            _ => Err(Box::new(outcome.clone().because(
+                "nao_encontrado",
+                format!("nenhum registro com a referência {reference} neste acervo (foi excluído de vez, ou ainda não chegou por sincronização). Leia de novo com o --export-state."),
+            ))),
+        }
+    }
+
+    /// The refusal of a change made after the reading.
+    fn changed_after_reading(&self, kind: &str, id: i64, read: i64) -> String {
+        let meta = self.item_version(kind, id).unwrap_or_default();
+        format!(
+            "alterado depois da leitura; leia de novo. O item foi alterado {} depois que o --export-state o leu (versão lida #{read}, versão agora #{}). Nada foi gravado nesta mudança; rode o --export-state de novo e, se ainda for o caso, faça uma revisão nova com o que ele der.",
+            crate::edit_check::saved_by(&meta, &self.active_actor()),
+            meta.version
+        )
+    }
+
+    fn document_outcome(change: &CheckedDocument, operation: &str) -> ChangeOutcome {
+        let mut outcome = ChangeOutcome::new("changes.document", "document", operation);
+        outcome.reference = Some(change.reference.text());
+        outcome.version_read = Some(change.version);
+        outcome
+    }
+
+    /// What `--export-state` says of the record now: (version, digest).
+    fn record_reading(&self, id: i64) -> Result<(i64, Option<String>)> {
+        let now = crate::state_export::document_now(self, id)?.unwrap_or(Value::Null);
+        Ok((
+            now["version"]
+                .as_i64()
+                .unwrap_or_else(|| self.item_version("document", id).map_or(0, |m| m.version)),
+            now["content_sha256"].as_str().map(str::to_owned),
+        ))
+    }
+
+    fn evaluate_document_edit(
+        &self,
+        checked: &Checked,
+        located: Option<&Located>,
+    ) -> Result<Evaluation> {
+        let change = checked.document.as_ref().expect("an edit of the record");
+        let outcome = Self::document_outcome(change, "edit");
+        let row = match Self::record_of(located, &outcome) {
+            Ok(row) => row,
+            Err(refused) => return Ok(Evaluation::Settled(Verdict::Refused, *refused)),
+        };
+        let mut outcome = outcome;
+        outcome.title = Some(row.capture.title.clone());
+        let (version, sha) = self.record_reading(row.id)?;
+        outcome.version_now = Some(version);
+        if row.trashed {
+            return Ok(Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because(
+                    "na_lixeira",
+                    "o registro está na Lixeira; restaure-o no Ponte e leia de novo.",
+                ),
+            ));
+        }
+        if let Some(what) = not_editable(&row.capture) {
+            return Ok(Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because(
+                    "nao_manual",
+                    format!("o documento {what}; só um registro manual é editado por revisão."),
+                ),
+            ));
+        }
+        let current = ManualFields::from_capture(&row.capture);
+        let mut fields = current.clone();
+        let edit = &change.edit;
+        if let Some(title) = &edit.title {
+            fields.title = title.clone();
+        }
+        if let Some(text) = &edit.text {
+            fields.text = text.clone();
+        }
+        if let Some(origin) = &edit.origin {
+            fields.origin = origin.clone();
+        }
+        if let Some(date) = &edit.date {
+            fields.document_date = date.clone();
+        }
+        // As a version stores them (`fields_as_saved`).
+        for (field, before, after) in [
+            ("title", current.title.trim(), fields.title.trim()),
+            ("text", current.text.trim_end(), fields.text.trim_end()),
+            ("origin", current.origin.trim(), fields.origin.trim()),
+            (
+                "date",
+                current.document_date.trim(),
+                fields.document_date.trim(),
+            ),
+        ] {
+            if before != after {
+                outcome.diff.push(diff_line(field, before, after));
+            }
+        }
+        if outcome.diff.is_empty() {
+            return Ok(Evaluation::Settled(
+                Verdict::Unchanged,
+                outcome.because(
+                    "ja_estava_assim",
+                    "o registro já está como a revisão pede; nada foi gravado.",
+                ),
+            ));
+        }
+        if sha.as_deref() != Some(change.sha.as_str()) {
+            let said = self.changed_after_reading("document", row.id, change.version);
+            return Ok(Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because("alterado_depois_da_leitura", said),
+            ));
+        }
+        let opened = self.manual_record_ref(row.id)?;
+        Ok(Evaluation::Apply(
+            Box::new(Action::EditDocument {
+                id: row.id,
+                fields,
+                opened,
+            }),
+            outcome,
+        ))
+    }
+
+    fn evaluate_document_trash(
+        &self,
+        checked: &Checked,
+        located: Option<&Located>,
+    ) -> Result<Evaluation> {
+        let change = checked.document.as_ref().expect("the record to trash");
+        let outcome = Self::document_outcome(change, "trash");
+        let row = match Self::record_of(located, &outcome) {
+            Ok(row) => row,
+            Err(refused) => return Ok(Evaluation::Settled(Verdict::Refused, *refused)),
+        };
+        let mut outcome = outcome;
+        outcome.title = Some(row.capture.title.clone());
+        let (version, sha) = self.record_reading(row.id)?;
+        outcome.version_now = Some(version);
+        // Read again: the task changes before this step may have sent it.
+        if crate::trash::contains(&self.conn, Kind::Document, row.id)? {
+            return Ok(Evaluation::Settled(
+                Verdict::Unchanged,
+                outcome.because(
+                    "ja_estava_assim",
+                    "o registro já está na Lixeira; nada foi gravado.",
+                ),
+            ));
+        }
+        if let Some(what) = not_editable(&row.capture) {
+            return Ok(Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because(
+                    "nao_manual",
+                    format!(
+                        "o documento {what}; só um registro manual vai para a Lixeira por revisão."
+                    ),
+                ),
+            ));
+        }
+        outcome
+            .diff
+            .push("situação: presente → na Lixeira (restaurável pela Lixeira do Ponte; nada é apagado de vez)".into());
+        if sha.as_deref() != Some(change.sha.as_str()) {
+            let said = self.changed_after_reading("document", row.id, change.version);
+            return Ok(Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because("alterado_depois_da_leitura", said),
+            ));
+        }
+        Ok(Evaluation::Apply(
+            Box::new(Action::TrashDocument(row.id)),
+            outcome,
+        ))
+    }
+
+    fn evaluate_task(&self, change: &CheckedTask, names: &Names) -> Result<Evaluation> {
+        let operation = match &change.op {
+            TaskOp::Trash => "trash",
+            TaskOp::Change { set: None, .. } => "status",
+            TaskOp::Change { .. } => "edit",
+        };
+        let mut outcome = ChangeOutcome::new(&change.path, "task", operation);
+        outcome.uid = Some(change.uid.clone());
+        outcome.version_read = Some(change.version);
+        // Two rows with the uid: neither is written (F3.2).
+        let id = match crate::tasks::task_by_uid(&self.conn, &change.uid) {
+            Ok(Some((id, _))) => id,
+            Ok(None) => {
+                return Ok(Evaluation::Settled(
+                    Verdict::Refused,
+                    outcome.because(
+                        "nao_encontrado",
+                        "nenhuma tarefa com esse uid neste acervo (foi excluída de vez, ou ainda não chegou por sincronização). Leia de novo com o --export-state.",
+                    ),
+                ))
+            }
+            Err(error) => {
+                return Ok(Evaluation::Settled(
+                    Verdict::Refused,
+                    outcome.because("uid_repetido", format!("{error:#}")),
+                ))
+            }
+        };
+        let Some(now) = crate::state_export::task_now(self, id)? else {
+            return Ok(Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because(
+                    "nao_encontrado",
+                    "a tarefa não pôde ser lida neste acervo; nada foi gravado nela.",
+                ),
+            ));
+        };
+        outcome.title = now["title"].as_str().map(str::to_owned);
+        outcome.version_now = now["version"].as_i64();
+        let trashed = now["state"] == json!("trashed");
+        let same = now["content_sha256"].as_str() == Some(change.sha.as_str());
+        let changed_after = |outcome: ChangeOutcome| {
+            let said = self.changed_after_reading("task", id, change.version);
+            Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because("alterado_depois_da_leitura", said),
+            )
+        };
+        let (set, status) = match &change.op {
+            TaskOp::Trash => {
+                if trashed {
+                    return Ok(Evaluation::Settled(
+                        Verdict::Unchanged,
+                        outcome.because(
+                            "ja_estava_assim",
+                            "a tarefa já está na Lixeira (ela ou o documento dela); nada foi gravado.",
+                        ),
+                    ));
+                }
+                outcome.diff.push("situação: presente → na Lixeira (restaurável pela Lixeira do Ponte; nada é apagado de vez)".into());
+                if !same {
+                    return Ok(changed_after(outcome));
+                }
+                return Ok(Evaluation::Apply(Box::new(Action::TrashTask(id)), outcome));
+            }
+            TaskOp::Change { set, status } => (set, status),
+        };
+        if trashed {
+            return Ok(Evaluation::Settled(
+                Verdict::Refused,
+                outcome.because(
+                    "na_lixeira",
+                    "a tarefa está na Lixeira (ela ou o documento dela); restaure-a no Ponte e leia de novo.",
+                ),
+            ));
+        }
+        // The task as the screens read it (categories and project that
+        // still exist).
+        let current = self
+            .list_tasks()?
+            .into_iter()
+            .find(|t| t.id == id)
+            .context("A tarefa não foi encontrada entre as tarefas em uso.")?;
+        let mut task = current.clone();
+        if let Some(set) = set {
+            if let Some(v) = &set.title {
+                task.title = v.clone();
+            }
+            if let Some(v) = &set.action {
+                task.action = v.clone();
+            }
+            if let Some(v) = &set.notes {
+                task.notes = v.clone();
+            }
+            if let Some(v) = &set.due_date {
+                task.due_date = v.clone();
+            }
+            if let Some(v) = &set.priority {
+                task.priority = v.clone();
+            }
+            if let Some(v) = &set.assignee {
+                task.assignee = v.clone();
+            }
+            if let Some(v) = &set.checklist {
+                task.checklist = v.clone();
+            }
+            if let (Some(start), Some(end)) = (&set.scheduled_start, &set.scheduled_end) {
+                task.scheduled_start = start.clone();
+                task.scheduled_end = end.clone();
+            }
+            if let Some(v) = set.estimate_minutes {
+                task.estimate_minutes = v;
+            }
+            if let Some(v) = &names.categories {
+                task.categories = v.clone();
+            }
+            if let Some(v) = &names.project {
+                task.project_uid = v.clone();
+            }
+        }
+        // The status as the list concludes and reopens it.
+        match status {
+            Some(Status::Concluded) if task.status != "concluida" => {
+                task.status = "concluida".into();
+                task.completed_at = None;
+            }
+            Some(Status::Pending) if task.status == "concluida" => {
+                task.status = "pendente".into();
+                task.completed_at = None;
+            }
+            Some(Status::Pending) if task.status != "pendente" => {
+                return Ok(Evaluation::Settled(
+                    Verdict::Refused,
+                    outcome.because(
+                        "situacao",
+                        format!(
+                            "status pendente reabre uma tarefa concluída; esta não está concluída (situação \"{}\"). Troque a situação dela no Ponte.",
+                            current.status
+                        ),
+                    ),
+                ))
+            }
+            _ => {}
+        }
+        outcome.diff = self.task_diff(&current, &task)?;
+        if outcome.diff.is_empty() {
+            return Ok(Evaluation::Settled(
+                Verdict::Unchanged,
+                outcome.because(
+                    "ja_estava_assim",
+                    "a tarefa já está como a revisão pede; nada foi gravado.",
+                ),
+            ));
+        }
+        if !same {
+            return Ok(changed_after(outcome));
+        }
+        let action = match (set, status) {
+            (None, Some(Status::Concluded)) => Action::Complete(id),
+            (None, Some(Status::Pending)) => Action::Reopen(id),
+            _ => Action::SaveTask {
+                clearing_project: task.project_uid.is_empty() && !current.project_uid.is_empty(),
+                task: Box::new(task),
+                // The content is the one read: the save goes on the version
+                // it has now (`edit_check`).
+                expected: outcome.version_now.unwrap_or_default(),
+            },
+        };
+        Ok(Evaluation::Apply(Box::new(action), outcome))
+    }
+
+    /// What changes in a task, from what to what, by the names of `set`.
+    fn task_diff(&self, before: &Task, after: &Task) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        let mut text = |field: &str, a: &str, b: &str| {
+            if a != b {
+                lines.push(diff_line(field, a, b));
+            }
+        };
+        text("title", &before.title, &after.title);
+        text("action", &before.action, &after.action);
+        text("status", &before.status, &after.status);
+        text("priority", &before.priority, &after.priority);
+        text("due_date", &before.due_date, &after.due_date);
+        text(
+            "scheduled_start",
+            &before.scheduled_start,
+            &after.scheduled_start,
+        );
+        text("scheduled_end", &before.scheduled_end, &after.scheduled_end);
+        text(
+            "estimate_minutes",
+            &before.estimate_minutes.to_string(),
+            &after.estimate_minutes.to_string(),
+        );
+        text("assignee", &before.assignee, &after.assignee);
+        text("notes", &before.notes, &after.notes);
+        text(
+            "checklist",
+            &checklist_text(&before.checklist),
+            &checklist_text(&after.checklist),
+        );
+        if before.categories != after.categories {
+            let names: std::collections::BTreeMap<String, String> = self
+                .list_categories()?
+                .into_iter()
+                .map(|c| (c.uid, c.name))
+                .collect();
+            let shown = |uids: &[String]| {
+                uids.iter()
+                    .map(|u| names.get(u).cloned().unwrap_or_else(|| u.clone()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            lines.push(diff_line(
+                "categories",
+                &shown(&before.categories),
+                &shown(&after.categories),
+            ));
+        }
+        if before.project_uid != after.project_uid {
+            let projects = self.list_projects()?;
+            let shown = |uid: &str| {
+                if uid.is_empty() {
+                    "(sem projeto)".to_owned()
+                } else {
+                    projects
+                        .iter()
+                        .find(|p| p.uid == uid)
+                        .map_or_else(|| uid.to_owned(), |p| p.name.clone())
+                }
+            };
+            lines.push(diff_line(
+                "project",
+                &shown(&before.project_uid),
+                &shown(&after.project_uid),
+            ));
+        }
+        Ok(lines)
+    }
+
+    /// Writes one change through the store function of its screen.
+    fn perform(&mut self, action: Action) -> Result<Performed> {
+        let version = |store: &Store, kind: &str, id: i64| {
+            store.item_version(kind, id).ok().map(|m| m.version)
+        };
+        Ok(match action {
+            Action::EditDocument { id, fields, opened } => {
+                let receipt = self.update_manual_document_expecting(id, Some(&opened), &fields)?;
+                Performed {
+                    version_after: version(self, "document", receipt.document_id),
+                    unchanged: crate::manual::unchanged(&receipt),
+                    note: (receipt.document_id != id).then(|| {
+                        "o registro mudou de lugar ao sincronizar: a versão nova foi gravada no registro onde ele está agora.".to_owned()
+                    }),
+                }
+            }
+            Action::TrashDocument(id) => {
+                self.trash_item(Target {
+                    kind: Kind::Document,
+                    id,
+                })?;
+                Performed {
+                    version_after: version(self, "document", id),
+                    unchanged: false,
+                    note: None,
+                }
+            }
+            Action::SaveTask {
+                task,
+                expected,
+                clearing_project,
+            } => {
+                let id = if clearing_project {
+                    self.save_task_clearing_project(&task, Some(expected))?
+                } else {
+                    self.save_task_checked(&task, Some(expected))?
+                };
+                Performed {
+                    version_after: version(self, "task", id),
+                    unchanged: false,
+                    note: self.take_cascade_notes().first().cloned(),
+                }
+            }
+            Action::Complete(id) => {
+                self.complete_task(id)?;
+                Performed {
+                    version_after: version(self, "task", id),
+                    unchanged: false,
+                    note: self.take_cascade_notes().first().cloned(),
+                }
+            }
+            Action::Reopen(id) => {
+                self.reopen_task(id)?;
+                Performed {
+                    version_after: version(self, "task", id),
+                    unchanged: false,
+                    note: None,
+                }
+            }
+            Action::TrashTask(id) => {
+                self.trash_item(Target {
+                    kind: Kind::Task,
+                    id,
+                })?;
+                Performed {
+                    version_after: version(self, "task", id),
+                    unchanged: false,
+                    note: None,
+                }
+            }
+        })
+    }
+
+    /// The number of the record the new tasks go to, or why they cannot go.
+    fn new_tasks_target(
+        &self,
+        checked: &Checked,
+        located: Option<&Located>,
+        progress: &Progress,
+    ) -> Result<std::result::Result<String, (String, String)>> {
+        let refuse = |motivo: &str, reason: String| Ok(Err((motivo.to_owned(), reason)));
+        let reference = checked
+            .document
+            .as_ref()
+            .map(|d| d.reference.text())
+            .unwrap_or_default();
+        let row = match located {
+            Some(Located::One(row)) => row,
+            Some(Located::ByNumber(_)) => return refuse(
+                "referencia_por_numero",
+                format!("um registro manual é endereçado pela referência pedido:… que o --export-state dá, não pelo número ({reference}); as tarefas novas não foram criadas."),
+            ),
+            Some(Located::Many(n)) => return refuse(
+                "referencia_ambigua",
+                format!("{n} registros têm a referência {reference} neste acervo; as tarefas novas não foram criadas. Confira-os no Ponte."),
+            ),
+            _ => return refuse(
+                "nao_encontrado",
+                format!("nenhum registro com a referência {reference} neste acervo; as tarefas novas não foram criadas."),
+            ),
+        };
+        // An import of them that started keeps the number it was given.
+        if self.plan_receipt_exists(&checked.request)? {
+            if let Some(number) = &progress.new_tasks_number {
+                return Ok(Ok(number.clone()));
+            }
+        }
+        if row.trashed {
+            return refuse(
+                "na_lixeira",
+                "o registro está na Lixeira; as tarefas novas não foram criadas. Restaure-o no Ponte e repita.".into(),
+            );
+        }
+        let number = row.capture.document_number.clone();
+        // The number must lead to this very record here.
+        if self.document_by_number_any(&number)?.map(|(id, _)| id) != Some(row.id) {
+            return refuse(
+                "referencia_ambigua",
+                format!("o número {number} do registro leva a outro documento neste acervo; as tarefas novas não foram criadas. Sincronize e leia de novo."),
+            );
+        }
+        Ok(Ok(number))
+    }
+
+    /// The new tasks: created by the import, under the revision's request
+    /// id (their uids derive from it), on the record.
+    fn new_tasks_step(
+        &mut self,
+        revision: &Revision,
+        checked: &Checked,
+        target: &std::result::Result<String, (String, String)>,
+        dry_run: bool,
+        progress: &mut Progress,
+    ) -> Result<(Verdict, ChangeOutcome, Option<PlanResult>)> {
+        let mut outcome = ChangeOutcome::new("tasks", "new_tasks", "create");
+        outcome.reference = checked.document.as_ref().map(|d| d.reference.text());
+        let number = match target {
+            Ok(number) => number,
+            Err((motivo, reason)) => {
+                return Ok((
+                    Verdict::Refused,
+                    outcome.because(motivo, reason.clone()),
+                    None,
+                ))
+            }
+        };
+        let plan = new_tasks_plan(&checked.request, number, &revision.tasks);
+        if !dry_run {
+            progress.new_tasks_number = Some(number.clone());
+            self.save_progress(&checked.request, progress)?;
+        }
+        let result = match self.import_plan_of_revision(&plan, dry_run) {
+            Ok(result) => result,
+            Err(error) if busy(&error) => return Err(error),
+            Err(error) => {
+                return Ok((
+                    Verdict::Refused,
+                    outcome.because("recusado_pelo_acervo", format!("{error:#}")),
+                    None,
+                ))
+            }
+        };
+        for task in &result.tasks {
+            let new = if dry_run {
+                task.state == plan_import::ItemState::ToCreate
+            } else {
+                task.created_now
+            };
+            if new {
+                outcome
+                    .diff
+                    .push(format!("nova tarefa: \"{}\" ({})", task.title, task.uid));
+            }
+        }
+        let verdict = if outcome.diff.is_empty() {
+            outcome = outcome.because(
+                "ja_estava_assim",
+                "as tarefas novas já tinham sido criadas; nada foi gravado.",
+            );
+            Verdict::Unchanged
+        } else {
+            Verdict::Applied
+        };
+        Ok((verdict, outcome, Some(result)))
+    }
+}
+
+/// A busy library (the window is writing), not a refusal of the change.
+fn busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The command line
+// ---------------------------------------------------------------------------
+
+/// What follows `--revise-plan` on the command line.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CliOptions {
     pub file: String,
     pub dry_run: bool,
+    /// Where to write the result (a NEW file, only for this account).
     pub output: Option<String>,
 }
 
-pub fn parse_cli(_args: &[String]) -> Result<CliOptions> {
-    bail!("--revise-plan ainda não foi implementado. Uso: {USAGE}")
+/// The options may come in any order; the file is the one argument that is
+/// not an option.
+pub fn parse_cli(args: &[String]) -> Result<CliOptions> {
+    let mut file = None;
+    let mut dry_run = false;
+    let mut output = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--dry-run" => {
+                ensure!(!dry_run, "--dry-run foi informado duas vezes. Uso: {USAGE}");
+                dry_run = true;
+            }
+            "--saida" => {
+                ensure!(
+                    output.is_none(),
+                    "--saida foi informado duas vezes. Uso: {USAGE}"
+                );
+                match rest.next() {
+                    Some(value) if !value.starts_with("--") && !value.trim().is_empty() => {
+                        output = Some(value.clone())
+                    }
+                    _ => bail!("Informe o arquivo depois de --saida. Uso: {USAGE}"),
+                }
+            }
+            other if other.starts_with("--") => {
+                bail!("Opção desconhecida: {other}. Uso: {USAGE}")
+            }
+            other => {
+                ensure!(
+                    file.is_none(),
+                    "Informe um só arquivo de revisão (recebi também {other}). Uso: {USAGE}"
+                );
+                file = Some(other.to_owned());
+            }
+        }
+    }
+    let file = file.ok_or_else(|| anyhow!("Informe o nome do arquivo da revisão. Uso: {USAGE}"))?;
+    Ok(CliOptions {
+        file,
+        dry_run,
+        output,
+    })
 }
 
-pub fn execute(
-    _options: &CliOptions,
-    _place: &crate::cli_output::Place,
-    _stdout: &mut dyn Write,
-) -> Result<()> {
-    bail!("--revise-plan ainda não foi implementado")
+/// What the command says when it did nothing.
+const NOTHING_DONE: &str = "Nada foi revisado.";
+/// What a busy library leaves (a run may have applied some changes).
+const BUSY_DONE: &str = "Repetir o mesmo comando é seguro: continua de onde parou e não aplica de novo o que já foi aplicado.";
+
+/// The lock of `--import-plan`, shared: an import and a revision never run
+/// together on this computer.
+fn lock(db: &Path) -> Result<std::fs::File> {
+    plan_import::lock_import(db).map_err(|error| {
+        if error.to_string().starts_with("Já há") {
+            anyhow!("Já há uma importação ou revisão de plano em andamento neste computador; tente de novo quando ela terminar. {NOTHING_DONE}")
+        } else {
+            error
+        }
+    })
+}
+
+/// The command: creates the `--saida` file (before the library is looked
+/// at, never in a folder of the Ponte, only for this account), reads and
+/// checks the file, takes the lock of the plans (not for `--dry-run`, which
+/// writes nothing), runs the revision and prints the result as JSON to
+/// `stdout` (and writes it to `--saida`). A revision with refused changes
+/// ends with exit code [`EXIT_SOME_REFUSED`] after the whole report was
+/// written; one applied whose result could not be written to `--saida`,
+/// with exit code 3 (the JSON is on `stdout`). On failure the error is
+/// returned and `--saida` gets `{"ok":false,"motivo":"...","erro":"..."}`.
+pub fn execute(options: &CliOptions, place: &Place, stdout: &mut dyn Write) -> Result<()> {
+    let mut output = match &options.output {
+        Some(path) => Some(cli_output::create(path, &place.refused(), NOTHING_DONE)?),
+        None => None,
+    };
+    let db = crate::paths::db_path_in(place.data_dir);
+    let outcome = (|| -> Result<RevisionResult> {
+        let revision = parse_revision(&plan_import::read_limited(&options.file)?)?;
+        // Everything that needs no library is settled before it is opened.
+        check_revision(&revision)?;
+        if !db.is_file() {
+            return Err(cli_output::refusal(
+                "sem_acervo",
+                format!("Ainda não há acervo neste computador (abra o Ponte uma vez); não há o que revisar. {NOTHING_DONE}"),
+            ));
+        }
+        let _lock = if options.dry_run {
+            plan_import::check_readable_as_is(&db)?;
+            None
+        } else {
+            Some(lock(&db)?)
+        };
+        // A simulation reads the library as it is (never migrates it).
+        let mut store = if options.dry_run {
+            Store::open_as_is(&db)
+        } else {
+            Store::open(&db)
+        }
+        .map_err(|e| cli_output::friendly(e, NOTHING_DONE))?;
+        store
+            .revise_plan(&revision, options.dry_run)
+            .map_err(|e| cli_output::friendly(e, BUSY_DONE))
+    })();
+    match outcome {
+        Ok(result) => {
+            let json = serde_json::to_string(&result)?;
+            // A console that is not there (the release build) is no failure.
+            let _ = writeln!(stdout, "{json}");
+            if let Some(out) = &mut output {
+                if let Err(error) = out.write_all(json.as_bytes()) {
+                    if options.dry_run {
+                        bail!(
+                            "Simulação (--dry-run): nada foi revisado. O resultado não pôde ser gravado em {}: {error}. Pode ter ficado um arquivo incompleto nesse caminho; apague-o antes de reutilizar o nome.",
+                            out.path
+                        );
+                    }
+                    return Err(Refusal {
+                        motivo: "aplicada_sem_saida",
+                        exit_code: plan_import::EXIT_APPLIED_UNREPORTED,
+                        message: format!(
+                            "A revisão FOI aplicada, mas o resultado não pôde ser gravado em {}: {error}. O resultado completo está na saída padrão. Pode ter ficado um arquivo incompleto nesse caminho; apague-o antes de reutilizar o nome. Repetir o comando só devolve o resultado gravado.",
+                            out.path
+                        ),
+                    }
+                    .into());
+                }
+            }
+            if !result.refused.is_empty() {
+                return Err(Refusal {
+                    motivo: "mudancas_recusadas",
+                    exit_code: EXIT_SOME_REFUSED,
+                    message: format!(
+                        "{} de {} mudanças {} recusadas (a lista refused do resultado diz por quê); {}",
+                        result.refused.len(),
+                        result.refused.len() + result.applied.len() + result.unchanged.len(),
+                        if result.dry_run { "seriam" } else { "foram" },
+                        if result.dry_run {
+                            "a simulação não gravou nada."
+                        } else {
+                            "as outras foram aplicadas, cada uma sozinha."
+                        }
+                    ),
+                }
+                .into());
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(out) = &mut output {
+                out.write_error(&error);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// `ponteproj.exe --revise-plan ...` (the arguments after the command).
+pub fn run_cli(args: &[String]) -> Result<()> {
+    let options = parse_cli(args)?;
+    let resolution = crate::paths::resolution()?;
+    crate::paths::ensure_openable(&resolution.data_dir)?;
+    execute(
+        &options,
+        &Place {
+            data_dir: &resolution.data_dir,
+            home: resolution.home.as_deref(),
+            notice: resolution.notice.as_deref(),
+        },
+        &mut std::io::stdout(),
+    )
 }

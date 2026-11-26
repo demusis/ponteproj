@@ -105,6 +105,12 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("--import-plan") => ponteproj::plan_import::run_cli(&args[1..]),
+        // Changes what exists (each change alone, by identity); takes the
+        // lock of the plans, works with the window open.
+        Some("--revise-plan") => {
+            tell_pointer_notice();
+            ponteproj::plan_revision::run_cli(&args[1..])
+        }
         // Read only: never writes to the library, works with the window open.
         Some("--export-state") => {
             tell_pointer_notice();
@@ -268,7 +274,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("--help") => {
-            println!("PonteProj\n  sem argumentos: abrir aplicativo\n  --open-document ID\n  --templates (abre na área Modelos)\n  --import-json ARQUIVO\n  --import-plan ARQUIVO.json [--dry-run] [--saida ARQUIVO.json]\n  --export-state [--pedido UUID | --documento NUMERO | --projeto NOME | --busca TERMO] [--com-texto] --saida ARQUIVO.json (só lê o acervo)\n  --sync --saida ARQUIVO.json (pasta compartilhada com a senha guardada; recusado com o Ponte aberto)\n  --import-templates ARQUIVO.json [--publicar]\n  --export-templates ARQUIVO.json [--com-exemplos]\n  --list [BUSCA]\n  --serve [ENDEREÇO:PORTA]\n  --guide [ARQUIVO.html]\n  --restaurar-copia ARQUIVO.sqlite3 (monta um acervo de recuperação a partir da cópia e o abre, sem mexer no acervo em uso)\n  --copia-antes-de-atualizar [PASTA] [--rotulo TEXTO] [--resultado ARQUIVO]\n  --native-host\n\nAcervo: perfil local do Windows (ou o acervo escolhido em Ajustes ▸ Cópia de segurança ▸ Acervos deste computador); PONTEPROJ_DATA_DIR pode definir outra pasta.");
+            println!("PonteProj\n  sem argumentos: abrir aplicativo\n  --open-document ID\n  --templates (abre na área Modelos)\n  --import-json ARQUIVO\n  --import-plan ARQUIVO.json [--dry-run] [--saida ARQUIVO.json]\n  --revise-plan ARQUIVO.json [--dry-run] [--saida ARQUIVO.json] (edita registro manual e tarefas que já existem, pela identidade lida no --export-state)\n  --export-state [--pedido UUID | --documento NUMERO | --projeto NOME | --busca TERMO] [--com-texto] --saida ARQUIVO.json (só lê o acervo)\n  --sync --saida ARQUIVO.json (pasta compartilhada com a senha guardada; recusado com o Ponte aberto)\n  --import-templates ARQUIVO.json [--publicar]\n  --export-templates ARQUIVO.json [--com-exemplos]\n  --list [BUSCA]\n  --serve [ENDEREÇO:PORTA]\n  --guide [ARQUIVO.html]\n  --restaurar-copia ARQUIVO.sqlite3 (monta um acervo de recuperação a partir da cópia e o abre, sem mexer no acervo em uso)\n  --copia-antes-de-atualizar [PASTA] [--rotulo TEXTO] [--resultado ARQUIVO]\n  --native-host\n\nAcervo: perfil local do Windows (ou o acervo escolhido em Ajustes ▸ Cópia de segurança ▸ Acervos deste computador); PONTEPROJ_DATA_DIR pode definir outra pasta.");
             Ok(())
         }
         Some(_) => bail!("Argumento desconhecido. Use --help."),

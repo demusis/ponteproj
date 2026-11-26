@@ -312,6 +312,8 @@ struct RecordKey {
 struct Reader<'a> {
     store: &'a Store,
     with_text: bool,
+    /// A document is answered with its tasks (not for [`document_now`]).
+    with_tasks: bool,
     /// Every task row number with its uid (for parents and dependencies).
     uids: HashMap<i64, String>,
     /// How many rows hold each uid.
@@ -357,6 +359,7 @@ impl<'a> Reader<'a> {
         Ok(Self {
             store,
             with_text: options.with_text,
+            with_tasks: true,
             uids: rows.into_iter().collect(),
             uid_rows,
             trashed_tasks,
@@ -612,12 +615,15 @@ impl<'a> Reader<'a> {
             }
         };
         let key = self.record_key(id)?;
-        let tasks: Vec<Value> = self
-            .task_rows("document_id=?1", &[&id])?
-            .iter()
-            .filter(|row| project.is_none_or(|p| row.task.project_uid == p))
-            .map(|row| self.task(row))
-            .collect::<Result<_>>()?;
+        let tasks: Vec<Value> = if self.with_tasks {
+            self.task_rows("document_id=?1", &[&id])?
+                .iter()
+                .filter(|row| project.is_none_or(|p| row.task.project_uid == p))
+                .map(|row| self.task(row))
+                .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
         let meta = |key: &str| capture.metadata.get(key).cloned().unwrap_or_default();
         let manual = capture.is_manual();
         let mut out = json!({
@@ -717,6 +723,31 @@ impl<'a> Reader<'a> {
                 many.iter().map(|p| p.uid.as_str()).collect::<Vec<_>>().join(", ")
             ),
         }
+    }
+}
+
+/// What `--export-state` answers now for the task of row `id` (its
+/// `version`, `content_sha256`, `state`, `uid_repeated`...), by the same
+/// code; `None` when the row is not there or cannot be read. For
+/// `--revise-plan`, which compares what it read with what is saved now.
+pub(crate) fn task_now(store: &Store, id: i64) -> Result<Option<Value>> {
+    let reader = Reader::new(store, &everything())?;
+    let rows = reader.task_rows("id=?1", &[&id])?;
+    rows.first().map(|row| reader.task(row)).transpose()
+}
+
+/// The same for the record of row `id`, without its tasks.
+pub(crate) fn document_now(store: &Store, id: i64) -> Result<Option<Value>> {
+    let mut reader = Reader::new(store, &everything())?;
+    reader.with_tasks = false;
+    reader.document(id, None)
+}
+
+fn everything() -> CliOptions {
+    CliOptions {
+        filter: Filter::All,
+        with_text: false,
+        output: String::new(),
     }
 }
 

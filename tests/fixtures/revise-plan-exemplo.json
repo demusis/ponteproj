@@ -1,0 +1,28 @@
+{
+  "request_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+  "changes": {
+    "document": {
+      "reference": "pedido:47f3f62f-404c-4931-ae04-bc7eb1108c07",
+      "version": 2,
+      "content_sha256": "5d0f2a4c8e1b3d7f9a6c2e4b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f",
+      "text": "Verificar os dados recebidos e responder até 05/12/2026. A orientação mudou com o despacho interno de 25/11/2026."
+    },
+    "tasks": [
+      {
+        "uid": "868aa6ad-9a07-87e4-8481-d083ff183efd",
+        "version": 1,
+        "content_sha256": "8c1e3a5f7b9d2c4e6a8f0b1d3c5e7a9b2d4f6c8e0a1b3d5f7c9e2a4b6d8f0c1e",
+        "set": {"notes": "Conferir também o despacho interno.", "due_date": "2026-12-05"}
+      },
+      {
+        "uid": "aba1dcec-8b20-8742-852e-455c8e710261",
+        "version": 1,
+        "content_sha256": "2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d",
+        "status": "concluida"
+      }
+    ]
+  },
+  "tasks": [
+    {"title": "Ler o despacho interno", "action": "tomar ciencia", "priority": "alta", "due_date": "2026-12-01"}
+  ]
+}

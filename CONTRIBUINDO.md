@@ -129,8 +129,9 @@ Uma linha por módulo de `src/`, a partir do comentário de abertura de cada arq
 | `windows_ui.rs` | Seletor de arquivos e verificação do registro do host (Win32) |
 | `single_instance.rs` | Uma janela por acervo: o segundo início entrega o pedido à janela aberta; toda janela marca presença (`janelas.lock`) e `--sync` segura o lugar das janelas enquanto roda |
 | `state_export.rs` | `--export-state`: registros e tarefas com identidade, versão e resumo do conteúdo, só leitura |
+| `plan_revision.rs` | `--revise-plan`: muda o que existe (registro manual e tarefas), pela identidade, cada mudança conferida e gravada sozinha pela função da tela, com recibo |
 | `cli_sync.rs` | `--sync`: a troca com a pasta compartilhada sem a janela |
-| `cli_output.rs` | O arquivo `--saida` de `--export-state` e `--sync`: novo e só da conta que executa |
+| `cli_output.rs` | O arquivo `--saida` de `--export-state`, `--sync` e `--revise-plan`: novo e só da conta que executa |
 | `content_digest.rs` | Conteúdo comparável (o de `edit_check`, entre processos) de registro e tarefa e o SHA-256 dele |
 | `help_ui.rs` | O ícone ⓘ de ajuda |
 | `theme.rs` | Cores, fontes, tamanhos, espaçamentos e ícones, num lugar só |
@@ -271,6 +272,7 @@ ponteproj.exe --import-json .\tests\fixtures\capture.json   # importa uma captur
 ponteproj.exe --list "treinamento"             # lista documentos (JSON) que casam com o termo
 ponteproj.exe --import-plan plano.json         # cria um registro (ou nenhum), projetos, categorias e tarefas a partir de um JSON (--dry-run simula; --saida ARQ grava o resultado)
 ponteproj.exe --export-state --pedido UUID --saida estado.json   # registros e tarefas com identidade, versão e resumo do conteúdo (só lê o acervo)
+ponteproj.exe --revise-plan revisao.json      # corrige registro manual e tarefas que já existem, pela identidade e com a versão lida no --export-state (--dry-run simula; --saida ARQ grava o resultado)
 ponteproj.exe --sync --saida sincronizacao.json   # troca com a pasta compartilhada sem a janela (senha guardada; recusado com o Ponte aberto)
 ponteproj.exe --import-templates modelos.json  # traz instruções, modelos (rascunho; --publicar publica) e exemplos (sempre "não conferido")
 ponteproj.exe --export-templates modelos.json  # grava modelos e instruções num JSON versionado (--com-exemplos inclui os exemplos)
@@ -390,6 +392,60 @@ Só leitura: abre o acervo com uma conexão SQLite somente leitura (`Store::open
 **Registro ainda não sincronizado.** `provisional: true` marca um registro cuja criação ainda espera na fila deste computador. O número dele é provisório, e a tarefa de triagem que o Ponte cria sozinha com ele é criada de novo onde a criação é reaplicada, com outro `uid`: ela vem com `uid_provisional: true`. As tarefas de um plano mantêm o `uid` (ele deriva do `request_id`). Com algum registro assim, `aviso_provisorio` pede para rodar `--sync` e exportar de novo antes de usar esses valores.
 
 **Resumo do conteúdo.** `version` é a versão do item (`item_versions`). `content_sha256` é o SHA-256 do **conteúdo comparável** (`src/content_digest.rs`, ao lado de `edit_check`), sobre uma lista explícita de campos com versão (`digest_version`; um campo novo da tarefa só entra mudando a lista e a versão juntas, e um teste fixa os campos de `Task`). O do registro são o tipo, o título, a origem, a data e o texto (o que o formulário edita; número, momento da captura e quem registrou ficam de fora). O da tarefa são os campos exportados acima menos os carimbos, com a hora de conclusão só enquanto a tarefa não está concluída (como `same_task_read`), o registro pela `reference` e a tarefa-mãe e as dependências pelo `uid`: nunca um número local nem o `ident`. Assim o resumo é o mesmo nos aparelhos, antes e depois de qualquer troca (inclusive no formato 8 e na passagem ao 9), e uma versão maior com o mesmo `content_sha256` é só a versão que andou (uma reaplicação, uma cascata); outro resumo é uma mudança depois da leitura. Quando uma dessas referências não pode ser nomeada (registro manual sem nenhum `request_id`, de antes dos pedidos; dependência sem `uid`), `content_sha256` da tarefa sai `null`. `uid_repeated` marca um `uid` que está em mais de uma linha. `project` traz o projeto (`uid`, `name`, `status`, `version`) quando o filtro é `--projeto`.
+
+### Revisar o que foi postado (`--revise-plan`)
+
+```powershell
+ponteproj.exe --revise-plan revisao.json [--dry-run] [--saida resultado.json]
+```
+
+Corrige o que já existe no acervo: o título, o texto, a origem e a data de um registro manual, os campos das tarefas, a conclusão e a reabertura; manda registro ou tarefa para a Lixeira; e cria tarefas novas no registro, como o `--import-plan` cria. O `--import-plan` continua só criando. O exemplo é `tests/fixtures/revise-plan-exemplo.json`, sobre o registro de `import-plan-exemplo.json`; os valores de `version` e `content_sha256` dele são ilustrativos: use os que o seu `--export-state` der.
+
+O caminho é sempre: `--export-state` (lê cada item com a versão e o `content_sha256`), a revisão montada com esses valores, `--revise-plan --dry-run`, a cópia de segurança e `--revise-plan`.
+
+**Arquivo.** As regras do `--import-plan`: UTF-8 (ou UTF-16 com BOM), campos desconhecidos recusados, datas `AAAA-MM-DD`, mensagens com o campo e a posição (`changes.tasks[1]` é a primeira mudança de tarefa e `tasks[1]` a primeira tarefa nova).
+
+- `request_id` (obrigatório): um UUID **novo**, próprio desta revisão (nunca o do plano que criou o registro).
+- `changes` (obrigatório):
+  - `document`: o registro, pela `reference` que o `--export-state` deu (`pedido:<request_id da criação>` para um registro manual; o número de um registro manual muda na sincronização e não serve), com a `version` e o `content_sha256` lidos; e, opcionais, o que muda: `title`, `text`, `origin` e `date` (`""` tira a data). Campo ausente não é tocado; o tipo do registro não muda.
+  - `trash_document: true`: manda o registro para a Lixeira (restaurável; nunca exclusão definitiva). Exige `changes.document` sem `title`, `text`, `origin` e `date`, e nenhuma tarefa nova.
+  - `tasks` (até 100): cada mudança tem o `uid`, a `version` e o `content_sha256` lidos, e uma destas: `set` (só os campos informados: `title`, `action`, `notes`, `due_date`, `priority`, `assignee`, `checklist` — trocada inteira —, `scheduled_start` e `scheduled_end` — juntos —, `estimate_minutes`, `categories` — trocadas inteiras, por nome ou uid — e `project` — nome ou uid, ou `""` para tirar a tarefa do projeto); `status` (`concluida` conclui, como a caixa da lista; `pendente` reabre uma tarefa concluída), que pode vir junto com `set`; ou `trash: true` (Lixeira, sozinho). A mesma tarefa aparece uma vez só.
+- `tasks` (opcional, até 100): tarefas novas, no formato do `--import-plan`, no registro de `changes.document`. Elas são criadas pelo próprio `--import-plan`, sob o `request_id` da revisão: o `uid` de cada uma deriva dele, e `--export-state --pedido <request_id da revisão>` as acha.
+
+**Cada mudança sozinha.** Cada mudança é conferida e gravada sozinha, pela função da tela correspondente: o formulário do registro manual (`update_manual_document_expecting`, que deixa o texto anterior em **Mais ▸ Versões**), o formulário da tarefa (`save_task_checked` sobre a versão conferida; `save_task_clearing_project` quando `project` é `""`), a caixa de concluir da lista (`complete_task` e `reopen_task`, para `status` sozinho) e a Lixeira (`trash_item`). Com `set` e `status` juntos, é uma só gravação do formulário da tarefa, com a situação trocada como a lista a troca. Por isso, na pasta compartilhada cada mudança é uma alteração da fila (gravada junto com o efeito), num computador conectado ela vai ao principal, e as provas de identidade da F3 são as de uma gravação feita na tela. Antes de gravar, o conteúdo salvo agora (o `content_sha256` que o `--export-state` daria, calculado pelo mesmo código) é comparado com o lido, com a regra das telas (`edit_check`):
+
+- igual: a mudança entra, mesmo que a versão tenha andado (só carimbos mudaram), e é gravada sobre a versão de agora;
+- diferente: a mudança é recusada com "alterado depois da leitura; leia de novo" (`motivo: alterado_depois_da_leitura`), e só ela;
+- o item já está como a mudança pede: nada é gravado (`unchanged`, `ja_estava_assim`), qualquer que seja a leitura.
+
+Também são recusadas sozinhas: tarefa cujo `uid` está em duas linhas (`uid_repetido`, como a F3.2 recusa nas telas), item não encontrado (`nao_encontrado`) ou na Lixeira (`na_lixeira`), documento do SIGADOC, e-mail importado ou conversa importada (`nao_manual`), referência que leva a dois registros (`referencia_ambigua`), registro manual nomeado pelo número (`referencia_por_numero`), `status: pendente` numa tarefa que não está concluída (`situacao`) e a recusa da própria gravação (`recusado_pelo_acervo`, com a mensagem da tela, como "Conclua as tarefas anteriores antes de concluir esta."). A ordem é: o registro, as tarefas na ordem do arquivo, a Lixeira do registro (depois das tarefas dele) e as tarefas novas.
+
+Nada é gravado, nem o recibo, quando o arquivo tem um problema que quem o escreveu pode corrigir: a forma, um valor, um nome de categoria ou de projeto desconhecido, ambíguo ou arquivado (`changes.tasks[2].set.categories[1]`), tarefas novas que o `--import-plan` recusaria.
+
+**Saída** (JSON numa linha, na saída padrão e em `--saida`):
+
+```json
+{"ok":true,"request_id":"9a8b7c6d-…","dry_run":false,"repeated":false,"ids_provisional":false,"content_in_clear":true,"aviso":"…",
+ "document":{"reference":"pedido:47f3f62f-…","number":"EMAIL-2026/0001","title":"Solicitação de informações","state":"present","manual":true},
+ "applied":[{"path":"changes.document","target":"document","reference":"pedido:47f3f62f-…","uid":null,"title":"Solicitação de informações","operation":"edit",
+             "version_read":2,"version_now":2,"version_after":3,"diff":["text: \"Verificar os dados…\" → \"Verificar os dados…\""],"motivo":null,"reason":null}],
+ "unchanged":[],
+ "refused":[{"path":"changes.tasks[2]","target":"task","reference":null,"uid":"aba1dcec-…","title":"Preparar resposta","operation":"status",
+             "version_read":1,"version_now":2,"version_after":null,"diff":["status: \"pendente\" → \"concluida\""],
+             "motivo":"alterado_depois_da_leitura","reason":"alterado depois da leitura; leia de novo. …"}],
+ "new_tasks":{"…":"a saída do --import-plan para as tarefas novas"}}
+```
+
+`operation`: `edit`, `status`, `trash` ou `create` (as tarefas novas, `path: "tasks"`). `diff` diz, campo a campo, o que muda de quê para quê, com o nome do campo do arquivo; de um texto longo mostra o trecho onde a diferença começa e os tamanhos. `version_read` é a do arquivo; `version_now`, a do item quando a mudança foi conferida; `version_after`, a depois da gravação. `--dry-run` dá o mesmo relatório (o que seria aplicado vem em `applied`, com a diferença) e não grava nada, nem o recibo; não pega a trava nem migra o acervo. O resultado traz conteúdo do acervo em claro (títulos e trechos do que muda): o `--saida` é criado como no `--export-state` (arquivo novo, antes de tocar o acervo, fora das pastas do Ponte, só para a conta que executa); recusa: `{"ok":false,"motivo":"…","erro":"…"}`.
+
+**Recibo.** A tabela local `plan_revision_log` (fora do que é sincronizado; o progresso e o resultado ficam selados, como o resto do acervo) é reservada antes da primeira gravação, com o `request_id` único e um resumo da revisão normalizada. Ela marca cada mudança antes de gravá-la e guarda o que a mudança deu. A mesma revisão de novo devolve o resultado gravado (`repeated: true`) e não aplica nada, mesmo que os itens tenham mudado depois; uma revisão interrompida continua de onde parou (uma mudança iniciada e não marcada é conferida de novo: se o item já está como ela pede, conta como aplicada pela execução anterior); o mesmo `request_id` com outro conteúdo é recusado. O `request_id` de um `--import-plan` é recusado pela revisão, e o de uma revisão pelo `--import-plan`. A revisão usa a trava do `--import-plan` (`importacao-plano.lock`): uma importação e uma revisão nunca rodam juntas neste computador. Funciona com a janela aberta. Num outro computador, que não tem o recibo, uma revisão que já chegou pela sincronização responde `unchanged` para o que já está como ela pede.
+
+| Código | `--revise-plan` |
+|---|---|
+| 0 | Todas as mudanças aplicadas ou já como pedido (ou, na simulação, que seriam); também a repetição de uma revisão sem recusas |
+| 1 | Falha: nada novo aplicado por esta execução, salvo a parte de uma revisão que parou no meio (arquivo inválido, nome a corrigir, `request_id` já usado, acervo ausente ou ocupado — repetir continua de onde parou —, outra importação ou revisão em andamento, `--saida` inválida) |
+| 3 | A revisão foi aplicada, mas o resultado não pôde ser gravado em `--saida` (o JSON está na saída padrão) |
+| 8 | O relatório tem mudanças recusadas (`refused`); as outras foram aplicadas (ou seriam, na simulação). O relatório inteiro foi gravado, e a saída de erro diz quantas |
 
 ### Sincronizar por comando (`--sync`)
 

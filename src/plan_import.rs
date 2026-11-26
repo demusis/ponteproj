@@ -41,7 +41,7 @@ use std::path::Path;
 
 /// Most tasks one plan may create.
 pub const MAX_TASKS: usize = 100;
-const PRIORITIES: [&str; 4] = ["baixa", "normal", "alta", "urgente"];
+pub(crate) const PRIORITIES: [&str; 4] = ["baixa", "normal", "alta", "urgente"];
 
 // ---------------------------------------------------------------------------
 // The file
@@ -275,7 +275,7 @@ fn without_position(message: &str) -> &str {
         .rsplit_once(" at line ")
         .map_or(message, |(head, _)| head)
 }
-fn syntax_message(error: &serde_json::Error) -> String {
+pub(crate) fn syntax_message(error: &serde_json::Error) -> String {
     let raw = error.to_string();
     let head = without_position(&raw);
     let said = if head.contains("EOF while parsing") {
@@ -317,7 +317,7 @@ fn syntax_message(error: &serde_json::Error) -> String {
 }
 /// The typed deserializer's own complaint, in Portuguese, when the walk over
 /// the plan found nothing more specific.
-fn serde_message(raw: &str) -> String {
+pub(crate) fn serde_message(raw: &str) -> String {
     let head = without_position(raw);
     let quoted = |prefix: &str| {
         head.strip_prefix(prefix)
@@ -345,7 +345,7 @@ fn json_kind(value: &Value) -> &'static str {
         Value::Object(_) => "objeto",
     }
 }
-fn unknown_field(
+pub(crate) fn unknown_field(
     object: &serde_json::Map<String, Value>,
     allowed: &[&str],
     path: &str,
@@ -360,13 +360,17 @@ fn unknown_field(
         )
         })
 }
-fn wrong_type(path: &str, expected: &str, found: &Value) -> String {
+pub(crate) fn wrong_type(path: &str, expected: &str, found: &Value) -> String {
     format!(
         "{path}: esperava {expected}, mas encontrei {}",
         json_kind(found)
     )
 }
-fn texts(object: &serde_json::Map<String, Value>, keys: &[&str], path: &str) -> Option<String> {
+pub(crate) fn texts(
+    object: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    path: &str,
+) -> Option<String> {
     keys.iter().find_map(|key| {
         object
             .get(*key)
@@ -374,7 +378,11 @@ fn texts(object: &serde_json::Map<String, Value>, keys: &[&str], path: &str) -> 
             .map(|value| wrong_type(&format!("{path}.{key}"), "um texto entre aspas", value))
     })
 }
-fn text_list(object: &serde_json::Map<String, Value>, key: &str, path: &str) -> Option<String> {
+pub(crate) fn text_list(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Option<String> {
     let value = object.get(key)?;
     let Some(items) = value.as_array() else {
         return Some(wrong_type(
@@ -396,7 +404,7 @@ fn text_list(object: &serde_json::Map<String, Value>, key: &str, path: &str) -> 
 
 /// The first thing wrong with the SHAPE of the plan (unknown or missing
 /// fields, wrong types), with the JSON path.
-fn shape_problem(root: &Value) -> Option<String> {
+pub(crate) fn shape_problem(root: &Value) -> Option<String> {
     let Some(plan) = root.as_object() else {
         return Some("o arquivo deve conter um objeto JSON ({ ... }) com request_id, document (ou document_number, ou without_document) e tasks".into());
     };
@@ -580,11 +588,11 @@ pub(crate) fn uid(request: &str, index: usize) -> String {
 fn new_entry_uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
-fn iso_date(value: &str) -> bool {
+pub(crate) fn iso_date(value: &str) -> bool {
     chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .is_ok_and(|d| d.format("%Y-%m-%d").to_string() == value)
 }
-fn iso_datetime(value: &str) -> Option<chrono::NaiveDateTime> {
+pub(crate) fn iso_datetime(value: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M")
         .ok()
         .filter(|d| d.format("%Y-%m-%dT%H:%M").to_string() == value)
@@ -593,7 +601,7 @@ fn iso_datetime(value: &str) -> Option<chrono::NaiveDateTime> {
 fn normalised_number(number: &str) -> String {
     number.split_whitespace().collect::<String>().to_uppercase()
 }
-fn is_clean(value: &str) -> bool {
+pub(crate) fn is_clean(value: &str) -> bool {
     !value.chars().any(char::is_control)
 }
 
@@ -1239,7 +1247,7 @@ struct RecordedEntry {
 }
 /// Where a project or a category of the plan stands.
 #[derive(Clone)]
-struct EntryState {
+pub(crate) struct EntryState {
     /// `None` while the item is still to be created and its uid not drawn
     /// yet (a dry run, or a first run before the receipt holds it).
     uid: Option<String>,
@@ -1257,10 +1265,10 @@ struct EntryState {
     created: bool,
     state: ItemState,
 }
-struct DocRow {
-    id: i64,
-    trashed: bool,
-    capture: Capture,
+pub(crate) struct DocRow {
+    pub(crate) id: i64,
+    pub(crate) trashed: bool,
+    pub(crate) capture: Capture,
 }
 struct TaskRow {
     id: i64,
@@ -1270,7 +1278,7 @@ struct TaskRow {
     document_id: Option<i64>,
 }
 /// A name or uid of a category or project resolved against the library.
-struct Entry {
+pub(crate) struct Entry {
     uid: String,
     name: String,
     archived: bool,
@@ -1401,6 +1409,10 @@ impl Store {
             )
             .optional()?)
     }
+    /// Whether this computer holds a receipt of a plan with this request id.
+    pub(crate) fn plan_receipt_exists(&self, request: &str) -> Result<bool> {
+        Ok(self.plan_run(request)?.is_some())
+    }
     fn plan_log_has_entries(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_import_log') WHERE name='entries')",
@@ -1484,7 +1496,7 @@ impl Store {
 
     // ---- reading the library -------------------------------------------------
 
-    fn doc_row(&self, id: i64) -> Result<Option<DocRow>> {
+    pub(crate) fn doc_row(&self, id: i64) -> Result<Option<DocRow>> {
         let blob: Option<Vec<u8>> = self
             .conn
             .query_row(
@@ -1530,7 +1542,7 @@ impl Store {
     }
     /// The document a request created, through `requests` (which travels in
     /// the snapshots, unlike the local id).
-    fn document_of_request(&self, request: &str) -> Result<Option<i64>> {
+    pub(crate) fn document_of_request(&self, request: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
             .query_row(
@@ -1813,7 +1825,7 @@ impl Store {
         Ok(out)
     }
 
-    fn library_projects(&self) -> Result<Vec<Entry>> {
+    pub(crate) fn library_projects(&self) -> Result<Vec<Entry>> {
         Ok(self
             .list_projects()?
             .into_iter()
@@ -1824,7 +1836,7 @@ impl Store {
             })
             .collect())
     }
-    fn library_categories(&self) -> Result<Vec<Entry>> {
+    pub(crate) fn library_categories(&self) -> Result<Vec<Entry>> {
         Ok(self
             .list_categories()?
             .into_iter()
@@ -1839,7 +1851,7 @@ impl Store {
     /// Categories (or projects) by name, accents and case ignored; a uid is
     /// always accepted (archived or not), a name only for the ones not
     /// archived.
-    fn resolve_entry(
+    pub(crate) fn resolve_entry(
         value: &str,
         section: &[EntryState],
         entries: &[Entry],
@@ -1909,7 +1921,7 @@ impl Store {
             ))),
         }
     }
-    fn resolve_all(
+    pub(crate) fn resolve_all(
         values: &[String],
         section: &[EntryState],
         entries: &[Entry],
@@ -2444,6 +2456,31 @@ impl Store {
     /// a whole is never one transaction.
     pub fn import_plan(&mut self, plan: &Plan, dry_run: bool) -> Result<PlanResult> {
         let checked = check_plan(plan)?;
+        // The request id of a revision (`--revise-plan`) is never a plan's.
+        ensure!(
+            !self.revision_uses(&checked.request)?,
+            crate::plan_revision::USED_BY_REVISION
+        );
+        self.import_checked(plan, checked, dry_run)
+    }
+
+    /// The new tasks of a revision (`--revise-plan`): a plan on the record
+    /// of the revision, under its request id, run as any other.
+    pub(crate) fn import_plan_of_revision(
+        &mut self,
+        plan: &Plan,
+        dry_run: bool,
+    ) -> Result<PlanResult> {
+        let checked = check_plan(plan)?;
+        self.import_checked(plan, checked, dry_run)
+    }
+
+    fn import_checked(
+        &mut self,
+        plan: &Plan,
+        checked: Checked,
+        dry_run: bool,
+    ) -> Result<PlanResult> {
         let run = self.plan_run(&checked.request)?;
         if let Some(run) = &run {
             ensure!(run.digest == checked.digest, CHANGED_PLAN);
@@ -2829,7 +2866,7 @@ fn friendly(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn read_limited(file: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_limited(file: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(file)
         .with_context(|| format!("Não foi possível abrir o arquivo do plano: {file}"))?
@@ -2927,7 +2964,7 @@ fn create_output(path: &str) -> Result<std::fs::File> {
 /// however it ends. A second import cannot take it and stops at once, so two
 /// runs never interleave and a receipt left "started" is always a run that
 /// ended.
-fn lock_import(db: &Path) -> Result<std::fs::File> {
+pub(crate) fn lock_import(db: &Path) -> Result<std::fs::File> {
     let folder = db
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2947,7 +2984,7 @@ fn lock_import(db: &Path) -> Result<std::fs::File> {
 /// A dry run must not change the library: it refuses a library that the
 /// opening would have to migrate (the window does that), and one that does
 /// not exist yet.
-fn check_readable_as_is(db: &Path) -> Result<()> {
+pub(crate) fn check_readable_as_is(db: &Path) -> Result<()> {
     ensure!(
         db.exists(),
         "Ainda não há acervo neste computador (abra o Ponte uma vez); sem ele, --dry-run não tem o que consultar."
