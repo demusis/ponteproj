@@ -31,10 +31,14 @@
 //!   are checked again and written in one transaction of the library
 //!   ([`Store::in_one_transaction`]), from what is read inside it.
 //! - A computer connected to a main one synchronises before it checks (a
-//!   real run). The main computer checks again the version of a task, not
-//!   the record nor the Lixeira (their changes carry no version, and their
-//!   format does not change): that is the guarantee of the record form on
-//!   such a computer, and the answer says so (`avisos`).
+//!   real run, after the file and the names were checked), in the place of
+//!   the windows as `--sync` does. The main computer checks again the
+//!   version of a task, not the record nor the Lixeira (their changes carry
+//!   no version, and their format does not change): without that
+//!   synchronisation (the main computer out of reach, a window open) they
+//!   are held back (`sem_sincronia`, pending in the receipt), and with it
+//!   the guarantee is the record form's on such a computer; the answer
+//!   says so (`avisos`).
 //! - Nothing is written for a file with a problem the author can fix (its
 //!   shape, its values, a category or project it names wrongly, new tasks
 //!   the import would refuse) nor for a dry run, which gives the same
@@ -945,7 +949,8 @@ pub struct ChangeOutcome {
     /// `alterado_depois_da_leitura`, `uid_repetido`, `nao_encontrado`,
     /// `na_lixeira`, `nao_manual`, `referencia_ambigua`,
     /// `referencia_por_numero`, `situacao`, `recusado_pelo_acervo`,
-    /// `ja_estava_assim`.
+    /// `sem_resumo`, `sem_sincronia` (pending: the same command checks it
+    /// again), `ja_estava_assim`.
     pub motivo: Option<String>,
     /// The same in words.
     pub reason: Option<String>,
@@ -1029,10 +1034,21 @@ const CHANGED_REVISION: &str = "request_id: este identificador já foi usado por
 const USED_BY_IMPORT: &str = "request_id: este identificador já foi usado por um --import-plan neste computador. Cada revisão tem o seu próprio request_id, novo; o do plano que criou o registro não serve. Nada foi gravado.";
 /// What the answer says in a shared folder.
 const FOLDER_NOTICE: &str = "Pasta compartilhada: o que foi aplicado está gravado neste computador e na fila; os outros aparelhos (e o celular) o recebem na próxima sincronização. A revisão confere o que este computador tem: rode --sync (ou Sincronizar na janela) antes do --export-state e antes do --revise-plan. Uma mudança feita em outro aparelho que ainda não chegou aqui não é vista, e na troca seguinte pode aparecer como conflito no Ponte.";
-/// What the answer says on a computer connected to a main one.
-const CLIENT_NOTICE: &str = "Computador conectado ao principal: as mudanças foram enviadas a ele. As mudanças de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
+/// What the answer says on a computer connected to a main one, when what
+/// was applied went to it.
+const CLIENT_SENT: &str = "Computador conectado ao principal: as mudanças aplicadas foram enviadas a ele, depois de uma sincronização. As de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
+/// ... when it waits in the queue here.
+const CLIENT_QUEUED: &str = "Computador conectado ao principal: as mudanças aplicadas ficaram na fila deste computador e serão enviadas quando o principal responder (na próxima sincronização). As de tarefa (set, status) são conferidas de novo pelo computador principal quando chegarem lá, pela versão: uma que encontrar a tarefa mudada vira um cartão de conflito no Ponte.";
 /// ... and in a dry run there.
-const CLIENT_DRY_RUN: &str = "Simulação: conferida com a cópia deste computador, sem sincronizar com o computador principal (a simulação não grava nada); a execução real sincroniza antes de conferir.";
+const CLIENT_DRY_RUN: &str = "Simulação: conferida com a cópia deste computador, sem sincronizar com o computador principal (a simulação não grava nada; ela só pergunta se ele responde); a execução real sincroniza antes de conferir.";
+/// Why a connected revision did not synchronise, with a window open.
+const WINDOW_OPEN_WHY: &str = "o Ponte está aberto neste computador, e a revisão não sincroniza com o computador principal ao lado de uma janela aberta (a janela troca com ele sozinha, e duas trocas não correm juntas, como no --sync)";
+/// ... with another command holding the library.
+const COMMAND_RUNNING_WHY: &str = "outra sincronização por linha de comando está em andamento neste computador, e a revisão não sincronizou com o computador principal";
+/// What a change held back for the synchronisation says after why.
+const NOT_SYNCED: &str = "Sem sincronizar antes, a revisão não sabe se o item mudou no computador principal, e a edição do registro e a Lixeira não levam versão que ele confira: esta mudança não foi aplicada. Ela fica pendente no recibo: sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando, que a confere de novo; as mudanças de tarefa (set, status) seguiram, porque o computador principal as confere pela versão.";
+/// The same, said once in the notices.
+const HELD_BACK: &str = "nada foi aplicado nelas. Sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando: elas são conferidas de novo; o resto do recibo fica como está.";
 /// The refusal of an item whose content has no stable digest.
 const NO_DIGEST: &str = "este item não tem resumo estável de conteúdo: o --export-state dá content_sha256 nulo para ele (o registro dele não tem identidade estável, ou uma dependência ou a tarefa-mãe não tem uid), e a revisão não tem como conferir que ele não mudou depois da leitura. Nada foi gravado nesta mudança; edite-o no Ponte.";
 /// The same when the reading had no digest and the item has one now.
@@ -1236,6 +1252,29 @@ struct Reading {
 enum Evaluation {
     Apply(Box<Action>, ChangeOutcome),
     Settled(Verdict, ChangeOutcome),
+    /// Refused for now, not settled: the revision could not synchronise
+    /// with the main computer first (`sem_sincronia`); the same command
+    /// checks it again later.
+    Held(ChangeOutcome),
+}
+impl Action {
+    /// A write the main computer does not check again (no version goes
+    /// with it): the record and the Lixeira.
+    fn unchecked_there(&self) -> bool {
+        !matches!(self, Action::SaveTask { .. })
+    }
+}
+/// The synchronisation with the main computer before the checks.
+#[derive(Debug, PartialEq, Eq)]
+enum SyncState {
+    /// Not a computer connected to a main one.
+    NotConnected,
+    /// Synchronised (a real run).
+    Synced,
+    /// The main computer answers (a dry run, which does not synchronise).
+    Answered,
+    /// No synchronisation: why, in words.
+    Unavailable(String),
 }
 /// What a write left.
 #[derive(Default)]
@@ -1488,20 +1527,16 @@ impl Store {
         } else if self.plan_receipt_exists(&checked.request)? {
             bail!(USED_BY_IMPORT);
         }
-        // A computer connected to a main one first brings what the main
-        // computer has (a dry run writes nothing, so it does not): the
-        // record and the Lixeira, which the main computer cannot check
-        // again, are checked against it, not against an old copy.
-        let avisos = self.team_notices(dry_run);
         // What the file names in the library, settled before anything is
-        // reserved: a revision with a name to correct leaves no trace.
+        // reserved (or brought from a main computer): a revision with a name
+        // to correct leaves no trace.
         let names = self.resolve_names(&checked)?;
-        let located = match &checked.document {
+        let mut located = match &checked.document {
             Some(document) => Some(self.locate(&document.reference)?),
             None => None,
         };
         let mut progress = run.map(|r| r.progress).unwrap_or_default();
-        let new_tasks = if checked.new_tasks {
+        let mut new_tasks = if checked.new_tasks {
             Some(self.new_tasks_target(&checked, located.as_ref(), &progress)?)
         } else {
             None
@@ -1514,6 +1549,23 @@ impl Store {
                 true,
             )?;
         }
+        // A computer connected to a main one first brings what the main
+        // computer has: the record and the Lixeira, which it cannot check
+        // again, are checked against it, never against an old copy. Without
+        // it they are held back (`sem_sincronia`).
+        let sync = self.sync_first(dry_run)?;
+        if sync == SyncState::Synced {
+            located = match &checked.document {
+                Some(document) => Some(self.locate(&document.reference)?),
+                None => None,
+            };
+            if checked.new_tasks {
+                new_tasks = Some(self.new_tasks_target(&checked, located.as_ref(), &progress)?);
+            }
+        }
+        // Changes held back for the synchronisation stay pending in the
+        // receipt: the same command checks them again later.
+        let mut held_back = false;
         if !dry_run {
             self.reserve_revision(&checked.request, &checked.digest)?;
         }
@@ -1544,7 +1596,22 @@ impl Store {
                     Evaluation::Settled(verdict, outcome)
                 }
             };
+            let evaluation = match (evaluation, &sync) {
+                (Evaluation::Apply(action, outcome), SyncState::Unavailable(why))
+                    if action.unchecked_there() =>
+                {
+                    held_back = true;
+                    let reason = format!("{why}. {NOT_SYNCED}");
+                    Evaluation::Held(outcome.because("sem_sincronia", reason))
+                }
+                (evaluation, _) => evaluation,
+            };
             let (mut verdict, mut outcome) = match evaluation {
+                Evaluation::Held(outcome) => {
+                    // Not marked: pending for the next run.
+                    settled.push((Verdict::Refused, outcome));
+                    continue;
+                }
                 Evaluation::Settled(verdict, outcome) => (verdict, outcome),
                 Evaluation::Apply(_, outcome) if dry_run => (Verdict::Applied, outcome),
                 Evaluation::Apply(action, mut outcome) => {
@@ -1628,7 +1695,7 @@ impl Store {
             unchanged: Vec::new(),
             refused: Vec::new(),
             new_tasks: new_tasks_result,
-            avisos,
+            avisos: self.team_notices(&sync, dry_run)?,
         };
         for (verdict, outcome) in settled {
             match verdict {
@@ -1637,37 +1704,84 @@ impl Store {
                 Verdict::Refused => result.refused.push(outcome),
             }
         }
-        if !dry_run {
+        if !dry_run && !held_back {
             self.finish_revision(&checked.request, &result)?;
         }
         Ok(result)
     }
 
-    /// What the answer tells of the team, after the synchronization with
-    /// the main computer that a real run on a connected computer makes
-    /// before it checks anything.
-    fn team_notices(&mut self, dry_run: bool) -> Vec<String> {
-        use crate::intranet::IntranetMode;
-        let mode = match self.load_intranet_config() {
-            Ok(cfg) => cfg.mode,
-            Err(_) => return Vec::new(),
+    /// On a computer connected to a main one, the synchronisation before
+    /// anything is checked (a dry run writes nothing: it only asks whether
+    /// the main computer answers). It takes the place of the windows, as
+    /// `--sync` does, for as long as it lasts: with a window of the library
+    /// open (which exchanges with the main computer by itself) or another
+    /// command, it does not synchronise.
+    fn sync_first(&mut self, dry_run: bool) -> Result<SyncState> {
+        use crate::single_instance::{self, CommandInfo, CommandStart};
+        if !self.connected()? {
+            return Ok(SyncState::NotConnected);
+        }
+        let data_dir = self
+            .conn
+            .path()
+            .and_then(|db| Path::new(db).parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
+        let guard = match single_instance::acquire_for_command(
+            &data_dir,
+            &CommandInfo::now(crate::cli_sync::DEADLINE),
+        ) {
+            CommandStart::Ready(guard) => guard,
+            CommandStart::WindowOpen => {
+                return Ok(SyncState::Unavailable(WINDOW_OPEN_WHY.to_owned()))
+            }
+            CommandStart::CommandRunning => {
+                return Ok(SyncState::Unavailable(COMMAND_RUNNING_WHY.to_owned()))
+            }
+            CommandStart::Unknown(error) => {
+                return Ok(SyncState::Unavailable(format!(
+                    "não foi possível confirmar que o Ponte está fechado neste computador ({error}), e a revisão não sincronizou com o computador principal"
+                )))
+            }
         };
+        let answered = if dry_run {
+            let cfg = self.load_intranet_config()?;
+            crate::intranet::ping_host_from(self, &cfg).map(|_| SyncState::Answered)
+        } else {
+            self.sync_from_host(false).map(|_| SyncState::Synced)
+        };
+        drop(guard);
+        Ok(answered.unwrap_or_else(|error| {
+            SyncState::Unavailable(format!(
+                "o computador principal não respondeu ({error:#}), e a revisão não sincronizou com ele"
+            ))
+        }))
+    }
+
+    /// What the answer tells of the team: in a shared folder, that what was
+    /// applied is queued; on a connected computer, whether the changes were
+    /// sent or wait in the queue here, and what the main computer checks.
+    fn team_notices(&self, sync: &SyncState, dry_run: bool) -> Result<Vec<String>> {
+        use crate::intranet::IntranetMode;
         let mut notices = Vec::new();
-        match mode {
+        match self.load_intranet_config()?.mode {
             IntranetMode::SharedFolder => notices.push(FOLDER_NOTICE.to_owned()),
             IntranetMode::Client => {
-                if dry_run {
-                    notices.push(CLIENT_DRY_RUN.to_owned());
-                } else if let Err(error) = self.sync_from_host(false) {
+                if let SyncState::Unavailable(why) = sync {
                     notices.push(format!(
-                        "Não foi possível sincronizar com o computador principal antes de conferir ({error:#}); a revisão conferiu a cópia deste computador, que pode estar desatualizada."
+                        "{why}. A edição do registro e a Lixeira que a revisão pedia ficaram pendentes (sem_sincronia): {HELD_BACK}"
                     ));
                 }
-                notices.push(CLIENT_NOTICE.to_owned());
+                if dry_run {
+                    notices.push(CLIENT_DRY_RUN.to_owned());
+                } else if self.list_offline_outbox()?.is_empty() {
+                    notices.push(CLIENT_SENT.to_owned());
+                } else {
+                    notices.push(CLIENT_QUEUED.to_owned());
+                }
             }
             IntranetMode::Local | IntranetMode::Host => {}
         }
-        notices
+        Ok(notices)
     }
 
     /// The record as it is now, for the answer.
@@ -2227,17 +2341,26 @@ impl Store {
         }
     }
 
-    /// `work` in one transaction of the library, except on a computer
-    /// connected to a main one: there the write is a request to the main
-    /// computer, which no local transaction holds (it is checked right
-    /// before it is sent, against this computer's copy).
+    /// `work` in one transaction of the library, except when it is a
+    /// request to a main computer, which no local transaction holds (it is
+    /// checked right before it is sent, against this computer's copy). A
+    /// write that a connected computer applies here and queues is in one
+    /// transaction, as in the other modes.
     fn checked_write(
         &mut self,
         work: impl FnOnce(&mut Store) -> Result<Performed>,
     ) -> Result<Performed> {
-        if self.connected()? {
+        let sent = match self.client_config()? {
+            Some(cfg) if cfg.mode == crate::intranet::IntranetMode::Client => {
+                !self.queues_without_sending(&cfg)?
+            }
+            _ => false,
+        };
+        if sent {
             work(self)
         } else {
+            // Here, or queued here (as in a shared folder, or on a connected
+            // computer whose main one is out of reach): one transaction.
             self.in_one_transaction(work)
         }
     }
@@ -2378,7 +2501,7 @@ impl Store {
 /// The refusal of a save whose version moved (`record_mutation`, here or on
 /// the main computer).
 fn version_conflict(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("Conflito de edição simultânea")
+    crate::intranet::is_edit_conflict(error)
 }
 
 /// A busy library (the window is writing), not a refusal of the change.

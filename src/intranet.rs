@@ -2290,6 +2290,19 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// The words that start the refusal of a save whose version moved after it
+/// was read ([`record_mutation`], and the same refusal said by a screen,
+/// `edit_check::changed_then`). A screen or a command knows the refusal by
+/// them ([`is_edit_conflict`]), here and in an answer of the main computer,
+/// which reaches a client only as text.
+pub const EDIT_CONFLICT: &str = "Conflito de edição simultânea";
+
+/// Whether `error` is the refusal of a save whose version moved (see
+/// [`EDIT_CONFLICT`]).
+pub fn is_edit_conflict(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains(EDIT_CONFLICT)
+}
+
 /// Records one change to the library. Must run inside the write
 /// transaction of every change: checks `expected_version` (fails with the
 /// "conflito de edição" message when another computer saved first), bumps
@@ -2321,14 +2334,14 @@ pub(crate) fn record_mutation(
                 && current.updated_by.trim().eq_ignore_ascii_case(actor.trim())
             {
                 bail!(
-                    "Conflito de edição simultânea: este registro já foi atualizado com o seu nome ({}) em outro computador, no celular ou em outra tela (versão #{}, em {}). Atualize ou cancele sua edição para revisar os dados atuais antes de salvar.",
+                    "{EDIT_CONFLICT}: este registro já foi atualizado com o seu nome ({}) em outro computador, no celular ou em outra tela (versão #{}, em {}). Atualize ou cancele sua edição para revisar os dados atuais antes de salvar.",
                     who,
                     current.version,
                     crate::labels::datetime(&current.updated_at)
                 );
             }
             bail!(
-                "Conflito de edição simultânea: este registro já foi atualizado por {} (versão #{}). Atualize ou cancele sua edição para revisar os dados atuais antes de salvar.",
+                "{EDIT_CONFLICT}: este registro já foi atualizado por {} (versão #{}). Atualize ou cancele sua edição para revisar os dados atuais antes de salvar.",
                 who,
                 current.version
             );
@@ -8178,6 +8191,21 @@ impl Store {
         self.remote_mutate_to(cfg, mutation, None)
     }
 
+    /// Whether a change made now on a computer connected to a main one is
+    /// applied here and queued without being sent: the cases in which
+    /// [`Store::remote_mutate_to`] does not ask the main computer (a library
+    /// open only to look, a first connection not confirmed, older changes
+    /// still waiting or numbers of its own, the main computer found out of
+    /// reach a moment ago). A change it sends may still be queued, when the
+    /// main computer does not answer it.
+    pub(crate) fn queues_without_sending(&self, cfg: &IntranetConfig) -> Result<bool> {
+        Ok(self.transport_off
+            || cfg.join_pending()
+            || !self.list_offline_outbox()?.is_empty()
+            || crate::idmap::has_pending(&self.conn)?
+            || self.host_known_unreachable())
+    }
+
     /// [`Store::remote_mutate`] of a numbered manual edit of the record
     /// `target` names; without one, of the record its number names here
     /// now. Every proof, send, queue and local write carries that record.
@@ -10866,7 +10894,7 @@ pub fn explain_resolve_error(
         return "Este aviso já foi resolvido (talvez em outra janela). A lista foi atualizada."
             .to_owned();
     }
-    if error.contains("Conflito de edição simultânea") {
+    if error.contains(EDIT_CONFLICT) {
         return format!("{head} O item mudou de novo enquanto este aviso estava aberto. Confira as diferenças atualizadas e escolha de novo.");
     }
     if error.contains("ainda não terminou") {

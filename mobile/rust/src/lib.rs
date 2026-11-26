@@ -886,7 +886,7 @@ const TASK_CHANGED: &str =
     "Esta tarefa foi alterada depois que você a abriu. Abra-a de novo para ver a versão atual.";
 
 fn task_conflict(error: anyhow::Error) -> anyhow::Error {
-    if format!("{error:#}").starts_with("Conflito de edição simultânea") {
+    if format!("{error:#}").starts_with(ponteproj::intranet::EDIT_CONFLICT) {
         anyhow::anyhow!(TASK_CHANGED)
     } else {
         error
@@ -1082,7 +1082,7 @@ fn set_document_categories(
     store.load_document(document_id).context("Documento não encontrado.")?;
     anyhow::ensure!(work_context_version(store, document_id) == version, DOCUMENT_CHANGED);
     store.set_document_categories(document_id, uids).map_err(|error| {
-        if format!("{error:#}").starts_with("Conflito de edição simultânea") {
+        if format!("{error:#}").starts_with(ponteproj::intranet::EDIT_CONFLICT) {
             anyhow::anyhow!(DOCUMENT_CHANGED)
         } else {
             error
@@ -1262,7 +1262,7 @@ fn get_project(store: &Store, uid: &str, today: chrono::NaiveDate) -> Result<Val
 
 fn project_error(error: anyhow::Error) -> anyhow::Error {
     let text = format!("{error:#}");
-    if text.starts_with("Conflito de edição simultânea") {
+    if text.starts_with(ponteproj::intranet::EDIT_CONFLICT) {
         anyhow::anyhow!(PROJECT_CHANGED)
     } else if text.starts_with("Projeto não encontrado") {
         anyhow::anyhow!(PROJECT_GONE)

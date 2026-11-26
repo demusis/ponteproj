@@ -153,7 +153,8 @@ pub fn changed_then(
     way_out: &str,
 ) -> String {
     format!(
-        "Conflito de edição simultânea: {subject} {} depois que você abriu esta tela (versão #{}). {done} {way_out}",
+        "{}: {subject} {} depois que você abriu esta tela (versão #{}). {done} {way_out}",
+        crate::intranet::EDIT_CONFLICT,
         saved_by(meta, me),
         meta.version
     )

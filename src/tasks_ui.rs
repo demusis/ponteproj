@@ -1993,7 +1993,7 @@ fn with_stamp_of(mut task: Task, read: Option<&Task>, current: &Task) -> Task {
 
 /// A save refused because the record has another version now.
 fn is_edit_conflict(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("Conflito de edição simultânea")
+    crate::intranet::is_edit_conflict(error)
 }
 
 /// The name of a field of the task, as the form calls it.

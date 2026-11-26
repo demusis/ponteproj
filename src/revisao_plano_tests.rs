@@ -1871,3 +1871,29 @@ fn with_the_window_open_a_connected_revision_holds_back_the_record_and_the_lixei
     assert_eq!(paths(&result, "applied"), ["changes.tasks[2]"]);
     assert_eq!(record_text(&host), "Escrito no principal.");
 }
+
+/// N5. The refusal of a save whose version moved is known by words that the
+/// store, the screens and the revision share (here and in an answer of the
+/// main computer, which comes as text), never by a copy of them.
+///
+/// Red on `9424c1c`: there are no shared words (it does not compile).
+#[test]
+fn a_version_refusal_is_known_by_the_shared_words() {
+    use crate::intranet::{is_edit_conflict, EDIT_CONFLICT};
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let task = task_of(&store, 0);
+    let version = store.item_version("task", task.id).unwrap().version;
+    store.save_task(&task).unwrap();
+    let error = store.save_task_checked(&task, Some(version)).unwrap_err();
+    assert!(format!("{error:#}").starts_with(EDIT_CONFLICT), "{error:#}");
+    assert!(is_edit_conflict(&error));
+    // As the main computer's answer brings it: only its text.
+    assert!(is_edit_conflict(&anyhow::anyhow!("{error:#}")));
+    let meta = store.item_version("task", task.id).unwrap();
+    let screen = crate::edit_check::changed_since_read("esta tarefa foi alterada", &meta, "", "");
+    assert!(screen.starts_with(EDIT_CONFLICT), "{screen}");
+    assert!(!is_edit_conflict(&anyhow::anyhow!(
+        "Tarefa não encontrada."
+    )));
+}

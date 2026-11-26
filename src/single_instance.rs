@@ -256,12 +256,12 @@ pub fn command_message(data_dir: &Path) -> String {
     };
     match command_info(data_dir) {
         Some(info) => format!(
-            "O Ponte está sincronizando pela linha de comando (ponteproj.exe --sync, processo {pid}, desde {start}) e ainda não terminou; ele termina sozinho até {end}. Abra o Ponte de novo depois disso. Para encerrá-lo antes, finalize no Gerenciador de Tarefas o ponteproj.exe de PID {pid} (aba Detalhes) ou rode: taskkill /PID {pid}",
+            "O Ponte está sincronizando pela linha de comando (ponteproj.exe --sync ou --revise-plan, processo {pid}, desde {start}) e ainda não terminou; ele termina sozinho até {end}. Abra o Ponte de novo depois disso. Para encerrá-lo antes, finalize no Gerenciador de Tarefas o ponteproj.exe de PID {pid} (aba Detalhes) ou rode: taskkill /PID {pid}",
             pid = info.pid,
             start = clock(&info.started_at),
             end = clock(&info.deadline),
         ),
-        None => "O Ponte está sincronizando pela linha de comando (ponteproj.exe --sync) e ainda não terminou. Abra o Ponte de novo daqui a pouco; para encerrá-lo antes, finalize o ponteproj.exe no Gerenciador de Tarefas.".to_owned(),
+        None => "O Ponte está sincronizando pela linha de comando (ponteproj.exe --sync ou --revise-plan) e ainda não terminou. Abra o Ponte de novo daqui a pouco; para encerrá-lo antes, finalize o ponteproj.exe no Gerenciador de Tarefas.".to_owned(),
     }
 }
 
