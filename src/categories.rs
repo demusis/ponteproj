@@ -238,7 +238,7 @@ where
 /// The rules between categories: at most [`MAX_CATEGORIES`], and no two with
 /// the same name ignoring case and accents.
 /// `enforce_max` is off when replaying changes made elsewhere.
-fn check_unique(all: &[Category], category: &Category, enforce_max: bool) -> Result<()> {
+pub(crate) fn check_unique(all: &[Category], category: &Category, enforce_max: bool) -> Result<()> {
     let key = category.name_key();
     if all
         .iter()

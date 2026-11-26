@@ -2534,15 +2534,36 @@ impl Store {
                 .recorded
                 .clone()
                 .context("O recibo do plano não guardou os projetos e categorias.")?;
+            // On a computer connected to the main one, the checks the store
+            // runs here before it sends anything (`save_project_inner`,
+            // `save_category_inner`, `remote_mutate`) run first, so a refusal
+            // of this computer never leaves the item marked as sent.
             let remote = self
                 .client_config()?
-                .is_some_and(|cfg| cfg.mode == crate::intranet::IntranetMode::Client);
+                .filter(|cfg| cfg.mode == crate::intranet::IntranetMode::Client);
             for (index, entry) in state.projects.iter().enumerate() {
                 if entry.state == ItemState::ToCreate {
                     let mut project = checked.projects[index].clone();
                     project.uid = record.projects[index].uid.clone();
+                    if let Some(cfg) = &remote {
+                        cfg.validate()
+                            .and_then(|()| self.ensure_host_stores_projects(cfg))
+                            .and_then(|()| {
+                                crate::projects::check_unique(
+                                    &self.list_projects()?,
+                                    &project.normalized(),
+                                    true,
+                                )
+                            })
+                            .map_err(|e| {
+                                anyhow!(
+                                    "projects[{}]: não foi possível criar o projeto: {e}",
+                                    index + 1
+                                )
+                            })?;
+                    }
                     record.projects[index].attempted = true;
-                    record.projects[index].remote = remote;
+                    record.projects[index].remote = remote.is_some();
                     self.set_plan_entries(request, &record)?;
                     self.save_project(&project).map_err(|e| {
                         anyhow!(
@@ -2559,8 +2580,25 @@ impl Store {
                 if entry.state == ItemState::ToCreate {
                     let mut category = checked.categories[index].clone();
                     category.uid = record.categories[index].uid.clone();
+                    if let Some(cfg) = &remote {
+                        cfg.validate()
+                            .and_then(|()| self.ensure_host_stores_categories(cfg))
+                            .and_then(|()| {
+                                crate::categories::check_unique(
+                                    &self.list_categories()?,
+                                    &category.normalized(),
+                                    true,
+                                )
+                            })
+                            .map_err(|e| {
+                                anyhow!(
+                                    "categories[{}]: não foi possível criar a categoria: {e}",
+                                    index + 1
+                                )
+                            })?;
+                    }
                     record.categories[index].attempted = true;
-                    record.categories[index].remote = remote;
+                    record.categories[index].remote = remote.is_some();
                     self.set_plan_entries(request, &record)?;
                     category.color = crate::category_ui::next_color(&self.list_categories()?);
                     self.save_category(&category).map_err(|e| {
@@ -4314,6 +4352,43 @@ mod tests {
             .filter(|t| t.project_uid == projects[0].uid)
             .count();
         assert_eq!(in_project, 1);
+    }
+
+    /// Re-check 2: a creation that the connected computer refuses by its own
+    /// checks, before anything is sent, is not marked as sent: the rerun
+    /// does not ask for a synchronization, it creates the item, once.
+    #[test]
+    fn a_creation_refused_here_before_the_send_is_not_taken_for_a_send() {
+        let (_dir, host, _server, mut client) = team();
+        let good = client.load_intranet_config().unwrap();
+        let mut broken = good.clone();
+        broken.member_name = String::new();
+        // Written as stored, past the check of the form, so the refusal comes
+        // from the checks the connected computer runs before a send.
+        let payload = crate::protection::seal(&serde_json::to_vec(&broken).unwrap()).unwrap();
+        client
+            .conn
+            .execute(
+                "UPDATE intranet_config SET payload=?1 WHERE id=1",
+                [payload],
+            )
+            .unwrap();
+        let input = plan_with_sections();
+        let said = client.import_plan(&input, false).unwrap_err().to_string();
+        assert!(said.contains("projects[1]"), "{said}");
+        assert!(host.list_projects().unwrap().is_empty(), "nothing was sent");
+        client.save_intranet_config(&good).unwrap();
+
+        let dry = client.import_plan(&input, true);
+        assert!(dry.is_ok(), "{:#}", dry.unwrap_err());
+        let done = client.import_plan(&input, false);
+        let done = match done {
+            Ok(done) => done,
+            Err(error) => panic!("{error:#}"),
+        };
+        assert!(done.project_results[0].created_now);
+        assert_eq!(host.list_projects().unwrap().len(), 1);
+        assert_eq!(host.list_categories().unwrap().len(), 1);
     }
 
     /// In a shared folder (and on the main computer) the creation is applied

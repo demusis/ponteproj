@@ -533,7 +533,7 @@ fn read_all(conn: &Connection) -> Result<Vec<Project>> {
 /// The rules between projects: at most [`MAX_PROJECTS`], and no two with the
 /// same name ignoring case and accents. `enforce_max` is off when replaying
 /// changes made elsewhere.
-fn check_unique(all: &[Project], project: &Project, enforce_max: bool) -> Result<()> {
+pub(crate) fn check_unique(all: &[Project], project: &Project, enforce_max: bool) -> Result<()> {
     let key = project.name_key();
     if all
         .iter()
