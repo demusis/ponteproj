@@ -199,6 +199,10 @@ pub mod mapper;
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]
 mod pacote_tests;
+/// The same `--import-plan` with a record on two computers of one shared
+/// folder before they sync (tests only).
+#[cfg(test)]
+mod plano_dois_pcs_tests;
 /// `--import-plan` with projects, categories and `without_document`
 /// (tests only).
 #[cfg(test)]
