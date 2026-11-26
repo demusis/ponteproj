@@ -1,0 +1,1032 @@
+//! `--revise-plan` (item 1 of `PROPOSTA_LINHA_DE_COMANDO_PLANOS.md`, §4.2,
+//! with the decisions of `decisoes-linha-de-comando.md`): a revision edits a
+//! manual record and tasks that already exist, addressed by their stable
+//! identity (the `reference` of the record and the `uid` of each task, as
+//! `--export-state` gives them), each change carrying the `version` and the
+//! `content_sha256` it read. Each change is accepted or refused alone, as
+//! the screens decide (`edit_check`): the same content as read is accepted
+//! even when only the version moved; another content is refused with
+//! "alterado depois da leitura; leia de novo". Tests only.
+//!
+//! The revisions and the answers are handled as JSON, as the command reads
+//! and writes them. Written before the code: on `cbb69c8` the module has
+//! only its shape and every revision is refused as not implemented.
+#![allow(clippy::all)]
+
+use crate::f3a2_tests::{fsync, two};
+use crate::manual::ManualFields;
+use crate::plan_import::{parse_plan, uid};
+use crate::plan_revision::parse_revision;
+use crate::state_export::{export, CliOptions as ExportOptions, Filter};
+use crate::storage::Store;
+use crate::tasks::Task;
+use crate::trash::{Kind, Target};
+use serde_json::{json, Value};
+
+/// The plan that posted the record and its four tasks.
+const PLAN: &str = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+/// The revisions (each one its own request id).
+const REVISION: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+const REVISION_2: &str = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e";
+
+const ORIGINAL_TEXT: &str = "Texto original da reunião com o fornecedor.";
+const NEW_TEXT: &str = "Texto corrigido: a orientação mudou com o documento interno.";
+
+fn library() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("acervo.sqlite3")).unwrap();
+    (dir, store)
+}
+
+/// The plan of the case of §2: a record and four tasks.
+fn posted_plan() -> Value {
+    json!({
+        "request_id": PLAN,
+        "document": {
+            "title": "Reunião com o fornecedor",
+            "text": ORIGINAL_TEXT,
+            "type": "reuniao",
+            "origin": "Fornecedor X",
+            "date": "2026-11-25"
+        },
+        "tasks": [
+            {"title": "Examinar a proposta", "action": "examinar", "notes": "nota 1",
+             "checklist": [[false, "Ler"], [false, "Anotar"]], "priority": "alta"},
+            {"title": "Responder ao fornecedor", "action": "responder", "notes": "nota 2"},
+            {"title": "Encaminhar à chefia", "action": "encaminhar", "notes": "nota 3"},
+            {"title": "Acompanhar a entrega", "action": "acompanhar"}
+        ]
+    })
+}
+fn post(store: &mut Store) {
+    let plan = parse_plan(&serde_json::to_vec(&posted_plan()).unwrap()).unwrap();
+    store.import_plan(&plan, false).unwrap();
+}
+
+/// What `--export-state --pedido` answers now.
+fn state(store: &Store, request: &str) -> Value {
+    export(
+        store,
+        &ExportOptions {
+            filter: Filter::Request(request.into()),
+            with_text: false,
+            output: String::new(),
+        },
+    )
+    .unwrap()
+}
+/// The reading of the record, as a revision hands it back.
+fn doc_reading(state: &Value) -> Value {
+    let record = &state["documents"][0];
+    json!({
+        "reference": record["reference"],
+        "version": record["version"],
+        "content_sha256": record["content_sha256"],
+    })
+}
+/// The reading of the task `index` of the plan.
+fn task_reading(state: &Value, index: usize) -> Value {
+    let wanted = uid(PLAN, index);
+    let task = state["documents"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["uid"] == json!(wanted))
+        .expect("the task of the plan")
+        .clone();
+    json!({
+        "uid": task["uid"],
+        "version": task["version"],
+        "content_sha256": task["content_sha256"],
+    })
+}
+fn with(mut reading: Value, extra: Value) -> Value {
+    for (key, value) in extra.as_object().unwrap() {
+        reading[key] = value.clone();
+    }
+    reading
+}
+
+fn revise(store: &mut Store, revision: &Value, dry_run: bool) -> Value {
+    let parsed = parse_revision(&serde_json::to_vec(revision).unwrap()).unwrap();
+    let result = store.revise_plan(&parsed, dry_run).unwrap();
+    serde_json::to_value(&result).unwrap()
+}
+/// The refusal of a whole revision, at parsing or at running.
+fn refusal(store: &mut Store, revision: &Value) -> String {
+    match parse_revision(&serde_json::to_vec(revision).unwrap()) {
+        Err(error) => format!("{error:#}"),
+        Ok(parsed) => format!(
+            "{:#}",
+            store
+                .revise_plan(&parsed, false)
+                .err()
+                .expect("the revision must be refused")
+        ),
+    }
+}
+
+fn task_of(store: &Store, index: usize) -> Task {
+    let wanted = uid(PLAN, index);
+    store
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.uid == wanted)
+        .expect("the task is active")
+}
+fn record_id(store: &Store) -> i64 {
+    store
+        .conn
+        .query_row(
+            "SELECT document_id FROM requests WHERE request_id=?1",
+            [PLAN],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+fn record_text(store: &Store) -> String {
+    store.load_document(record_id(store)).unwrap().capture.text
+}
+fn entries<'a>(result: &'a Value, list: &str) -> &'a Vec<Value> {
+    result[list].as_array().expect(list)
+}
+fn paths(result: &Value, list: &str) -> Vec<String> {
+    entries(result, list)
+        .iter()
+        .map(|e| e["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+/// What a dry run must leave as it was.
+fn traces(store: &Store) -> (i64, usize, usize, bool) {
+    (
+        store.cabinet_revision().unwrap(),
+        store.list_team_events(500).unwrap().len(),
+        store.list_offline_outbox().unwrap().len(),
+        store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='plan_revision_log')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+    )
+}
+
+/// The revision of §6 step 2: the text of the record and the notes of the
+/// first three tasks.
+fn case_revision(read: &Value) -> Value {
+    json!({
+        "request_id": REVISION,
+        "changes": {
+            "document": with(doc_reading(read), json!({"text": NEW_TEXT})),
+            "tasks": [
+                with(task_reading(read, 0), json!({"set": {"notes": "nota 1 revista"}})),
+                with(task_reading(read, 1), json!({"set": {"notes": "nota 2 revista"}})),
+                with(task_reading(read, 2), json!({"set": {"notes": "nota 3 revista"}})),
+            ]
+        }
+    })
+}
+
+// ------------------------------------------------------------ the case --
+
+/// §6, step 2: a revision changes the text of the record and the notes of
+/// three tasks; one of them was concluded on the phone after the reading.
+/// That one is refused alone, with the message, and the others are applied.
+#[test]
+fn the_task_concluded_on_the_phone_is_refused_alone_and_the_others_are_applied() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    // The phone concludes the second task: a new version, another content.
+    let phone = task_of(&store, 1).id;
+    store.complete_task(phone).unwrap();
+
+    let result = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["dry_run"], false);
+    assert_eq!(result["repeated"], false);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document", "changes.tasks[1]", "changes.tasks[3]"],
+        "{result}"
+    );
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[2]"], "{result}");
+    let refused = &entries(&result, "refused")[0];
+    assert_eq!(refused["uid"], json!(uid(PLAN, 1)));
+    assert_eq!(refused["motivo"], "alterado_depois_da_leitura");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("alterado depois da leitura; leia de novo"),
+        "{refused}"
+    );
+    assert!(refused["version_now"].as_i64() > refused["version_read"].as_i64());
+
+    // What was applied is in the library; the phone's task kept its notes.
+    assert_eq!(record_text(&store), NEW_TEXT);
+    assert_eq!(task_of(&store, 0).notes, "nota 1 revista");
+    assert_eq!(task_of(&store, 2).notes, "nota 3 revista");
+    let concluded = task_of(&store, 1);
+    assert_eq!(concluded.notes, "nota 2");
+    assert_eq!(concluded.status, "concluida");
+    // Only the notes changed in the tasks that were revised.
+    let first = task_of(&store, 0);
+    assert_eq!(first.title, "Examinar a proposta");
+    assert_eq!(first.priority, "alta");
+    assert_eq!(first.checklist.len(), 2);
+    // Each applied change says what changed, from what to what.
+    let applied = entries(&result, "applied");
+    let diff = applied[1]["diff"].as_array().unwrap();
+    assert_eq!(diff.len(), 1, "{diff:?}");
+    let line = diff[0].as_str().unwrap();
+    assert!(
+        line.contains("notes") && line.contains("nota 1") && line.contains("nota 1 revista"),
+        "{line}"
+    );
+    assert!(applied[0]["diff"][0].as_str().unwrap().contains("text"));
+    // The record of the revision is named by its reference.
+    assert_eq!(
+        result["document"]["reference"],
+        json!(format!("pedido:{PLAN}"))
+    );
+}
+
+/// The previous text of an edited record stays readable in Versões.
+#[test]
+fn the_previous_text_of_the_record_stays_in_versoes() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"document": with(doc_reading(&read), json!({"text": NEW_TEXT, "title": "Reunião com o fornecedor (revista)"}))}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "applied"), ["changes.document"], "{result}");
+    let id = record_id(&store);
+    let detail = store.load_document(id).unwrap();
+    assert_eq!(detail.capture.text, NEW_TEXT);
+    assert_eq!(detail.capture.title, "Reunião com o fornecedor (revista)");
+    let versions = store.capture_versions(id).unwrap();
+    assert!(
+        versions.iter().any(|v| v.capture.text == ORIGINAL_TEXT),
+        "the previous text is still a version of the record"
+    );
+    assert!(versions.iter().any(|v| v.capture.text == NEW_TEXT));
+    // The fields the revision did not name are kept.
+    assert_eq!(detail.capture.metadata["origin"], "Fornecedor X");
+    assert_eq!(detail.capture.metadata["document_date"], "2026-11-25");
+    assert_eq!(detail.capture.metadata["manual_kind"], "reuniao");
+    // The reference of the record does not move with the edit.
+    assert_eq!(
+        state(&store, PLAN)["documents"][0]["reference"],
+        json!(format!("pedido:{PLAN}"))
+    );
+}
+
+// --------------------------------------------- the version and the content --
+
+/// A version that moved while the content stayed (a replay, a stamp) is
+/// accepted, for the record and for a task, as the screens accept it.
+#[test]
+fn a_version_that_moved_with_the_same_content_is_accepted() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let task = task_of(&store, 0).id;
+    let record = record_id(&store);
+    let tx = store.conn.transaction().unwrap();
+    crate::intranet::record_mutation(&tx, "Teste", "task", task, None, "teste", None, "").unwrap();
+    crate::intranet::record_mutation(&tx, "Teste", "document", record, None, "teste", None, "")
+        .unwrap();
+    tx.commit().unwrap();
+    let now = state(&store, PLAN);
+    assert!(task_reading(&now, 0)["version"].as_i64() > task_reading(&read, 0)["version"].as_i64());
+    assert_eq!(
+        task_reading(&now, 0)["content_sha256"],
+        task_reading(&read, 0)["content_sha256"]
+    );
+
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {
+            "document": with(doc_reading(&read), json!({"origin": "Fornecedor X (diretoria)"})),
+            "tasks": [with(task_reading(&read, 0), json!({"set": {"priority": "urgente"}}))]
+        }
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document", "changes.tasks[1]"],
+        "{result}"
+    );
+    assert!(entries(&result, "refused").is_empty());
+    let applied = &entries(&result, "applied")[1];
+    assert!(applied["version_now"].as_i64() > applied["version_read"].as_i64());
+    assert_eq!(task_of(&store, 0).priority, "urgente");
+    assert_eq!(
+        store.load_document(record).unwrap().capture.metadata["origin"],
+        "Fornecedor X (diretoria)"
+    );
+}
+
+/// The content of the record changed after the reading (edited on another
+/// screen): the edit of the record is refused, the task change still goes.
+#[test]
+fn a_record_edited_after_the_reading_is_refused_alone() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    store
+        .update_manual_document(
+            record_id(&store),
+            &ManualFields {
+                kind: "reuniao".into(),
+                title: "Reunião com o fornecedor".into(),
+                origin: "Fornecedor X".into(),
+                document_date: "2026-11-25".into(),
+                text: "Editado na tela depois da leitura.".into(),
+            },
+        )
+        .unwrap();
+    let result = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(paths(&result, "refused"), ["changes.document"], "{result}");
+    assert_eq!(
+        entries(&result, "refused")[0]["motivo"],
+        "alterado_depois_da_leitura"
+    );
+    assert_eq!(record_text(&store), "Editado na tela depois da leitura.");
+    assert_eq!(paths(&result, "applied").len(), 3);
+}
+
+// ------------------------------------------------------ what is refused --
+
+/// Only a manual record is edited: a SIGADOC document, an imported e-mail
+/// and an imported conversation are refused (each change alone).
+#[test]
+fn a_record_that_is_not_a_manual_record_is_refused() {
+    let (_dir, mut store) = library();
+    store
+        .import_capture(&crate::model::sample_capture())
+        .unwrap();
+    let imported = |store: &mut Store, kind: &str, from: &str, title: &str| {
+        let fields = ManualFields {
+            kind: kind.into(),
+            title: title.into(),
+            origin: "alguém".into(),
+            document_date: String::new(),
+            text: "Texto importado.".into(),
+        };
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("imported_from".to_owned(), from.to_owned());
+        let capture = fields.capture_with(
+            crate::model::MANUAL_PENDING,
+            "",
+            uuid::Uuid::new_v4().to_string(),
+            extra,
+        );
+        store.import_capture(&capture).unwrap();
+    };
+    imported(
+        &mut store,
+        "email",
+        "conta de e-mail (IMAP)",
+        "E-mail importado",
+    );
+    imported(
+        &mut store,
+        "whatsapp",
+        "whatsapp-colado",
+        "Conversa importada",
+    );
+    let all = export(
+        &store,
+        &ExportOptions {
+            filter: Filter::All,
+            with_text: false,
+            output: String::new(),
+        },
+    )
+    .unwrap();
+    let documents = all["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 3);
+    for (n, record) in documents.iter().enumerate() {
+        let request = [REVISION, REVISION_2, "c3d4e5f6-a7b8-4c9d-8e0f-2a3b4c5d6e7f"][n];
+        let revision = json!({
+            "request_id": request,
+            "changes": {"document": {
+                "reference": record["reference"],
+                "version": record["version"],
+                "content_sha256": record["content_sha256"],
+                "title": "Título trocado pela revisão"
+            }}
+        });
+        let result = revise(&mut store, &revision, false);
+        assert!(entries(&result, "applied").is_empty(), "{result}");
+        assert_eq!(paths(&result, "refused"), ["changes.document"], "{result}");
+        assert_eq!(
+            entries(&result, "refused")[0]["motivo"],
+            "nao_manual",
+            "{result}"
+        );
+    }
+    assert!(store
+        .list_documents("")
+        .unwrap()
+        .iter()
+        .all(|d| d.title != "Título trocado pela revisão"));
+}
+
+/// A task uid held by two rows: that change is refused, as the screens
+/// refuse it (F3.2), and the others go.
+#[test]
+fn a_task_uid_on_two_rows_is_refused_alone() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let id = task_of(&store, 2).id;
+    store
+        .conn
+        .execute(
+            "INSERT INTO tasks(document_id,payload,uid) SELECT document_id,payload,uid FROM tasks WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    let result = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[3]"], "{result}");
+    let refused = &entries(&result, "refused")[0];
+    assert_eq!(refused["motivo"], "uid_repetido");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tarefa duplicada"),
+        "{refused}"
+    );
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document", "changes.tasks[1]", "changes.tasks[2]"]
+    );
+    let notes: Vec<String> = store
+        .conn
+        .prepare("SELECT payload FROM tasks WHERE uid=?1")
+        .unwrap()
+        .query_map([uid(PLAN, 2)], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|b| {
+            let task: Task =
+                serde_json::from_slice(&crate::protection::unseal(&b.unwrap()).unwrap()).unwrap();
+            task.notes
+        })
+        .collect();
+    assert_eq!(notes, ["nota 3", "nota 3"], "neither row was written");
+}
+
+// --------------------------------------------------- status and set --
+
+/// `status` concludes and reopens (as the list does), and `set` changes
+/// only the fields it lists; the checklist is replaced whole.
+#[test]
+fn status_concludes_and_reopens_and_set_changes_only_what_it_lists() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let before = task_of(&store, 0);
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [
+            with(task_reading(&read, 0), json!({"set": {"checklist": [[true, "Lido"]], "due_date": "2026-12-05"}})),
+            with(task_reading(&read, 3), json!({"status": "concluida"})),
+        ]}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.tasks[1]", "changes.tasks[2]"],
+        "{result}"
+    );
+    let after = task_of(&store, 0);
+    assert_eq!(after.checklist, vec![(true, "Lido".to_owned())]);
+    assert_eq!(after.due_date, "2026-12-05");
+    assert_eq!(
+        Task {
+            checklist: before.checklist.clone(),
+            due_date: before.due_date.clone(),
+            ..after.clone()
+        },
+        before,
+        "nothing else of the task changed"
+    );
+    let done = task_of(&store, 3);
+    assert_eq!(done.status, "concluida");
+    assert!(done.completed_at.is_some());
+
+    // Reopened by a second revision, on what it read now.
+    let now = state(&store, PLAN);
+    let reopen = json!({
+        "request_id": REVISION_2,
+        "changes": {"tasks": [with(task_reading(&now, 3), json!({"status": "pendente"}))]}
+    });
+    let result = revise(&mut store, &reopen, false);
+    assert_eq!(paths(&result, "applied"), ["changes.tasks[1]"], "{result}");
+    let reopened = task_of(&store, 3);
+    assert_eq!(reopened.status, "pendente");
+    assert_eq!(reopened.completed_at, None);
+}
+
+/// A change that asks for what the item already is writes nothing and is
+/// said as such, whatever the reading.
+#[test]
+fn a_change_that_is_already_there_writes_nothing() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let version = store
+        .item_version("task", task_of(&store, 1).id)
+        .unwrap()
+        .version;
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 1), json!({"set": {"notes": "nota 2"}}))]}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(
+        paths(&result, "unchanged"),
+        ["changes.tasks[1]"],
+        "{result}"
+    );
+    assert!(entries(&result, "applied").is_empty());
+    assert_eq!(
+        store
+            .item_version("task", task_of(&store, 1).id)
+            .unwrap()
+            .version,
+        version
+    );
+}
+
+// ------------------------------------------------------------ Lixeira --
+
+/// `trash` and `trash_document` send to the Lixeira, never delete: the
+/// person restores them there.
+#[test]
+fn trash_sends_to_the_lixeira_and_the_person_restores() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let id = task_of(&store, 3).id;
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 3), json!({"trash": true}))]}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "applied"), ["changes.tasks[1]"], "{result}");
+    assert_eq!(entries(&result, "applied")[0]["operation"], "trash");
+    assert!(crate::trash::contains(&store.conn, Kind::Task, id).unwrap());
+    store
+        .restore_item(Target {
+            kind: Kind::Task,
+            id,
+        })
+        .unwrap();
+    assert_eq!(task_of(&store, 3).title, "Acompanhar a entrega");
+
+    let now = state(&store, PLAN);
+    let record = record_id(&store);
+    let revision = json!({
+        "request_id": REVISION_2,
+        "changes": {"document": doc_reading(&now), "trash_document": true}
+    });
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "applied"), ["changes.document"], "{result}");
+    assert_eq!(entries(&result, "applied")[0]["operation"], "trash");
+    assert!(crate::trash::contains(&store.conn, Kind::Document, record).unwrap());
+    // In the Lixeira, never deleted: the row is there.
+    assert_eq!(
+        state(&store, PLAN)["documents"][0]["state"],
+        json!("trashed")
+    );
+    store
+        .restore_item(Target {
+            kind: Kind::Document,
+            id: record,
+        })
+        .unwrap();
+    assert_eq!(record_text(&store), ORIGINAL_TEXT);
+    assert_eq!(task_of(&store, 0).title, "Examinar a proposta");
+}
+
+// ------------------------------------------------------------ dry run --
+
+/// The dry run gives the same report, with the diff, and writes nothing.
+#[test]
+fn the_dry_run_writes_nothing_and_shows_the_diff() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    store.complete_task(task_of(&store, 1).id).unwrap();
+    let before = traces(&store);
+    let simulated = revise(&mut store, &case_revision(&read), true);
+    assert_eq!(
+        traces(&store),
+        before,
+        "nothing written, not even the receipt"
+    );
+    assert_eq!(simulated["dry_run"], true);
+    assert_eq!(
+        paths(&simulated, "applied"),
+        ["changes.document", "changes.tasks[1]", "changes.tasks[3]"],
+        "{simulated}"
+    );
+    assert_eq!(paths(&simulated, "refused"), ["changes.tasks[2]"]);
+    let line = entries(&simulated, "applied")[2]["diff"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        line.contains("nota 3") && line.contains("nota 3 revista"),
+        "{line}"
+    );
+    let text_line = entries(&simulated, "applied")[0]["diff"][0]
+        .as_str()
+        .unwrap();
+    assert!(text_line.starts_with("text"), "{text_line}");
+    assert_eq!(record_text(&store), ORIGINAL_TEXT);
+    assert_eq!(task_of(&store, 0).notes, "nota 1");
+    // The run after it does what the simulation said.
+    let result = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(paths(&result, "applied"), paths(&simulated, "applied"));
+    assert_eq!(paths(&result, "refused"), paths(&simulated, "refused"));
+}
+
+// ------------------------------------------------------------ receipt --
+
+/// The same revision again answers what was recorded and applies nothing,
+/// even when the items changed since.
+#[test]
+fn repeating_the_revision_returns_the_recorded_result_and_applies_nothing() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let first = revise(&mut store, &case_revision(&read), false);
+    // The person edits a revised task after the revision.
+    let mut task = task_of(&store, 0);
+    task.notes = "nota editada depois".into();
+    store.save_task(&task).unwrap();
+    let before = traces(&store);
+    let again = revise(&mut store, &case_revision(&read), false);
+    assert_eq!(again["repeated"], true, "{again}");
+    assert_eq!(paths(&again, "applied"), paths(&first, "applied"));
+    assert_eq!(paths(&again, "refused"), paths(&first, "refused"));
+    assert_eq!(traces(&store), before, "nothing applied again");
+    assert_eq!(task_of(&store, 0).notes, "nota editada depois");
+    // A dry run of it says the same.
+    let simulated = revise(&mut store, &case_revision(&read), true);
+    assert_eq!(simulated["repeated"], true);
+    assert_eq!(simulated["dry_run"], true);
+}
+
+/// The same request id with another content is refused before anything is
+/// written; and a revision never takes the request id of an `--import-plan`
+/// (nor an import the one of a revision).
+#[test]
+fn a_request_id_used_with_other_content_or_by_an_import_is_refused() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    revise(&mut store, &case_revision(&read), false);
+    let mut changed = case_revision(&read);
+    changed["changes"]["tasks"][0]["set"]["notes"] = json!("outra nota");
+    let before = traces(&store);
+    let said = refusal(&mut store, &changed);
+    assert!(said.contains("request_id"), "{said}");
+    assert!(said.contains("revisão diferente"), "{said}");
+    assert_eq!(traces(&store), before);
+
+    // The request id of the plan that posted the record.
+    let mut taken = case_revision(&read);
+    taken["request_id"] = json!(PLAN);
+    let said = refusal(&mut store, &taken);
+    assert!(said.contains("--import-plan"), "{said}");
+    assert_eq!(task_of(&store, 0).notes, "nota 1 revista");
+
+    // An import with the request id of the revision.
+    let mut plan = posted_plan();
+    plan["request_id"] = json!(REVISION);
+    let parsed = parse_plan(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    let said = format!("{:#}", store.import_plan(&parsed, false).unwrap_err());
+    assert!(said.contains("--revise-plan"), "{said}");
+}
+
+// -------------------------------------------------------------- the file --
+
+/// Strict JSON: unknown fields refused, each problem named by its field and
+/// position (counted from 1), nothing written.
+#[test]
+fn the_file_is_strict_and_every_problem_names_its_field() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let base = || case_revision(&read);
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            {
+                let mut v = base();
+                v["changes"]["tasks"][1]["set"]["nota"] = json!("x");
+                v
+            },
+            "changes.tasks[2].set: campo desconhecido \"nota\"",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["tasks"][2]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("content_sha256");
+                v
+            },
+            "changes.tasks[3].content_sha256: campo obrigatório",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["tasks"][0]["status"] = json!("feita");
+                v
+            },
+            "changes.tasks[1].status",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["tasks"][0]["trash"] = json!(true);
+                v
+            },
+            "changes.tasks[1]",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["tasks"][1]["set"]["due_date"] = json!("05/12/2026");
+                v
+            },
+            "changes.tasks[2].set.due_date",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["document"]["version"] = json!("3");
+                v
+            },
+            "changes.document.version",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["document"]["reference"] = json!("MANUAL-2026/0008");
+                v
+            },
+            "changes.document.reference",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["tasks"][2]["uid"] = v["changes"]["tasks"][0]["uid"].clone();
+                v
+            },
+            "changes.tasks[3].uid",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"]["trash_document"] = json!(true);
+                v
+            },
+            "trash_document",
+        ),
+        (
+            {
+                let mut v = base();
+                v["document_number"] = json!("MANUAL-2026/0008");
+                v
+            },
+            "campo desconhecido \"document_number\"",
+        ),
+        (
+            json!({"request_id": REVISION, "changes": {}}),
+            "nenhuma mudança",
+        ),
+        (
+            {
+                let mut v = base();
+                v["changes"].as_object_mut().unwrap().remove("document");
+                v["tasks"] = json!([{"title": "Nova", "action": "examinar"}]);
+                v
+            },
+            "changes.document",
+        ),
+        (
+            {
+                let mut v = base();
+                v["tasks"] = json!([{"title": "Nova", "action": "inventada"}]);
+                v
+            },
+            "tasks[1].action",
+        ),
+    ];
+    let before = traces(&store);
+    for (revision, expected) in cases {
+        let said = refusal(&mut store, &revision);
+        assert!(said.contains(expected), "expected {expected:?} in: {said}");
+    }
+    assert_eq!(traces(&store), before);
+    // `--import-plan` does not take `changes`: it only creates.
+    let mut plan = posted_plan();
+    plan["changes"] = json!({});
+    let said = format!(
+        "{:#}",
+        parse_plan(&serde_json::to_vec(&plan).unwrap()).unwrap_err()
+    );
+    assert!(said.contains("campo desconhecido \"changes\""), "{said}");
+}
+
+// ----------------------------------------------------------- new tasks --
+
+/// New tasks of a revision are created as `--import-plan` creates them, on
+/// the record of the revision, once.
+#[test]
+fn new_tasks_are_created_on_the_record_as_the_import_creates_them() {
+    let (_dir, mut store) = library();
+    post(&mut store);
+    let read = state(&store, PLAN);
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"document": doc_reading(&read)},
+        "tasks": [{"title": "Conferir o documento interno", "action": "examinar", "priority": "alta"}]
+    });
+    let simulated = revise(&mut store, &revision, true);
+    assert_eq!(
+        simulated["new_tasks"]["tasks"][0]["state"], "to_create",
+        "{simulated}"
+    );
+    let result = revise(&mut store, &revision, false);
+    assert_eq!(paths(&result, "applied"), ["tasks"], "{result}");
+    assert_eq!(result["new_tasks"]["tasks"][0]["created_now"], true);
+    let created = store
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.uid == uid(REVISION, 0))
+        .expect("the new task, with the uid derived from the revision");
+    assert_eq!(created.document_id, Some(record_id(&store)));
+    assert_eq!(created.priority, "alta");
+    // `--export-state --pedido` with the revision's request id finds it.
+    let by_revision = state(&store, REVISION);
+    assert_eq!(by_revision["documents"].as_array().unwrap().len(), 1);
+    // Repeated: not created twice.
+    let again = revise(&mut store, &revision, false);
+    assert_eq!(again["repeated"], true);
+    let count = store
+        .list_tasks()
+        .unwrap()
+        .iter()
+        .filter(|t| t.uid == uid(REVISION, 0))
+        .count();
+    assert_eq!(count, 1);
+}
+
+// ------------------------------------------------------- shared folder --
+
+/// In shared-folder mode each change is an ordinary queued change, as the
+/// screens make it: the revision reaches the second library and no card is
+/// made on either; the task concluded on the other computer is refused.
+#[test]
+fn in_a_shared_folder_the_revision_reaches_the_other_library_without_cards() {
+    let (_dir, _path, mut a, mut b) = two();
+    post(&mut a);
+    fsync(&mut a);
+    fsync(&mut b);
+    let read = state(&a, PLAN);
+    // Concluded on the other side (the phone of B), then exchanged.
+    let there = task_of(&b, 1).id;
+    b.complete_task(there).unwrap();
+    fsync(&mut b);
+    fsync(&mut a);
+
+    let result = revise(&mut a, &case_revision(&read), false);
+    assert_eq!(result["ids_provisional"], true);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document", "changes.tasks[1]", "changes.tasks[3]"],
+        "{result}"
+    );
+    assert_eq!(paths(&result, "refused"), ["changes.tasks[2]"]);
+    assert!(!a.list_offline_outbox().unwrap().is_empty(), "queued");
+    fsync(&mut a);
+    fsync(&mut b);
+    fsync(&mut a);
+    for (who, store) in [("a", &a), ("b", &b)] {
+        assert_eq!(record_text(store), NEW_TEXT, "{who}");
+        assert_eq!(task_of(store, 0).notes, "nota 1 revista", "{who}");
+        assert_eq!(task_of(store, 2).notes, "nota 3 revista", "{who}");
+        let concluded = task_of(store, 1);
+        assert_eq!(concluded.notes, "nota 2", "{who}");
+        assert_eq!(concluded.status, "concluida", "{who}");
+        assert!(
+            store.list_sync_conflicts().unwrap().is_empty(),
+            "{who}: {:?}",
+            store.list_sync_conflicts().unwrap()
+        );
+        let versions = store.capture_versions(record_id(store)).unwrap();
+        assert!(
+            versions.iter().any(|v| v.capture.text == ORIGINAL_TEXT),
+            "{who}"
+        );
+    }
+    assert!(a.list_offline_outbox().unwrap().is_empty());
+}
+
+// ------------------------------------------------------- the command --
+
+/// The options, and the `--saida` file created before the library is
+/// looked at.
+#[test]
+fn the_command_line_is_checked_and_the_output_comes_first() {
+    use crate::plan_revision::{execute, parse_cli};
+    let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let options = parse_cli(&args(&["--dry-run", "r.json", "--saida", "s.json"])).unwrap();
+    assert_eq!(options.file, "r.json");
+    assert!(options.dry_run);
+    assert_eq!(options.output.as_deref(), Some("s.json"));
+    for (list, expected) in [
+        (&["r.json", "--sim"][..], "Opção desconhecida: --sim"),
+        (&["--dry-run"][..], "Informe o nome do arquivo"),
+        (&["a.json", "b.json"][..], "Informe um só arquivo"),
+        (
+            &["r.json", "--saida"][..],
+            "Informe o arquivo depois de --saida",
+        ),
+    ] {
+        let said = parse_cli(&args(list)).unwrap_err().to_string();
+        assert!(said.contains(expected), "{list:?}: {said}");
+        assert!(said.contains("Uso: --revise-plan"), "{said}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("dados");
+    let file = dir.path().join("revisao.json");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&json!({"request_id": REVISION, "changes": {"tasks": [
+            {"uid": uid(PLAN, 0), "version": 1, "content_sha256": "0".repeat(64), "set": {"notes": "x"}}
+        ]}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = dir.path().join("saida.json");
+    let options = crate::plan_revision::CliOptions {
+        file: file.display().to_string(),
+        dry_run: false,
+        output: Some(out.display().to_string()),
+    };
+    let error = execute(
+        &options,
+        &crate::cli_output::Place::folder(&data),
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Ainda não há acervo"), "{error}");
+    assert!(!data.join("acervo.sqlite3").exists());
+    let answer: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(answer["ok"], false);
+
+    // A revision with a refused change: the whole report, then exit code 8.
+    let mut store = Store::open(&data.join("acervo.sqlite3")).unwrap();
+    post(&mut store);
+    drop(store);
+    let out = dir.path().join("saida-2.json");
+    let options = crate::plan_revision::CliOptions {
+        output: Some(out.display().to_string()),
+        ..options
+    };
+    let mut stdout = Vec::new();
+    let error = execute(
+        &options,
+        &crate::cli_output::Place::folder(&data),
+        &mut stdout,
+    )
+    .unwrap_err();
+    assert_eq!(crate::cli_output::motivo_of(&error), "mudancas_recusadas");
+    let refusal = error
+        .downcast_ref::<crate::cli_output::Refusal>()
+        .expect("a refusal with its exit code");
+    assert_eq!(refusal.exit_code, crate::plan_revision::EXIT_SOME_REFUSED);
+    let answer: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(answer["ok"], true);
+    assert_eq!(paths(&answer, "refused"), ["changes.tasks[1]"]);
+    assert_eq!(answer["content_in_clear"], true);
+}

@@ -55,6 +55,10 @@ pub mod paths;
 /// `--import-plan`: a record and its tasks from one JSON file (the desktop command line).
 #[cfg(feature = "desktop")]
 pub mod plan_import;
+/// `--revise-plan`: edits of a manual record and its tasks, addressed by
+/// identity, each one accepted or refused alone (the desktop command line).
+#[cfg(feature = "desktop")]
+pub mod plan_revision;
 /// "Cópia portátil (com senha)": the library in one `.pontecopia` file.
 pub mod portable_copy;
 pub mod projection;
@@ -199,6 +203,10 @@ mod plano_projetos_tests;
 /// is behind becomes the current version everywhere (tests only).
 #[cfg(test)]
 mod relogio_tests;
+/// `--revise-plan`: the case of the proposal, the version and the content,
+/// the receipt, the dry run and the shared folder (tests only).
+#[cfg(test)]
+mod revisao_plano_tests;
 /// A task form open during a folder exchange: the version it expects and
 /// the question of the unsaved task (tests only).
 #[cfg(test)]
