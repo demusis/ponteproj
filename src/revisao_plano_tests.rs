@@ -1625,3 +1625,249 @@ fn a_started_change_written_and_changed_since_is_refused() {
         .contains("interrompida"));
     assert_eq!(task_of(&store, 1).notes, "editada depois");
 }
+
+// --------------------------------------- the re-check of 9424c1c (N1-N4) --
+
+/// Points the client at a main computer that does not answer, or back at
+/// the one that serves it.
+fn reach(client: &mut Store, url: &str) {
+    let mut cfg = client.load_intranet_config().unwrap();
+    cfg.host_url = url.to_owned();
+    client.save_intranet_config(&cfg).unwrap();
+}
+const NOWHERE: &str = "http://127.0.0.1:1";
+
+/// The colleague (or the phone) changes, on the main computer, the text of
+/// the record and the notes of the fourth task.
+fn colleague_edits(host: &mut Store) {
+    let record = record_id(host);
+    host.update_manual_document(
+        record,
+        &ManualFields {
+            kind: "reuniao".into(),
+            title: "Reunião com o fornecedor".into(),
+            origin: "Fornecedor X".into(),
+            document_date: "2026-11-25".into(),
+            text: "Escrito no principal.".into(),
+        },
+    )
+    .unwrap();
+    let mut task = task_of(host, 3);
+    task.notes = "anotada no principal".into();
+    host.save_task(&task).unwrap();
+}
+
+/// The record's text, the fourth task to the Lixeira and the notes of the
+/// first task.
+fn connected_revision(read: &Value) -> Value {
+    json!({
+        "request_id": REVISION,
+        "changes": {
+            "document": with(doc_reading(read), json!({"text": NEW_TEXT})),
+            "tasks": [
+                with(task_reading(read, 3), json!({"trash": true})),
+                with(task_reading(read, 0), json!({"set": {"notes": "nota 1 revista"}})),
+            ]
+        }
+    })
+}
+
+/// N1. On a connected computer that cannot synchronise first, the record
+/// edit and the Lixeira (which carry no version the main computer checks)
+/// are refused with `sem_sincronia` and stay pending; `set` goes, queued,
+/// checked by the main computer when it arrives. The dry run says the same.
+/// When the main computer answers again, the same command checks them again:
+/// the colleague's text stays and the task stays out of the Lixeira.
+///
+/// Red on `9424c1c`: the three changes are applied against the old copy,
+/// and on the way back the revision's text goes over the colleague's and
+/// the task he changed goes to the Lixeira.
+#[test]
+fn a_connected_computer_that_cannot_sync_holds_back_the_record_and_the_lixeira() {
+    let (_dir, mut host, server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    colleague_edits(&mut host);
+    reach(&mut client, NOWHERE);
+    for dry_run in [true, false] {
+        let result = revise(&mut client, &connected_revision(&read), dry_run);
+        assert_eq!(
+            paths(&result, "refused"),
+            ["changes.document", "changes.tasks[1]"],
+            "{result}"
+        );
+        assert_eq!(paths(&result, "applied"), ["changes.tasks[2]"], "{result}");
+        for refused in entries(&result, "refused") {
+            assert_eq!(refused["motivo"], "sem_sincronia", "{result}");
+            let said = refused["reason"].as_str().unwrap();
+            assert!(said.contains("computador principal"), "{said}");
+            assert!(said.contains("não foi aplicada"), "{said}");
+        }
+    }
+    // What went is queued, and the answer says so.
+    let queued = revise(&mut client, &connected_revision(&read), false);
+    assert!(
+        queued["avisos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("na fila")),
+        "{queued}"
+    );
+    // The main computer answers again: the same command checks the pending
+    // changes against what is there now.
+    reach(&mut client, &format!("http://{}", server.local_addr()));
+    let again = revise(&mut client, &connected_revision(&read), false);
+    assert_eq!(
+        paths(&again, "refused"),
+        ["changes.document", "changes.tasks[1]"],
+        "{again}"
+    );
+    assert!(entries(&again, "refused")
+        .iter()
+        .all(|r| r["motivo"] == "alterado_depois_da_leitura"));
+    client.sync_from_host(false).unwrap();
+    assert_eq!(record_text(&host), "Escrito no principal.");
+    let fourth = task_of(&host, 3);
+    assert_eq!(fourth.notes, "anotada no principal");
+    assert!(!crate::trash::contains(&host.conn, Kind::Task, fourth.id).unwrap());
+    assert_eq!(task_of(&host, 0).notes, "nota 1 revista");
+}
+
+/// N2. On a connected computer the answer says whether the changes were
+/// sent to the main computer or wait in the queue here.
+///
+/// Red on `9424c1c`: it always says they were sent.
+#[test]
+fn the_connected_notice_says_sent_or_queued() {
+    let (_dir, _host, server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    let first = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 0), json!({"set": {"notes": "x"}}))]}
+    });
+    let sent = revise(&mut client, &first, false);
+    let said = |result: &Value| {
+        result["avisos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert!(said(&sent).contains("enviadas"), "{sent}");
+    assert!(!said(&sent).contains("na fila"), "{sent}");
+    reach(&mut client, NOWHERE);
+    let second = json!({
+        "request_id": REVISION_2,
+        "changes": {"tasks": [with(task_reading(&read, 1), json!({"set": {"notes": "y"}}))]}
+    });
+    let queued = revise(&mut client, &second, false);
+    assert!(said(&queued).contains("na fila"), "{queued}");
+    drop(server);
+}
+
+/// N3. When a connected write is going to land here (queued: the main
+/// computer stopped answering after the synchronisation), the record is
+/// checked and written in one transaction of the library, as in the other
+/// modes: no other writer gets in between.
+///
+/// Red on `9424c1c`: on a connected computer the check and the write are
+/// never in a transaction.
+#[test]
+fn a_connected_write_that_stays_here_is_checked_and_written_in_one_transaction() {
+    let (dir, _host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    // After the synchronisation of the revision, the main computer stops
+    // answering and an older change waits in the queue.
+    between_check_and_write(|store| {
+        reach(store, NOWHERE);
+        let mut task = task_of(store, 2);
+        task.notes = "outra mudança, na fila".into();
+        store.save_task(&task).unwrap();
+        assert!(!store.list_offline_outbox().unwrap().is_empty());
+    });
+    let path = dir.path().join("client.sqlite3");
+    let blocked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = blocked.clone();
+    crate::plan_revision::hooks::INSIDE_CHECKED_WRITE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+            match other.execute_batch("BEGIN IMMEDIATE") {
+                Ok(()) => other.execute_batch("ROLLBACK").unwrap(),
+                Err(_) => seen.set(true),
+            }
+        }))
+    });
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"document": with(doc_reading(&read), json!({"text": NEW_TEXT}))}
+    });
+    let result = revise(&mut client, &revision, false);
+    assert_eq!(paths(&result, "applied"), ["changes.document"], "{result}");
+    assert!(blocked.get(), "the check and the write hold the write lock");
+    assert_eq!(record_text(&client), NEW_TEXT);
+}
+
+/// N4. A revision refused for its file (a name to correct) synchronises
+/// nothing: what the main computer has is not brought here by it.
+///
+/// Red on `9424c1c`: it synchronises first, then refuses.
+#[test]
+fn a_revision_refused_for_its_file_synchronises_nothing() {
+    let (_dir, mut host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    colleague_edits(&mut host);
+    let revision = json!({
+        "request_id": REVISION,
+        "changes": {"tasks": [with(task_reading(&read, 0), json!({"set": {"categories": ["Inexistente"]}}))]}
+    });
+    let said = refusal(&mut client, &revision);
+    assert!(
+        said.contains("changes.tasks[1].set.categories[1]"),
+        "{said}"
+    );
+    assert_eq!(task_of(&client, 3).notes, "", "nothing was brought here");
+    assert_eq!(record_text(&client), ORIGINAL_TEXT);
+}
+
+/// N4. With a window of the library open, the revision does not
+/// synchronise (the window does, and two exchanges never run together, as
+/// for `--sync`): the record edit and the Lixeira are refused with
+/// `sem_sincronia`, saying why; `set` goes.
+///
+/// Red on `9424c1c`: it synchronises beside the window and applies all.
+#[cfg(windows)]
+#[test]
+fn with_the_window_open_a_connected_revision_holds_back_the_record_and_the_lixeira() {
+    let (dir, mut host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    colleague_edits(&mut host);
+    let crate::single_instance::Window::Mine(_window) = crate::single_instance::acquire(dir.path())
+    else {
+        panic!("the window of the library")
+    };
+    let result = revise(&mut client, &connected_revision(&read), false);
+    assert_eq!(
+        paths(&result, "refused"),
+        ["changes.document", "changes.tasks[1]"],
+        "{result}"
+    );
+    for refused in entries(&result, "refused") {
+        assert_eq!(refused["motivo"], "sem_sincronia");
+        assert!(refused["reason"].as_str().unwrap().contains("aberto"));
+    }
+    assert_eq!(paths(&result, "applied"), ["changes.tasks[2]"]);
+    assert_eq!(record_text(&host), "Escrito no principal.");
+}

@@ -2160,6 +2160,8 @@ impl Store {
                 if sha.as_deref() != Some(read.sha.as_str()) {
                     return Ok(store.refused_now("document", id, read.version));
                 }
+                #[cfg(test)]
+                hooks::inside_checked_write();
                 let row = store
                     .doc_row(id)?
                     .context("O registro não foi encontrado.")?;
@@ -2179,6 +2181,8 @@ impl Store {
                 if sha.as_deref() != Some(read.sha.as_str()) {
                     return Ok(store.refused_now("document", id, read.version));
                 }
+                #[cfg(test)]
+                hooks::inside_checked_write();
                 store.trash_item(Target {
                     kind: Kind::Document,
                     id,
@@ -2193,6 +2197,8 @@ impl Store {
                 if now["content_sha256"].as_str() != Some(read.sha.as_str()) {
                     return Ok(store.refused_now("task", id, read.version));
                 }
+                #[cfg(test)]
+                hooks::inside_checked_write();
                 store.trash_item(Target {
                     kind: Kind::Task,
                     id,
@@ -2402,6 +2408,16 @@ pub(crate) mod hooks {
         /// written (after its check): what a save of the window does when
         /// it lands there.
         pub(crate) static BEFORE_WRITE: RefCell<Option<Edit>> = RefCell::new(None);
+        /// Runs once inside the write of the record or of the Lixeira, right
+        /// after the item was checked again and before it is written.
+        pub(crate) static INSIDE_CHECKED_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Runs [`INSIDE_CHECKED_WRITE`] when one is set.
+    pub(crate) fn inside_checked_write() {
+        if let Some(hook) = INSIDE_CHECKED_WRITE.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
     }
 
     /// The receipt of `revision` as a run that stopped at once leaves it:
