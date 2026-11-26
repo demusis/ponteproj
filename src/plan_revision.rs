@@ -2765,6 +2765,11 @@ pub fn parse_cli(args: &[String]) -> Result<CliOptions> {
     })
 }
 
+/// Reads the revision file at `file`, as the command reads it.
+pub fn load_revision(file: &Path) -> Result<Revision> {
+    parse_revision(&plan_import::read_limited(&file.display().to_string())?)
+}
+
 /// What the command says when it did nothing.
 const NOTHING_DONE: &str = "Nada foi revisado.";
 /// What a busy library leaves (a run may have applied some changes).

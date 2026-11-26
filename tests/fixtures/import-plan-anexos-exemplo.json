@@ -1,0 +1,22 @@
+{
+  "request_id": "2e6b9c4d-1a3f-4e5b-9c7d-8f0a1b2c3d4e",
+  "document": {
+    "title": "Manifestação técnica sobre a proposta do fornecedor",
+    "text": "A manifestação técnica de 29/10/2026 fundamenta a mudança de orientação.",
+    "type": "reuniao",
+    "date": "2026-11-25",
+    "origin": "Fornecedor X",
+    "attachments": [
+      {"path": "document.pdf", "description": "Manifestação técnica de 29/10/2026"}
+    ]
+  },
+  "tasks": [
+    {
+      "title": "Examinar a manifestação técnica",
+      "action": "examinar",
+      "due_date": "2026-12-01",
+      "attachments": [{"path": "document.pdf", "description": "Cópia para o exame"}]
+    },
+    {"title": "Responder ao fornecedor", "action": "responder"}
+  ]
+}

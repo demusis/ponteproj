@@ -199,6 +199,9 @@ pub mod mapper;
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]
 mod pacote_tests;
+/// Attachments in plans: `--import-plan` and `--revise-plan` (tests only).
+#[cfg(test)]
+mod plano_anexos_tests;
 /// `--import-plan` with projects, categories and `without_document`
 /// (tests only).
 #[cfg(test)]

@@ -2881,6 +2881,11 @@ pub(crate) fn read_limited(file: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Reads the plan file at `file`, as the command reads it.
+pub fn load_plan(file: &Path) -> Result<Plan> {
+    parse_plan(&read_limited(&file.display().to_string())?)
+}
+
 /// Exit code of a plan that WAS applied but whose result could not be
 /// written to the `--saida` file (the JSON is on the standard output).
 pub const EXIT_APPLIED_UNREPORTED: i32 = 3;

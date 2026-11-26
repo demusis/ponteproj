@@ -1,0 +1,22 @@
+{
+  "request_id": "7c3d5e6f-8a9b-4c0d-9e1f-2a3b4c5d6e7f",
+  "changes": {
+    "document": {
+      "reference": "pedido:2e6b9c4d-1a3f-4e5b-9c7d-8f0a1b2c3d4e",
+      "version": 1,
+      "content_sha256": "5d0f2a4c8e1b3d7f9a6c2e4b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f",
+      "attachments": [
+        {"path": "document.pdf", "description": "Manifestação técnica de 29/10/2026"}
+      ]
+    },
+    "tasks": [
+      {
+        "uid": "2d8a1572-aaf4-8132-9a28-f45f238d7132",
+        "version": 1,
+        "content_sha256": "8c1e3a5f7b9d2c4e6a8f0b1d3c5e7a9b2d4f6c8e0a1b3d5f7c9e2a4b6d8f0c1e",
+        "set": {"notes": "Conferir a manifestação anexada."},
+        "attachments": [{"path": "document.pdf"}]
+      }
+    ]
+  }
+}

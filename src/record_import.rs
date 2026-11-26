@@ -518,6 +518,13 @@ thread_local! {
     static DIE_AFTER_FILES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Test hook: the next import through the main computer "dies" right after
+/// `files` of its files went through.
+#[cfg(test)]
+pub(crate) fn die_after_files(files: usize) {
+    DIE_AFTER_FILES.with(|limit| limit.set(Some(files)));
+}
+
 #[cfg(test)]
 fn simulated_death(files_sent: usize) -> Option<Error> {
     DIE_AFTER_FILES.with(|limit| {
