@@ -155,6 +155,180 @@ impl Store {
         }
         Ok(value)
     }
+
+    /// Runs `work` as ONE write transaction of the library: what it writes,
+    /// through any number of [`write_tx`], commits together when it answers
+    /// `Ok`, and none of it does when it fails or panics. A crash in the
+    /// middle leaves the same as a failure: SQLite never keeps what did not
+    /// commit. Inside a transaction already, it is a savepoint of it.
+    pub(crate) fn in_one_transaction<T>(
+        &mut self,
+        work: impl FnOnce(&mut Store) -> Result<T>,
+    ) -> Result<T> {
+        let nested = !self.conn.is_autocommit();
+        self.conn.execute_batch(if nested {
+            "SAVEPOINT ponte_one"
+        } else {
+            "BEGIN IMMEDIATE"
+        })?;
+        let _enclosing = Enclosing::mark(&self.conn);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)));
+        match outcome {
+            // The database undid the transaction under `work` (disk full,
+            // out of memory) and `work` went on: none of it is kept.
+            Ok(Ok(_)) if self.conn.is_autocommit() => {
+                self.abandon_transaction(nested);
+                bail!("{TRANSACTION_LOST}")
+            }
+            Ok(Ok(value)) => {
+                match self.conn.execute_batch(if nested {
+                    "RELEASE ponte_one"
+                } else {
+                    "COMMIT"
+                }) {
+                    Ok(()) => Ok(value),
+                    Err(error) => {
+                        self.abandon_transaction(nested);
+                        Err(error.into())
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                self.abandon_transaction(nested);
+                Err(error)
+            }
+            Err(panic) => {
+                self.abandon_transaction(nested);
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// Rolls back what [`Store::in_one_transaction`] began, and forgets the
+    /// reads memoized inside it: they may describe rows that are gone now
+    /// (the count of changes a rollback undoes stays counted).
+    fn abandon_transaction(&self, nested: bool) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch(if nested {
+                "ROLLBACK TO ponte_one; RELEASE ponte_one"
+            } else {
+                "ROLLBACK"
+            });
+        }
+        *self.read_cache.borrow_mut() = ReadCache::default();
+    }
+}
+
+/// What a save is told when the database undid its transaction in the
+/// middle (disk full, out of memory) in a step that swallowed the error.
+pub(crate) const TRANSACTION_LOST: &str = "O banco de dados desfez a gravação no meio do caminho (disco cheio ou falta de memória?); nada foi salvo. Tente de novo.";
+
+thread_local! {
+    /// The connections of this thread, by address, inside
+    /// [`Store::in_one_transaction`].
+    static ENCLOSED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn conn_key(conn: &Connection) -> usize {
+    std::ptr::from_ref(conn) as usize
+}
+
+/// Marks a connection as inside [`Store::in_one_transaction`] while it
+/// lives (the connection does not move: the store is borrowed meanwhile).
+struct Enclosing(usize);
+
+impl Enclosing {
+    fn mark(conn: &Connection) -> Self {
+        let key = conn_key(conn);
+        ENCLOSED.with(|e| e.borrow_mut().push(key));
+        Self(key)
+    }
+}
+
+impl Drop for Enclosing {
+    fn drop(&mut self) {
+        ENCLOSED.with(|e| {
+            let mut e = e.borrow_mut();
+            if let Some(at) = e.iter().rposition(|key| *key == self.0) {
+                e.remove(at);
+            }
+        });
+    }
+}
+
+/// A write transaction of the library that nests in the one already open on
+/// its connection. Outside any transaction it is the transaction every write
+/// always opened (`BEGIN IMMEDIATE`). Inside one (a change applied here and
+/// queued with it, [`Store::in_one_transaction`]) it is a savepoint of it:
+/// its commit keeps its writes in the enclosing transaction, which commits
+/// or rolls back all of them at once, and dropping it uncommitted undoes its
+/// own writes only, as its rollback always did. On a connection inside
+/// [`Store::in_one_transaction`] found outside any transaction (the database
+/// undid it, and the step that met the error swallowed it) it refuses:
+/// committed alone, its writes would outlive the change they belong to.
+pub(crate) struct WriteTx<'c> {
+    conn: &'c Connection,
+    /// The transaction it opened; `None` when it is a savepoint.
+    own: Option<rusqlite::Transaction<'c>>,
+    /// A savepoint not released yet.
+    open: bool,
+}
+
+/// The savepoint of a nested [`WriteTx`]: a release or a rollback names the
+/// innermost one of that name, which is its own.
+const NESTED_TX: &str = "ponte_nested";
+
+/// Opens a [`WriteTx`] on `conn`.
+pub(crate) fn write_tx(conn: &Connection) -> Result<WriteTx<'_>> {
+    if conn.is_autocommit() {
+        ensure!(
+            !ENCLOSED.with(|e| e.borrow().contains(&conn_key(conn))),
+            "{TRANSACTION_LOST}"
+        );
+        let own = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        return Ok(WriteTx {
+            conn,
+            own: Some(own),
+            open: false,
+        });
+    }
+    conn.execute_batch(&format!("SAVEPOINT {NESTED_TX}"))?;
+    Ok(WriteTx {
+        conn,
+        own: None,
+        open: true,
+    })
+}
+
+impl WriteTx<'_> {
+    pub(crate) fn commit(mut self) -> rusqlite::Result<()> {
+        match self.own.take() {
+            Some(own) => own.commit(),
+            None => {
+                self.conn.execute_batch(&format!("RELEASE {NESTED_TX}"))?;
+                self.open = false;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for WriteTx<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for WriteTx<'_> {
+    fn drop(&mut self) {
+        // A transaction of its own rolls itself back when dropped.
+        if self.open && !self.conn.is_autocommit() {
+            let _ = self
+                .conn
+                .execute_batch(&format!("ROLLBACK TO {NESTED_TX}; RELEASE {NESTED_TX}"));
+        }
+    }
 }
 
 /// Every table of the library (not SQLite's own).
@@ -973,9 +1147,7 @@ impl Store {
         if let Some(hook) = crate::idents::hooks::BEFORE_IMPORT_TX.with(|h| h.borrow_mut().take()) {
             hook(&self.conn);
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         // Queued inside this transaction (shared-folder mode): the queue
         // entries carry the identities of the rows it inserts. A rollback
         // closes the log again.
@@ -1493,9 +1665,7 @@ impl Store {
         }
         let actor = self.active_actor();
         let payload = encode(&note)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         require_document(&tx, id)?;
         crate::intranet::record_mutation(
             &tx,
@@ -1591,9 +1761,7 @@ impl Store {
             body: body.into(),
             provenance: provenance.cloned(),
         })?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         require_capture(&tx, id, capture_id)?;
         tx.execute(
             "INSERT INTO drafts(document_id,capture_id,payload,created_at) VALUES(?1,?2,?3,?4)",
@@ -1755,9 +1923,7 @@ impl Store {
         }
         let actor = self.active_actor();
         let payload = encode(analysis)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         require_capture(&tx, id, analysis.capture_id)?;
         tx.execute(
             "INSERT INTO analyses(document_id,capture_id,payload,created_at) VALUES(?1,?2,?3,?4)",
@@ -1798,9 +1964,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         // What was kept of the conferences of its drafts goes with it.
         tx.execute(
             "DELETE FROM draft_conferences WHERE document_identity IN (SELECT hex(identity_hash) FROM documents WHERE id=?1)",
@@ -2551,16 +2715,12 @@ fn finish_import_extras(
     Ok(added.len())
 }
 
-fn next_manual_number(tx: &rusqlite::Transaction<'_>, kind_prefix: &str) -> Result<String> {
+fn next_manual_number(tx: &Connection, kind_prefix: &str) -> Result<String> {
     next_manual_number_in(tx, kind_prefix, None)
 }
 
 /// Same, in a given year (the current one when `None`).
-fn next_manual_number_in(
-    tx: &rusqlite::Transaction<'_>,
-    kind_prefix: &str,
-    year: Option<&str>,
-) -> Result<String> {
+fn next_manual_number_in(tx: &Connection, kind_prefix: &str, year: Option<&str>) -> Result<String> {
     let year = year
         .map(str::to_owned)
         .unwrap_or_else(|| chrono::Local::now().format("%Y").to_string());

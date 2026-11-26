@@ -123,7 +123,8 @@ fn notes_of(path: &Path) -> Vec<String> {
 /// by another draft under the same number (as an adoption reusing numbers
 /// does). The queue entry must never carry the identity of the newcomer:
 /// it carries the identity the draft was given when it was created, or
-/// none.
+/// none. (The row and its queue entry now commit together, so the hook runs
+/// after both: see `fila_atomica_tests`.)
 #[test]
 fn f2a_01_a_number_reused_after_the_commit_never_lends_its_identity() {
     let dir = tempfile::tempdir().unwrap();

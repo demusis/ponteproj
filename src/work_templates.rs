@@ -22,7 +22,7 @@ use crate::{
     storage::Store,
 };
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1271,9 +1271,7 @@ impl Store {
         }
         let actor = self.active_actor();
         let uid = template.uid.clone();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let existing: Option<(i64, String, String, i64)> = tx
             .query_row(
                 "SELECT id,status,payload,current_version FROM work_templates WHERE uid=?1",
@@ -1538,9 +1536,7 @@ impl Store {
         }
         let blocks = self.list_blocks()?;
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (template_id, current_status, blob): (i64, String, Vec<u8>) = tx
             .query_row(
                 "SELECT id,status,payload FROM work_templates WHERE uid=?1",
@@ -1714,9 +1710,7 @@ impl Store {
             "Este modelo foi usado em minutas. Arquive-o em vez de apagar, para o histórico continuar legível."
         );
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (template_id, blob): (i64, Vec<u8>) = tx
             .query_row(
                 "SELECT id,payload FROM work_templates WHERE uid=?1",
@@ -1812,9 +1806,7 @@ impl Store {
         let uid = block.uid.clone();
         let incoming = block.versions.last().cloned().unwrap_or_default();
         let timestamp = now();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let existing: Option<(i64, String, Vec<u8>)> = tx
             .query_row(
                 "SELECT id,status,payload FROM instruction_blocks WHERE uid=?1",
@@ -1971,9 +1963,7 @@ impl Store {
                 .context("A instrução não voltou do computador principal.");
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (block_id, current_status, blob): (i64, String, Vec<u8>) = tx
             .query_row(
                 "SELECT id,status,payload FROM instruction_blocks WHERE uid=?1",
@@ -2083,9 +2073,7 @@ impl Store {
             users.join(", ")
         );
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (block_id, blob): (i64, Vec<u8>) = tx
             .query_row(
                 "SELECT id,payload FROM instruction_blocks WHERE uid=?1",
@@ -2141,9 +2129,7 @@ impl Store {
         let actor = self.active_actor();
         let uid = example.uid.clone();
         let timestamp = now();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let template_id: i64 = tx
             .query_row(
                 "SELECT id FROM work_templates WHERE uid=?1",
@@ -2253,9 +2239,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (example_id, blob): (i64, Vec<u8>) = tx
             .query_row(
                 "SELECT id,payload FROM template_examples WHERE uid=?1",
@@ -2310,9 +2294,7 @@ impl Store {
         if !plausible {
             stored.created_at = now();
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let belongs: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM captures WHERE id=?1 AND document_id=?2)",
             params![stored.capture_id, stored.document_id],

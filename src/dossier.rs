@@ -452,9 +452,7 @@ impl Store {
         };
         use sha2::{Digest, Sha256};
         let hash = Sha256::digest(kind.as_bytes());
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         for id in [source, target] {
             let count: i64 = tx.query_row(
                 "SELECT count(*) FROM document_links WHERE source_id=?1 OR target_id=?1",
@@ -516,9 +514,7 @@ impl Store {
         use sha2::{Digest, Sha256};
         let kind = JUNTADA_LINK_KIND;
         let hash = Sha256::digest(kind.as_bytes());
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let mut created = 0;
         for (child, parent, number) in pairs {
             let exists: bool = tx.query_row(
@@ -579,9 +575,7 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         ensure!(
             tx.execute(
                 "UPDATE document_links SET active=?1 WHERE id=?2",

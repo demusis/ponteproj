@@ -632,9 +632,7 @@ impl Store {
             }
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let before = crate::trash::require_active_task(&tx, task_id)?;
         if let Some(target) = document_id {
             crate::trash::require_active_document(&tx, target)?;
@@ -724,9 +722,7 @@ impl Store {
             }
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let saved = write_task_with_graph(&tx, &actor, task, expected_version, None, no_project)?;
         tx.commit()?;
         if saved.status == "concluida" && !self.cascade_suppressed {
@@ -793,9 +789,7 @@ impl Store {
             );
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let mut graph = load_task_graph(&tx)?;
         let mut ids = Vec::with_capacity(tasks.len());
         let mut created = 0;
@@ -829,7 +823,7 @@ impl Store {
 /// version check, team log) and returns it as stored. `save_task_checked`
 /// and the task created from an atendimento share it.
 pub(crate) fn write_task(
-    tx: &rusqlite::Transaction,
+    tx: &rusqlite::Connection,
     actor: &str,
     task: &Task,
     expected_version: Option<i64>,
@@ -874,7 +868,7 @@ pub(crate) fn task_by_uid(conn: &Connection, uid: &str) -> Result<Option<(i64, V
 
 type TaskGraph = std::collections::BTreeMap<i64, Task>;
 
-fn load_task_graph(tx: &rusqlite::Transaction) -> Result<TaskGraph> {
+fn load_task_graph(tx: &rusqlite::Connection) -> Result<TaskGraph> {
     let mut statement = tx.prepare("SELECT t.id,t.payload FROM tasks t WHERE NOT EXISTS(SELECT 1 FROM trash x WHERE x.kind='task' AND x.item_id=t.id) AND NOT EXISTS(SELECT 1 FROM trash x WHERE x.kind='document' AND x.item_id=t.document_id)")?;
     let rows = statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
     let mut graph = TaskGraph::new();
@@ -892,7 +886,7 @@ fn load_task_graph(tx: &rusqlite::Transaction) -> Result<TaskGraph> {
 }
 
 fn write_task_with_graph(
-    tx: &rusqlite::Transaction,
+    tx: &rusqlite::Connection,
     actor: &str,
     task: &Task,
     expected_version: Option<i64>,

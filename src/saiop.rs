@@ -1174,9 +1174,12 @@ impl Store {
         number: &str,
         outcome: Result<()>,
     ) -> Result<()> {
+        // In a transaction of its own (or of the change that caused it):
+        // never committed alone after the database undid that change.
+        let tx = crate::storage::write_tx(&self.conn)?;
         match outcome {
             Ok(()) => {
-                self.conn.execute(
+                tx.execute(
                     "DELETE FROM saiop_auto_failures WHERE document_id = ?1",
                     params![document_id],
                 )?;
@@ -1188,13 +1191,14 @@ impl Store {
                     message: format!("{error:#}"),
                     at: Utc::now().to_rfc3339(),
                 };
-                self.conn.execute(
+                tx.execute(
                     "INSERT INTO saiop_auto_failures(document_id, payload) VALUES(?1, ?2)
                      ON CONFLICT(document_id) DO UPDATE SET payload = excluded.payload",
                     params![document_id, seal(&serde_json::to_vec(&failure)?)?],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1386,9 +1390,7 @@ impl Store {
         }
 
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let id = Self::write_attendance(&tx, &actor, attendance, expected_version, by_person)?;
         tx.commit()?;
         Ok(id)
@@ -1397,7 +1399,7 @@ impl Store {
     /// Writes an atendimento inside the caller's transaction (events for
     /// status and assignee changes, version check, team log).
     fn write_attendance(
-        tx: &rusqlite::Transaction,
+        tx: &rusqlite::Connection,
         actor: &str,
         attendance: &SaiopAttendance,
         expected_version: Option<i64>,
@@ -1948,9 +1950,7 @@ impl Store {
         );
         let actor = self.active_actor();
         let now = Utc::now().to_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
 
         let duplicate: Option<i64> = tx
             .query_row(
@@ -2069,9 +2069,7 @@ impl Store {
         }
 
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
 
         let mut rows = Vec::new();
         {
@@ -2212,9 +2210,7 @@ impl Store {
         expected_version: Option<i64>,
     ) -> Result<Option<i64>> {
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let mut att = load_attendance_tx(&tx, attendance_id)?;
         let task_id = match task {
             Some(task) => {
@@ -2263,9 +2259,7 @@ impl Store {
             };
         }
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let (document_id, blob): (Option<i64>, Vec<u8>) = tx
             .query_row(
                 "SELECT document_id, payload FROM saiop_attendances WHERE id = ?1",

@@ -19,7 +19,7 @@ use crate::{
     storage::Store,
 };
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the extraction changes in a way that should redo the
@@ -598,6 +598,23 @@ pub struct ExampleFile {
     pub text: String,
 }
 
+/// What the library holds now about attachment `attachment_id` (without
+/// its bytes).
+fn stored_meta(
+    conn: &Connection,
+    attachment_id: i64,
+) -> Result<crate::attachments::AttachmentMeta> {
+    let blob: Vec<u8> = conn
+        .query_row(
+            "SELECT metadata FROM attachments WHERE id=?1",
+            [attachment_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("Anexo não encontrado.")?;
+    Ok(serde_json::from_slice(&unseal(&blob)?)?)
+}
+
 /// Only files of examples have their text kept: an attachment of a
 /// document, task or atendimento is refused here.
 fn require_example_file(conn: &Connection, attachment_id: i64) -> Result<()> {
@@ -635,11 +652,26 @@ impl Store {
                 .attachment_text(attachment_id)?
                 .context("O texto não voltou do computador principal.");
         }
+        let value = self.read_attachment_text(attachment_id)?;
+        self.store_attachment_text(value)
+    }
+
+    /// The text of the file of an example, extracted from the bytes stored
+    /// now; nothing is written. Slow for a large PDF (up to `PDF_TIMEOUT`):
+    /// a change queued here reads it before taking the write lock, and only
+    /// [`Store::store_attachment_text`] runs inside the transaction.
+    pub(crate) fn read_attachment_text(&self, attachment_id: i64) -> Result<AttachmentText> {
+        require_example_file(&self.conn, attachment_id)?;
         let (meta, bytes) = self.attachment_bytes(attachment_id)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::DURING_EXTRACTION.with(|h| h.borrow_mut().take())
+        {
+            pause();
+        }
         let extracted = extract(&meta.name, &bytes);
-        let value = AttachmentText {
+        Ok(AttachmentText {
             attachment_id,
-            sha256: meta.sha256.clone(),
+            sha256: meta.sha256,
             extractor: extracted.extractor.to_owned(),
             extractor_version: EXTRACTOR_VERSION,
             status: extracted.status,
@@ -648,17 +680,32 @@ impl Store {
             note: extracted.note,
             reviewed_by: String::new(),
             created_at: now(),
-        };
+        })
+    }
+
+    /// Stores `value`, the text [`Store::read_attachment_text`] read, while
+    /// the file is still the one it was read from: another writer may have
+    /// put other content under its number since. Text is never stored for
+    /// content it did not come from.
+    pub(crate) fn store_attachment_text(
+        &mut self,
+        value: AttachmentText,
+    ) -> Result<AttachmentText> {
         let actor = self.active_actor();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
+        require_example_file(&tx, value.attachment_id)?;
+        let meta = stored_meta(&tx, value.attachment_id)?;
+        ensure!(
+            meta.sha256 == value.sha256,
+            "O arquivo “{}” mudou enquanto o texto era extraído; nada foi gravado. Extraia o texto de novo.",
+            meta.name
+        );
         write_text(&tx, &value)?;
         record_mutation(
             &tx,
             &actor,
             "attachment_text",
-            attachment_id,
+            value.attachment_id,
             None,
             "extract_attachment_text",
             None,
@@ -719,9 +766,7 @@ impl Store {
             reviewed_by: actor.clone(),
             created_at: now(),
         };
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         write_text(&tx, &value)?;
         record_mutation(
             &tx,

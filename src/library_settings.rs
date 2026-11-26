@@ -18,7 +18,7 @@ use crate::{
     work_templates::version_key,
 };
 use anyhow::{ensure, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 /// The state and the days without work (`holidays::HolidayConfig::to_text`).
@@ -146,9 +146,7 @@ impl Store {
         check(key, value)?;
         let actor = self.active_actor();
         let timestamp = chrono::Utc::now().to_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::storage::write_tx(&self.conn)?;
         let known: i64 = tx.query_row("SELECT count(*) FROM library_settings", [], |r| r.get(0))?;
         let exists = read_one(&tx, key)?.is_some();
         if seed && exists {
