@@ -1166,6 +1166,38 @@ pub(crate) fn write_limit() -> u64 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static JOURNAL_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_JOURNAL_BYTES) };
+    static JOURNAL_TRIMMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A test that needs the journal to pass its byte cap without writing
+/// 64 MiB lowers the cap, for its own thread only (and counts what left).
+#[cfg(test)]
+pub(crate) fn set_journal_bytes_for_test(bytes: usize) {
+    JOURNAL_BYTES.with(|cap| cap.set(bytes));
+    JOURNAL_TRIMMED.with(|count| count.set(0));
+}
+
+/// How many entries left the journal by its byte cap on this thread since
+/// [`set_journal_bytes_for_test`].
+#[cfg(test)]
+pub(crate) fn journal_trimmed_for_test() -> usize {
+    JOURNAL_TRIMMED.with(|count| count.get())
+}
+
+fn journal_bytes() -> usize {
+    #[cfg(test)]
+    {
+        JOURNAL_BYTES.with(|cap| cap.get())
+    }
+    #[cfg(not(test))]
+    {
+        MAX_JOURNAL_BYTES
+    }
+}
+
 fn journal_cap() -> usize {
     #[cfg(test)]
     {
@@ -1188,10 +1220,12 @@ pub fn trim_journal(journal: &mut Vec<JournalEntry>) {
             .iter()
             .map(|e| serde_json::to_vec(e).map(|v| v.len()).unwrap_or(0))
             .sum();
-        if bytes <= MAX_JOURNAL_BYTES || journal.is_empty() {
+        if bytes <= journal_bytes() || journal.is_empty() {
             break;
         }
         journal.remove(0);
+        #[cfg(test)]
+        JOURNAL_TRIMMED.with(|count| count.set(count.get() + 1));
     }
 }
 

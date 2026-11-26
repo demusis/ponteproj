@@ -1180,3 +1180,403 @@ fn the_example_files_with_attachments_are_valid() {
     let revision = load_revision(&fixtures.join("revise-plan-anexos-exemplo.json")).unwrap();
     crate::plan_revision::check_revision(&revision).unwrap();
 }
+
+// ------------------------------------------- review of 2ad113b (LOW 1-7) --
+
+/// LOW 1. A run on a connected computer that died after the main computer
+/// stored the files of a task, and before this computer applied the
+/// answers: the files are there, not here, and the mark is not set. The
+/// resume never queues a file that may already be there: with the main
+/// computer out of reach it is refused, saying what to do, and nothing is
+/// queued; when it answers, the resume synchronises first and finishes
+/// with no second copy and no card.
+///
+/// Red on `2ad113b`: out of reach, both files are applied here and queued
+/// (two cards later); in reach, the run fails on "conteúdo idêntico" and
+/// tells the person to repeat.
+#[test]
+fn a_connected_resume_synchronises_first_and_never_queues_a_file_the_main_one_may_have() {
+    let (dir, host, server, mut client) = team();
+    let folder = folder(dir.path());
+    put(&folder, "p.csv", b"p;1\n");
+    put(&folder, "q.csv", b"q;2\n");
+    let plan = plan_with(json!([]), json!([{"path": "p.csv"}, {"path": "q.csv"}]));
+    import(&mut client, &folder, &plan, false);
+    let task = task_id(&host, 0);
+    assert_eq!(names(&host, Owner::Task(task)), ["p.csv", "q.csv"]);
+    client
+        .conn
+        .execute_batch(
+            "DELETE FROM attachments WHERE owner_kind='task'; UPDATE plan_import_log SET attachments_step=0;",
+        )
+        .unwrap();
+
+    reach(&mut client, NOWHERE);
+    for dry_run in [true, false] {
+        let said = import_refusal(&mut client, &folder, &plan, dry_run);
+        assert!(
+            said.contains("incroniz") && said.contains("repita"),
+            "{said}"
+        );
+    }
+    assert!(
+        client.list_offline_outbox().unwrap().is_empty(),
+        "nothing queued"
+    );
+
+    reach(&mut client, &format!("http://{}", server.local_addr()));
+    let result = import(&mut client, &folder, &plan, false);
+    let files = result["tasks"][0]["attachments"].as_array().unwrap();
+    assert!(files.iter().all(|f| f["state"] == "present"), "{result}");
+    assert_eq!(names(&host, Owner::Task(task)), ["p.csv", "q.csv"]);
+    assert!(client.list_offline_outbox().unwrap().is_empty());
+    assert!(client.list_sync_conflicts().unwrap().is_empty());
+    let again = import(&mut client, &folder, &plan, false);
+    assert_eq!(again["created"], false, "{again}");
+}
+
+/// LOW 2 (Limit 2 of `CONTRIBUINDO.md`). The same plan run on two
+/// computers before they synchronise: each file stays once on each item;
+/// the copy of the other computer, whose item is not proven here, is kept
+/// in a card (the record's file too), and each card keeps the whole file.
+#[test]
+fn the_same_plan_on_two_computers_keeps_one_copy_and_cards_hold_the_whole_file() {
+    let (dir, _path, mut a, mut b) = two();
+    let folder = folder(dir.path());
+    let manifest = pdf("manifestação");
+    let sheet = b"item;valor\n1;2\n".to_vec();
+    put(&folder, "manifestacao.pdf", &manifest);
+    put(&folder, "planilha.csv", &sheet);
+    let plan = plan_with(
+        json!([{"path": "manifestacao.pdf"}]),
+        json!([{"path": "planilha.csv"}]),
+    );
+    import(&mut a, &folder, &plan, false);
+    import(&mut b, &folder, &plan, false);
+    fsync(&mut a);
+    fsync(&mut b);
+    fsync(&mut a);
+    fsync(&mut b);
+    let mut carded = 0;
+    for (who, store) in [("a", &a), ("b", &b)] {
+        assert_eq!(
+            names(store, Owner::Document(record_id(store))),
+            ["manifestacao.pdf"],
+            "{who}"
+        );
+        assert_eq!(
+            names(store, Owner::Task(task_id(store, 0))),
+            ["planilha.csv"],
+            "{who}"
+        );
+        for card in store.list_sync_conflicts().unwrap() {
+            if let crate::intranet::IntranetMutation::AddAttachment { data_base64, .. } =
+                &card.mutation
+            {
+                use base64::Engine;
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(data_base64)
+                    .unwrap();
+                assert!(data == manifest || data == sheet, "{who}: the whole file");
+                carded += 1;
+            }
+        }
+    }
+    assert!(carded >= 1, "the other copy is kept in a card");
+}
+
+/// LOW 3. A plan or a revision whose receipt says everything is done
+/// answers its result without its files (moved or deleted since); a file
+/// that is there and changed is still another plan; with something left to
+/// attach, the missing file is said.
+///
+/// Red on `2ad113b`: every repetition fails with "o arquivo … não existe".
+#[test]
+fn a_finished_plan_or_revision_answers_without_its_files() {
+    let (dir, mut store) = library();
+    let folder = folder(dir.path());
+    let manifest = pdf("manifestação");
+    put(&folder, "manifestacao.pdf", &manifest);
+    put(&folder, "planilha.csv", b"item;valor\n1;2\n");
+    let plan = plan_with(
+        json!([{"path": "manifestacao.pdf"}]),
+        json!([{"path": "planilha.csv"}]),
+    );
+    import(&mut store, &folder, &plan, false);
+    put(&folder, "parecer.pdf", &pdf("parecer"));
+    let read = state(&store);
+    let revision = attach_to_record(REVISION, &read, json!([{"path": "parecer.pdf"}]));
+    revise(&mut store, &folder, &revision, false);
+    for name in ["manifestacao.pdf", "planilha.csv", "parecer.pdf"] {
+        std::fs::remove_file(folder.join(name)).unwrap();
+    }
+    for dry_run in [true, false] {
+        let again = import(&mut store, &folder, &plan, dry_run);
+        assert_eq!(again["created"], false, "{again}");
+        let file = &again["document"]["attachments"][0];
+        assert_eq!(file["state"], "present", "{again}");
+        assert_eq!(file["sha256"], json!(sha(&manifest)));
+        assert_eq!(file["name"], "manifestacao.pdf");
+        assert_eq!(again["tasks"][0]["attachments"][0]["state"], "present");
+    }
+    let repeated = revise(&mut store, &folder, &revision, false);
+    assert_eq!(repeated["repeated"], true, "{repeated}");
+    // There and changed: another plan.
+    put(&folder, "manifestacao.pdf", &pdf("outra versão"));
+    let said = import_refusal(&mut store, &folder, &plan, false);
+    assert!(said.contains("plano diferente"), "{said}");
+    std::fs::remove_file(folder.join("manifestacao.pdf")).unwrap();
+    // Something left to attach: the file is needed, and said.
+    store
+        .conn
+        .execute_batch(
+            "DELETE FROM attachments WHERE owner_kind='task'; UPDATE plan_import_log SET attachments_step=0;",
+        )
+        .unwrap();
+    let said = import_refusal(&mut store, &folder, &plan, false);
+    assert!(said.contains("tasks[1].attachments[1]"), "{said}");
+    assert!(said.contains("não existe"), "{said}");
+}
+
+/// LOW 4. The answer says where each file was read from: its absolute
+/// path, in the dry run too, in the plan and in the revision.
+///
+/// Red on `2ad113b`: no path in the answer.
+#[test]
+fn the_answer_says_the_absolute_path_each_file_was_read_from() {
+    let (dir, mut store) = library();
+    let folder = folder(dir.path());
+    put(&folder, "anexos/manifestacao.pdf", &pdf("manifestação"));
+    let plan = plan_with(json!([{"path": "anexos/manifestacao.pdf"}]), json!([]));
+    let expected = std::path::absolute(folder.join("anexos").join("manifestacao.pdf"))
+        .unwrap()
+        .display()
+        .to_string();
+    for dry_run in [true, false] {
+        let result = import(&mut store, &folder, &plan, dry_run);
+        assert_eq!(
+            result["document"]["attachments"][0]["path"],
+            json!(expected),
+            "{result}"
+        );
+    }
+    put(&folder, "parecer.pdf", &pdf("parecer"));
+    let read = state(&store);
+    let revision = attach_to_record(REVISION, &read, json!([{"path": "parecer.pdf"}]));
+    let expected = std::path::absolute(folder.join("parecer.pdf"))
+        .unwrap()
+        .display()
+        .to_string();
+    for dry_run in [true, false] {
+        let result = revise(&mut store, &folder, &revision, dry_run);
+        assert_eq!(
+            entries(&result, "applied")[0]["attachment"]["path"],
+            json!(expected),
+            "{result}"
+        );
+    }
+}
+
+/// LOW 5. Several large plans published before the other computer
+/// synchronises: the oldest entries leave the journal of the shared file
+/// (its byte cap lowered here, as 64 MiB would be reached by about three
+/// plans of 16 MiB), and the other computer takes the whole copy, with
+/// every file whole and its own waiting change kept, with no card.
+#[test]
+fn several_large_plans_before_the_other_computer_synchronises_reach_it_whole() {
+    let (dir, _path, mut a, mut b) = two();
+    let folder = folder(dir.path());
+    let number = crate::model::sample_capture().document_number;
+    let sample = b.document_by_number_any(&number).unwrap().unwrap().0;
+    b.save_note(sample, "Nota de B, ainda não sincronizada")
+        .unwrap();
+    crate::sharedfolder::set_journal_bytes_for_test(1024 * 1024);
+    let requests = [
+        "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c40",
+        "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c41",
+        "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c42",
+        "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c43",
+    ];
+    let mut files = Vec::new();
+    for (i, request) in requests.iter().enumerate() {
+        let bytes = pdf_of_size(i as u8 + 10, 400 * 1024);
+        put(&folder, &format!("lote-{i}.pdf"), &bytes);
+        let mut plan = plan_with(json!([{"path": format!("lote-{i}.pdf")}]), json!([]));
+        plan["request_id"] = json!(request);
+        plan["document"]["title"] = json!(format!("Registro do lote {i}"));
+        import(&mut a, &folder, &plan, false);
+        fsync(&mut a);
+        files.push(bytes);
+    }
+    let trimmed = crate::sharedfolder::journal_trimmed_for_test();
+    fsync(&mut b);
+    fsync(&mut a);
+    crate::sharedfolder::set_journal_bytes_for_test(crate::sharedfolder::MAX_JOURNAL_BYTES);
+    assert!(trimmed > 0, "the oldest entries left the journal");
+    for (who, store) in [("a", &a), ("b", &b)] {
+        for (i, (request, bytes)) in requests.iter().zip(&files).enumerate() {
+            let id = store.document_of_request(request).unwrap().expect(who);
+            assert_eq!(
+                on(store, Owner::Document(id)),
+                [(format!("lote-{i}.pdf"), bytes.clone(), String::new())],
+                "{who}"
+            );
+        }
+        let doc = store.document_by_number_any(&number).unwrap().unwrap().0;
+        assert_eq!(
+            store.load_document(doc).unwrap().note,
+            "Nota de B, ainda não sincronizada",
+            "{who}"
+        );
+        assert!(store.list_sync_conflicts().unwrap().is_empty(), "{who}");
+    }
+}
+
+/// LOW 6. A file of a new record that the main computer refuses is named,
+/// in words of a record (not of a conversation), and the record is not kept.
+///
+/// Red on `2ad113b`: "Um dos arquivos não pôde ser guardado, então a
+/// conversa não foi guardada".
+#[test]
+fn a_record_file_the_main_computer_refuses_is_named() {
+    let (dir, host, _server, mut client) = team();
+    let folder = folder(dir.path());
+    put(&folder, "a.pdf", &pdf("a"));
+    put(&folder, "b.pdf", &pdf("b"));
+    host.conn
+        .execute_batch(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON attachments WHEN (SELECT count(*) FROM attachments) >= 1 BEGIN SELECT RAISE(ABORT,'segundo arquivo recusado'); END;",
+        )
+        .unwrap();
+    let plan = plan_with(json!([{"path": "a.pdf"}, {"path": "b.pdf"}]), json!([]));
+    let said = import_refusal(&mut client, &folder, &plan, false);
+    assert!(said.contains("b.pdf"), "{said}");
+    assert!(!said.contains("conversa"), "{said}");
+    assert!(host.document_of_request(PLAN).unwrap().is_none());
+}
+
+/// LOW 6. In a revision on a connected computer, a file the main computer
+/// may have stored (its answer could not be applied here) is not reported
+/// as refused for good: the change stays pending, with its own motive, and
+/// the same command, after synchronising, says it was applied by the run
+/// before, with one copy only.
+///
+/// Red on `2ad113b`: `recusado_pelo_acervo`, settled, while the file is
+/// on the main computer.
+#[test]
+fn a_revision_file_the_main_computer_may_have_stored_stays_pending() {
+    let (dir, host, _server, mut client) = team();
+    let folder = folder(dir.path());
+    import(
+        &mut client,
+        &folder,
+        &plan_with(json!([]), json!([])),
+        false,
+    );
+    client.sync_from_host(false).unwrap();
+    put(&folder, "parecer.pdf", &pdf("parecer"));
+    let read = state(&client);
+    let revision = attach_to_record(REVISION, &read, json!([{"path": "parecer.pdf"}]));
+    client
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_here BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT,'falha simulada ao aplicar a resposta'); END;",
+        )
+        .unwrap();
+    let result = revise(&mut client, &folder, &revision, false);
+    assert_eq!(
+        paths(&result, "refused"),
+        ["changes.document.attachments[1]"],
+        "{result}"
+    );
+    let refused = &entries(&result, "refused")[0];
+    assert_eq!(refused["motivo"], "gravada_sem_confirmacao", "{result}");
+    assert!(refused["reason"].as_str().unwrap().contains("incroniz"));
+    assert_eq!(
+        names(&host, Owner::Document(record_id(&host))),
+        ["parecer.pdf"]
+    );
+    client.conn.execute_batch("DROP TRIGGER fail_here").unwrap();
+    let result = revise(&mut client, &folder, &revision, false);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document.attachments[1]"],
+        "{result}"
+    );
+    assert!(entries(&result, "applied")[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("execução anterior"));
+    assert_eq!(
+        names(&host, Owner::Document(record_id(&host))),
+        ["parecer.pdf"]
+    );
+    assert_eq!(
+        names(&client, Owner::Document(record_id(&client))),
+        ["parecer.pdf"]
+    );
+}
+
+/// LOW 7. `--export-state` lists the files of each record and task: name,
+/// SHA-256, size, description and whether it is in the Lixeira. The
+/// digests of the items do not change when a file is attached.
+///
+/// Red on `2ad113b`: no `attachments` in the export.
+#[test]
+fn the_export_lists_the_files_of_each_item_and_keeps_the_digests() {
+    let (dir, mut store) = library();
+    let folder = folder(dir.path());
+    import(&mut store, &folder, &plan_with(json!([]), json!([])), false);
+    let before = state(&store);
+    let manifest = pdf("manifestação");
+    let sheet = b"item;valor\n1;2\n".to_vec();
+    let record = record_id(&store);
+    store
+        .add_attachment(
+            Owner::Document(record),
+            "manifestacao.pdf",
+            DESCRIPTION,
+            &manifest,
+        )
+        .unwrap();
+    let on_task = store
+        .add_attachment(Owner::Task(task_id(&store, 0)), "planilha.csv", "", &sheet)
+        .unwrap();
+    let after = state(&store);
+    let doc = &after["documents"][0];
+    assert_eq!(
+        doc["content_sha256"],
+        before["documents"][0]["content_sha256"]
+    );
+    assert_eq!(
+        doc["attachments"],
+        json!([{"name": "manifestacao.pdf", "sha256": sha(&manifest), "size": manifest.len(),
+                "description": DESCRIPTION, "state": "present"}]),
+        "{doc}"
+    );
+    let task = |answer: &Value| {
+        answer["documents"][0]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["uid"] == json!(uid(PLAN, 0)))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        task(&after)["content_sha256"],
+        task(&before)["content_sha256"]
+    );
+    store
+        .trash_item(crate::trash::Target {
+            kind: crate::trash::Kind::Attachment,
+            id: on_task,
+        })
+        .unwrap();
+    let trashed = state(&store);
+    assert_eq!(
+        task(&trashed)["attachments"],
+        json!([{"name": "planilha.csv", "sha256": sha(&sheet), "size": sheet.len(),
+                "description": "", "state": "trashed"}])
+    );
+}

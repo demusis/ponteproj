@@ -2033,3 +2033,109 @@ fn a_version_refusal_is_known_by_the_shared_words() {
         "Tarefa não encontrada."
     )));
 }
+
+// ---------------------------------------- reconferência 3 (S1, S2, S3) --
+
+/// The record edit of the case, alone.
+fn record_edit(read: &Value) -> Value {
+    json!({
+        "request_id": REVISION,
+        "changes": {"document": with(doc_reading(read), json!({"text": NEW_TEXT}))}
+    })
+}
+
+/// S1. `send_only` is put back by a guard: a write that panics on a
+/// connected computer does not leave it on.
+///
+/// Red on `2ad113b`: the panic skips the line that puts it back.
+#[test]
+fn send_only_is_put_back_even_when_the_write_panics() {
+    let (_dir, _host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    crate::plan_revision::hooks::INSIDE_CHECKED_WRITE
+        .with(|h| *h.borrow_mut() = Some(Box::new(|| panic!("queda simulada na gravação"))));
+    let parsed = parse_revision(&serde_json::to_vec(&record_edit(&read)).unwrap()).unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.revise_plan(&parsed, false)
+    }));
+    assert!(outcome.is_err(), "the write panicked");
+    assert!(!client.send_only, "send_only was put back");
+}
+
+/// S2. A repeated revision (its receipt reserved by the run before, with a
+/// change pending) whose synchronisation passes the deadline does not say
+/// that the receipt was never reserved.
+///
+/// Red on `2ad113b`: "o recibo nem foi reservado".
+#[test]
+fn the_deadline_of_a_repeated_revision_does_not_say_the_receipt_was_never_reserved() {
+    let (_dir, _host, server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    reach(&mut client, NOWHERE);
+    let held = revise(&mut client, &record_edit(&read), false);
+    assert_eq!(paths(&held, "refused"), ["changes.document"], "{held}");
+    assert!(client.revision_uses(REVISION).unwrap(), "reserved");
+    reach(&mut client, &format!("http://{}", server.local_addr()));
+    crate::plan_revision::hooks::SYNC_DEADLINE
+        .with(|h| *h.borrow_mut() = Some(std::time::Duration::from_millis(300)));
+    crate::plan_revision::hooks::SLOW_SYNC
+        .with(|h| *h.borrow_mut() = Some(std::time::Duration::from_secs(2)));
+    let parsed = parse_revision(&serde_json::to_vec(&record_edit(&read)).unwrap()).unwrap();
+    let error = client.revise_plan(&parsed, false).unwrap_err();
+    assert_eq!(crate::cli_output::motivo_of(&error), "prazo_esgotado");
+    let said = format!("{error:#}");
+    assert!(!said.contains("nem foi reservado"), "{said}");
+    assert!(said.contains("Nada desta execução foi gravado"), "{said}");
+}
+
+/// S3. A change started by a run that stopped, and held back at its write
+/// (it would only be queued), keeps its mark: when it is checked again and
+/// the item already is as asked, it is said applied by the run before, not
+/// `ja_estava_assim`.
+///
+/// Red on `2ad113b`: the hold-back clears the mark.
+#[test]
+fn a_started_change_held_back_at_its_write_keeps_its_mark() {
+    let (_dir, mut host, server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    let parsed = parse_revision(&serde_json::to_vec(&record_edit(&read)).unwrap()).unwrap();
+    crate::plan_revision::hooks::plant(&mut client, &parsed, 0);
+    between_check_and_write(|store| {
+        reach(store, NOWHERE);
+        let mut task = task_of(store, 2);
+        task.notes = "outra mudança, na fila".into();
+        store.save_task(&task).unwrap();
+    });
+    let held = revise(&mut client, &record_edit(&read), false);
+    assert_eq!(paths(&held, "refused"), ["changes.document"], "{held}");
+    assert_eq!(entries(&held, "refused")[0]["motivo"], "sem_sincronia");
+    // The run that stopped had reached the main computer after all.
+    let record = record_id(&host);
+    host.update_manual_document(
+        record,
+        &ManualFields {
+            kind: "reuniao".into(),
+            title: "Reunião com o fornecedor".into(),
+            origin: "Fornecedor X".into(),
+            document_date: "2026-11-25".into(),
+            text: NEW_TEXT.into(),
+        },
+    )
+    .unwrap();
+    reach(&mut client, &format!("http://{}", server.local_addr()));
+    let result = revise(&mut client, &record_edit(&read), false);
+    assert_eq!(paths(&result, "applied"), ["changes.document"], "{result}");
+    assert!(
+        entries(&result, "applied")[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("execução anterior"),
+        "{result}"
+    );
+}
