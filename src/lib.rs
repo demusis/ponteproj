@@ -191,6 +191,10 @@ pub mod mapper;
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]
 mod pacote_tests;
+/// `--import-plan` with projects, categories and `without_document`
+/// (tests only).
+#[cfg(test)]
+mod plano_projetos_tests;
 /// A clock behind: an edit of a manual record made on a device whose clock
 /// is behind becomes the current version everywhere (tests only).
 #[cfg(test)]
