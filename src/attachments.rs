@@ -987,6 +987,36 @@ pub(crate) fn hashes_including_trash(
         .collect()
 }
 
+/// Every attachment of `owner`, oldest first, each with whether it is in the
+/// trash (`true`). Used by the files of the plans (the desktop command line).
+#[cfg(feature = "desktop")]
+pub(crate) fn metas_including_trash(
+    conn: &rusqlite::Connection,
+    owner: Owner,
+) -> Result<Vec<(AttachmentMeta, bool)>> {
+    let mut statement = conn.prepare(
+        "SELECT a.id, a.metadata,
+                EXISTS(SELECT 1 FROM trash t WHERE t.kind='attachment' AND t.item_id=a.id)
+         FROM attachments a WHERE a.owner_kind=?1 AND a.owner_id=?2 ORDER BY a.id",
+    )?;
+    let rows = statement
+        .query_map(params![owner.kind(), owner.id()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(id, blob, trashed)| {
+            let mut meta: AttachmentMeta = serde_json::from_slice(&protection::unseal(&blob)?)?;
+            meta.id = id;
+            Ok((meta, trashed))
+        })
+        .collect()
+}
+
 /// Stores one attachment inside the caller's write transaction: owner and
 /// limit checks, duplicate check, the sealed rows, and the library's version
 /// and team-event entries. `kind` is what `validate_file` answered for these

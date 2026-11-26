@@ -23,10 +23,13 @@
 //!   window (see "Limites" in `CONTRIBUINDO.md`): the plan is never one
 //!   transaction, and a task purged for good between its write and its
 //!   progress mark is created again.
+pub use crate::plan_files::PlanAttachment;
 use crate::{
+    attachments::Owner,
     manual::{ManualFields, KINDS},
     model::{Capture, MAX_CAPTURE_TEXT_BYTES},
-    record_import::{validate_record, Created, NewRecord},
+    plan_files::{self, Standing},
+    record_import::{validate_record, Created, NewAttachment, NewRecord},
     storage::Store,
     tasks::{Task, ACTIONS},
     trash::Kind,
@@ -107,6 +110,9 @@ pub struct PlanDocument {
     pub note: String,
     #[serde(default)]
     pub categories: Vec<String>,
+    /// Files attached to the new record, with it (all or nothing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PlanAttachment>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +141,9 @@ pub struct PlanTask {
     pub categories: Vec<String>,
     #[serde(default)]
     pub project: String,
+    /// Files attached to the new task, once it exists (one by one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PlanAttachment>,
 }
 fn normal() -> String {
     "normal".into()
@@ -161,7 +170,7 @@ const PROJECT_FIELDS: [&str; 6] = [
 const CATEGORY_FIELDS: [&str; 1] = ["name"];
 /// Most projects, and most categories, one plan may name in its sections.
 pub const MAX_ENTRIES: usize = 20;
-const DOCUMENT_FIELDS: [&str; 7] = [
+const DOCUMENT_FIELDS: [&str; 8] = [
     "title",
     "text",
     "type",
@@ -169,8 +178,9 @@ const DOCUMENT_FIELDS: [&str; 7] = [
     "origin",
     "note",
     "categories",
+    "attachments",
 ];
-const TASK_FIELDS: [&str; 12] = [
+const TASK_FIELDS: [&str; 13] = [
     "title",
     "action",
     "notes",
@@ -183,6 +193,7 @@ const TASK_FIELDS: [&str; 12] = [
     "estimate_minutes",
     "categories",
     "project",
+    "attachments",
 ];
 
 /// Said once in any message that names a task: the list starts at 1.
@@ -478,6 +489,7 @@ pub(crate) fn shape_problem(root: &Value) -> Option<String> {
                 "document",
             )
             .or_else(|| text_list(document, "categories", "document"))
+            .or_else(|| attachments_shape(document, "document"))
             {
                 return Some(message);
             }
@@ -523,7 +535,9 @@ pub(crate) fn shape_problem(root: &Value) -> Option<String> {
                 ));
             }
         }
-        if let Some(message) = text_list(task, "categories", &path) {
+        if let Some(message) =
+            text_list(task, "categories", &path).or_else(|| attachments_shape(task, &path))
+        {
             return Some(message);
         }
         if let Some(value) = task.get("checklist") {
@@ -548,6 +562,94 @@ pub(crate) fn shape_problem(root: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// The shape of `attachments` of an object at `path`: a list of objects
+/// with `path` (required) and `description`, both texts.
+pub(crate) fn attachments_shape(
+    object: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Option<String> {
+    let value = object.get("attachments")?;
+    let Some(items) = value.as_array() else {
+        return Some(wrong_type(
+            &format!("{path}.attachments"),
+            "uma lista [ ... ] de anexos { \"path\": \"arquivo.pdf\" }",
+            value,
+        ));
+    };
+    for (index, item) in items.iter().enumerate() {
+        let at = format!("{path}.attachments[{}]", index + 1);
+        let Some(attachment) = item.as_object() else {
+            return Some(wrong_type(
+                &at,
+                "um objeto { \"path\": \"arquivo.pdf\", \"description\": \"...\" }",
+                item,
+            ));
+        };
+        if let Some(message) = unknown_field(attachment, &plan_files::FIELDS, &at) {
+            return Some(message);
+        }
+        if !attachment.contains_key("path") {
+            return Some(format!(
+                "{at}.path: campo obrigatório (o caminho do arquivo, relativo à pasta do arquivo do plano ou absoluto)"
+            ));
+        }
+        if let Some(message) = texts(attachment, &plan_files::FIELDS, &at) {
+            return Some(message);
+        }
+    }
+    None
+}
+
+impl Plan {
+    /// Reads, once, the files the plan attaches, with relative paths from
+    /// `folder` (the folder of the plan file): see [`crate::plan_files`].
+    pub fn load_attachments(&mut self, folder: &Path) -> Result<()> {
+        let mut total = 0;
+        if let Some(document) = &mut self.document {
+            plan_files::load(
+                &mut document.attachments,
+                folder,
+                "document.attachments",
+                &mut total,
+            )
+            .map_err(invalid)?;
+        }
+        for (index, task) in self.tasks.iter_mut().enumerate() {
+            plan_files::load(
+                &mut task.attachments,
+                folder,
+                &format!("tasks[{}].attachments", index + 1),
+                &mut total,
+            )
+            .map_err(invalid)?;
+        }
+        Ok(())
+    }
+    /// Whether a task of the plan attaches a file.
+    fn task_files(&self) -> bool {
+        self.tasks.iter().any(|t| !t.attachments.is_empty())
+    }
+    /// The files of the record, as the record and its files are created.
+    fn record_files(&self) -> Result<Vec<NewAttachment>> {
+        let Some(document) = &self.document else {
+            return Ok(Vec::new());
+        };
+        document
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let file = entry.loaded(&format!("document.attachments[{}]", index + 1))?;
+                Ok(NewAttachment {
+                    name: file.name.clone(),
+                    bytes: file.data.clone(),
+                    description: entry.description().to_owned(),
+                })
+            })
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +773,30 @@ pub fn check_plan(plan: &Plan) -> Result<Checked> {
     }
     let projects = check_projects(&plan.projects)?;
     let categories = check_categories(&plan.categories)?;
+    // The files are part of the digest: they must have been read.
+    let lists = plan
+        .document
+        .iter()
+        .map(|d| ("document.attachments".to_owned(), &d.attachments))
+        .chain(
+            plan.tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (format!("tasks[{}].attachments", i + 1), &t.attachments)),
+        );
+    for (field, list) in lists {
+        ensure!(
+            list.len() <= crate::attachments::MAX_PER_OWNER,
+            invalid(format!(
+                "{field}: {} anexos; o máximo é {} por item.",
+                list.len(),
+                crate::attachments::MAX_PER_OWNER
+            ))
+        );
+        if let Some(index) = list.iter().position(|a| !a.is_loaded()) {
+            list[index].loaded(&format!("{field}[{}]", index + 1))?;
+        }
+    }
     Ok(Checked {
         digest: canonical_digest(plan, &request)?,
         request,
@@ -1067,6 +1193,27 @@ pub struct DocumentOutcome {
     pub number: Option<String>,
     pub title: Option<String>,
     pub created_now: bool,
+    /// The files of `document.attachments`, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentOutcome>,
+}
+/// A file of the plan, and where it stands on its item.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttachmentOutcome {
+    /// Position in its list, counted from 1.
+    pub index: usize,
+    /// The name it is stored under.
+    pub name: String,
+    pub description: String,
+    pub size: usize,
+    /// The SHA-256 of the bytes read from the file.
+    pub sha256: String,
+    /// `present` (on the item: the same content), `trashed` (in the Lixeira
+    /// of the item), `missing` (attached before and deleted for good since,
+    /// or its item is gone: not attached again) or `to_create`.
+    pub state: ItemState,
+    pub state_label: String,
+    pub created_now: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskOutcome {
@@ -1079,6 +1226,9 @@ pub struct TaskOutcome {
     pub id: Option<i64>,
     pub title: String,
     pub created_now: bool,
+    /// The files of `tasks[i].attachments`, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentOutcome>,
 }
 /// Whether a project or a category of the plan is the plan's own (created
 /// by it, with a uid drawn and kept in its receipt) or was already in the
@@ -1183,12 +1333,18 @@ const PLAN_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_import_log(
                 triage_uid TEXT NOT NULL DEFAULT '',
                 target TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
-                entries TEXT NOT NULL DEFAULT ''
+                entries TEXT NOT NULL DEFAULT '',
+                attachments_step INTEGER NOT NULL DEFAULT 0
             )";
 /// The column a receipt of before the sections lacks (added when a plan is
 /// reserved; a dry run reads it as empty).
 const ENTRIES_COLUMN: &str =
     "ALTER TABLE plan_import_log ADD COLUMN entries TEXT NOT NULL DEFAULT ''";
+/// ... and the one a receipt of before the attachments lacks: whether every
+/// file of the tasks was attached (`STEP_DONE`; then a rerun attaches none
+/// again, even one deleted for good since).
+const ATTACHMENTS_COLUMN: &str =
+    "ALTER TABLE plan_import_log ADD COLUMN attachments_step INTEGER NOT NULL DEFAULT 0";
 
 /// The steps of the record that are written once: 0 not started, 1 started,
 /// 2 done. A step that was started is never performed again, whatever the
@@ -1215,6 +1371,8 @@ struct PlanRun {
     /// The sections as they were settled (JSON of [`RecordedEntries`]);
     /// empty before.
     entries: String,
+    /// The files of the tasks: `STEP_DONE` once all were attached.
+    attachments_step: i64,
 }
 /// What the receipt keeps of the sections, in the order of the plan,
 /// written (and committed) BEFORE any of them is created: the uid of each
@@ -1321,10 +1479,18 @@ struct State {
     note_pending: bool,
     categories_pending: bool,
     triage_pending: bool,
+    /// The record is there but not all its files (a computer connected to a
+    /// main one sends them one by one, and a run died in the middle: the
+    /// receipt of the import of the record is still in progress).
+    doc_files_pending: bool,
+    /// The files of the tasks are not all attached yet.
+    task_files_pending: bool,
 }
 impl State {
     fn nothing_pending(&self) -> bool {
         !self.doc_pending
+            && !self.doc_files_pending
+            && !self.task_files_pending
             && !self.entries_pending
             && !self.note_pending
             && !self.categories_pending
@@ -1340,11 +1506,17 @@ struct Written {
     projects: Vec<usize>,
     categories: Vec<usize>,
     triage_concluded: bool,
+    /// The files of the record attached now (positions).
+    doc_files: Vec<usize>,
+    /// The files of the tasks attached now (task, file).
+    task_files: Vec<(usize, usize)>,
 }
 impl Written {
     fn any(&self) -> bool {
         self.document
             || self.content
+            || !self.doc_files.is_empty()
+            || !self.task_files.is_empty()
             || !self.tasks.is_empty()
             || !self.projects.is_empty()
             || !self.categories.is_empty()
@@ -1388,10 +1560,15 @@ impl Store {
         } else {
             "''"
         };
+        let attachments = if self.plan_log_has("attachments_step")? {
+            "attachments_step"
+        } else {
+            "0"
+        };
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT digest,doc_created,tasks_created,note_step,categories_step,triage_step,triage_uid,target,{entries} FROM plan_import_log WHERE request_id=?1"),
+                &format!("SELECT digest,doc_created,tasks_created,note_step,categories_step,triage_step,triage_uid,target,{entries},{attachments} FROM plan_import_log WHERE request_id=?1"),
                 [request],
                 |r| {
                     Ok(PlanRun {
@@ -1404,6 +1581,7 @@ impl Store {
                         triage_uid: r.get(6)?,
                         target: r.get(7)?,
                         entries: r.get(8)?,
+                        attachments_step: r.get(9)?,
                     })
                 },
             )
@@ -1414,9 +1592,13 @@ impl Store {
         Ok(self.plan_run(request)?.is_some())
     }
     fn plan_log_has_entries(&self) -> Result<bool> {
+        self.plan_log_has("entries")
+    }
+    /// Whether the receipt table has `column` (one of ours).
+    fn plan_log_has(&self, column: &str) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_import_log') WHERE name='entries')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_import_log') WHERE name=?1)",
+            [column],
             |r| r.get(0),
         )?)
     }
@@ -1438,6 +1620,14 @@ impl Store {
         )?;
         if !has_entries {
             tx.execute_batch(ENTRIES_COLUMN)?;
+        }
+        let has_attachments: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_import_log') WHERE name='attachments_step')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_attachments {
+            tx.execute_batch(ATTACHMENTS_COLUMN)?;
         }
         let stored: Option<String> = tx
             .query_row(
@@ -1466,7 +1656,7 @@ impl Store {
     /// corrected file can use the same request id.
     fn abandon_plan_run(&self, request: &str) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM plan_import_log WHERE request_id=?1 AND doc_created=0 AND tasks_created=0 AND note_step=0 AND categories_step=0 AND triage_step=0 AND triage_uid=''",
+            "DELETE FROM plan_import_log WHERE request_id=?1 AND doc_created=0 AND tasks_created=0 AND note_step=0 AND categories_step=0 AND triage_step=0 AND triage_uid='' AND attachments_step=0",
             [request],
         )?;
         Ok(())
@@ -2114,6 +2304,16 @@ impl Store {
                 crate::categories::MAX_CATEGORIES,
             )?
         };
+        let doc_files_pending = !elsewhere
+            && new_document
+            && doc.is_some()
+            && doc_plan.is_some_and(|d| !d.attachments.is_empty())
+            && matches!(
+                crate::storage::import_receipt_state(&self.conn, &checked.request)?,
+                Some(crate::storage::ReceiptState::InProgress(_))
+            );
+        let task_files_pending =
+            !elsewhere && plan.task_files() && step(|r| r.attachments_step) != STEP_DONE;
         let entries_pending = !elsewhere
             && sections
             && (recorded.is_none()
@@ -2143,7 +2343,49 @@ impl Store {
             doc,
             renewed,
             number_doc,
+            doc_files_pending,
+            task_files_pending,
         })
+    }
+
+    /// Where each file of `list` stands on its item (`owner`, when it is
+    /// in the library). `pending`: the files of the item are still to be
+    /// attached, so one not there is to be created (otherwise it was
+    /// attached and deleted for good since, and is not attached again).
+    fn file_outcomes(
+        &self,
+        list: &[PlanAttachment],
+        field: &str,
+        owner: Option<Owner>,
+        pending: bool,
+        written: &dyn Fn(usize) -> bool,
+    ) -> Result<Vec<AttachmentOutcome>> {
+        list.iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let file = entry.loaded(&format!("{field}[{}]", index + 1))?;
+                let state = match owner {
+                    Some(owner) => match plan_files::standing(&self.conn, owner, file)? {
+                        Standing::Present { .. } => ItemState::Present,
+                        Standing::Trashed => ItemState::Trashed,
+                        _ if pending => ItemState::ToCreate,
+                        _ => ItemState::Missing,
+                    },
+                    None if pending => ItemState::ToCreate,
+                    None => ItemState::Missing,
+                };
+                Ok(AttachmentOutcome {
+                    index: index + 1,
+                    name: file.name.clone(),
+                    description: entry.description().to_owned(),
+                    size: file.data.len(),
+                    sha256: file.sha256.clone(),
+                    state,
+                    state_label: state.label().to_owned(),
+                    created_now: written(index),
+                })
+            })
+            .collect()
     }
 
     /// The answer: the current state of everything the plan names, plus what
@@ -2183,6 +2425,28 @@ impl Store {
         };
         let project_results = entry_outcomes(&state.projects, &written.projects);
         let category_results = entry_outcomes(&state.categories, &written.categories);
+        let doc_files = match &plan.document {
+            Some(doc) => self.file_outcomes(
+                &doc.attachments,
+                "document.attachments",
+                state.doc.as_ref().map(|d| Owner::Document(d.id)),
+                state.doc_state == ItemState::ToCreate || state.doc_files_pending,
+                &|index| written.document || written.doc_files.contains(&index),
+            )?,
+            None => Vec::new(),
+        };
+        let mut task_files = Vec::with_capacity(plan.tasks.len());
+        for (index, input) in plan.tasks.iter().enumerate() {
+            let (row, item) = &state.tasks[index];
+            task_files.push(self.file_outcomes(
+                &input.attachments,
+                &format!("tasks[{}].attachments", index + 1),
+                row.as_ref().map(|r| Owner::Task(r.id)),
+                *item == ItemState::ToCreate
+                    || (state.task_files_pending && *item == ItemState::Present),
+                &|file| written.task_files.contains(&(index, file)),
+            )?);
+        }
         let document = (!plan.without_document).then(|| DocumentOutcome {
             state: state.doc_state,
             state_label: state.doc_state.label().to_owned(),
@@ -2198,12 +2462,14 @@ impl Store {
                 .map(|d| d.capture.title.clone())
                 .or_else(|| plan.document.as_ref().map(|d| d.title.trim().to_owned())),
             created_now: written.document,
+            attachments: doc_files,
         });
         let tasks = state
             .tasks
             .into_iter()
+            .zip(task_files)
             .enumerate()
-            .map(|(index, (row, item))| TaskOutcome {
+            .map(|(index, ((row, item), attachments))| TaskOutcome {
                 index: index + 1,
                 uid: checked.tasks[index].uid.clone(),
                 state: item,
@@ -2213,6 +2479,7 @@ impl Store {
                     .map(|r| r.title)
                     .unwrap_or_else(|| checked.tasks[index].title.clone()),
                 created_now: written.tasks.contains(&index),
+                attachments,
             })
             .collect();
         let doc_plan = plan.document.as_ref();
@@ -2289,6 +2556,9 @@ impl Store {
                     entry.plan_name.trim()
                 );
             }
+        }
+        if state.task_files_pending {
+            self.guard_task_files(plan, state)?;
         }
         if plan.without_document {
             // No record to find again: the tasks hang from none.
@@ -2388,6 +2658,31 @@ impl Store {
                     index + 1,
                     row.title
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// A file of a task still to be attached whose name another file holds
+    /// on the task now (put there by the person after an interrupted run):
+    /// refused before anything is written. The plan never puts two files
+    /// under one name on an item, nor renames one.
+    fn guard_task_files(&self, plan: &Plan, state: &State) -> Result<()> {
+        for (index, input) in plan.tasks.iter().enumerate() {
+            let Some(row) = state.tasks[index].0.as_ref().filter(|r| !r.trashed) else {
+                continue;
+            };
+            for (n, entry) in input.attachments.iter().enumerate() {
+                let field = format!("tasks[{}].attachments[{}]", index + 1, n + 1);
+                let file = entry.loaded(&field)?;
+                if let Standing::NameTaken { name } =
+                    plan_files::standing(&self.conn, Owner::Task(row.id), file)?
+                {
+                    return Err(invalid(format!(
+                        "{field}.path: a tarefa \"{}\" deste plano já tem um anexo \"{name}\" com outro conteúdo (posto depois da execução anterior). Nada foi gravado: o plano não põe dois arquivos com o mesmo nome num item nem renomeia um deles. Confira os anexos da tarefa no Ponte e anexe o que falta à mão.",
+                        row.title
+                    )));
+                }
             }
         }
         Ok(())
@@ -2658,9 +2953,13 @@ impl Store {
                 .record
                 .as_ref()
                 .expect("a plan with document has its record");
+            // The record and its files: one transaction, all or nothing
+            // (on a computer connected to a main one, one request each, and
+            // the receipt of the import lets a rerun send only the missing).
+            let files = plan.record_files()?;
             let id = if state.doc_pending {
                 match self
-                    .create_record_with_attachments(record, &[])
+                    .create_record_with_attachments(record, &files)
                     .map_err(|e| anyhow!("document: não foi possível criar o registro: {e}"))?
                 {
                     Created::New { document_id, .. } => {
@@ -2673,11 +2972,40 @@ impl Store {
                     Created::Already { document_id } => document_id,
                 }
             } else {
-                state
+                let id = state
                     .doc
                     .as_ref()
                     .expect("a present document has its row")
-                    .id
+                    .id;
+                if state.doc_files_pending {
+                    let doc = plan.document.as_ref().expect("new document");
+                    let missing: Vec<usize> = doc
+                        .attachments
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, entry)| {
+                            let file = entry.loaded("document.attachments").ok()?;
+                            match plan_files::standing(&self.conn, Owner::Document(id), file) {
+                                Ok(Standing::Present { .. } | Standing::Trashed) => None,
+                                _ => Some(index),
+                            }
+                        })
+                        .collect();
+                    self.create_record_with_attachments(record, &files)
+                        .map_err(|e| {
+                            anyhow!("document.attachments: não foi possível completar os anexos do registro: {e}")
+                        })?;
+                    for index in missing {
+                        let file = doc.attachments[index].loaded("document.attachments")?;
+                        if matches!(
+                            plan_files::standing(&self.conn, Owner::Document(id), file)?,
+                            Standing::Present { .. }
+                        ) {
+                            written.doc_files.push(index);
+                        }
+                    }
+                }
+                id
             };
             // The automatic triage is identified only here, in the run that
             // created the record, right after creating it: it is then the
@@ -2752,6 +3080,16 @@ impl Store {
             self.mark_plan(request, "tasks_created", checked.tasks.len() as i64)?;
         }
 
+        // The files of the tasks, one by one, each by the function of the
+        // screens (its own transaction, or its own queued or sent change).
+        // One already on its task (the same content, in use or in the
+        // Lixeira) is not attached again: a run that died between a file
+        // and the mark below is finished without a second copy.
+        if state.task_files_pending {
+            self.attach_task_files(plan, checked, &mut written)?;
+            self.mark_plan(request, "attachments_step", STEP_DONE)?;
+        }
+
         // The triage is concluded last, when the tasks exist: a record whose
         // only task is concluded would look finished to the team meanwhile.
         if state.triage_pending {
@@ -2761,6 +3099,50 @@ impl Store {
             written.triage_concluded = concluded;
         }
         self.plan_outcome(plan, checked, false, &written, false)
+    }
+
+    /// Attaches to each task of the plan the files it still lacks. A task
+    /// that is in the Lixeira, or no longer exists, gets none (nothing is
+    /// created in the Lixeira).
+    fn attach_task_files(
+        &mut self,
+        plan: &Plan,
+        checked: &Checked,
+        written: &mut Written,
+    ) -> Result<()> {
+        for (index, input) in plan.tasks.iter().enumerate() {
+            if input.attachments.is_empty() {
+                continue;
+            }
+            let Some(row) = self.task_row(&checked.tasks[index].uid)? else {
+                continue;
+            };
+            if row.trashed {
+                continue;
+            }
+            for (n, entry) in input.attachments.iter().enumerate() {
+                let field = format!("tasks[{}].attachments[{}]", index + 1, n + 1);
+                let file = entry.loaded(&field)?;
+                match plan_files::standing(&self.conn, Owner::Task(row.id), file)? {
+                    Standing::Present { .. } | Standing::Trashed => continue,
+                    Standing::NameTaken { name } => {
+                        return Err(invalid(format!(
+                            "{field}.path: a tarefa já tem um anexo \"{name}\" com outro conteúdo; nada foi anexado a ela. Confira os anexos da tarefa no Ponte."
+                        )))
+                    }
+                    Standing::Absent => {}
+                }
+                self.add_attachment(Owner::Task(row.id), &file.name, entry.description(), &file.data)
+                    .map_err(|e| {
+                        invalid(format!(
+                            "{field}: não foi possível anexar o arquivo \"{}\": {e}. O que veio antes já foi gravado; repita o mesmo comando para continuar de onde parou, sem anexar nada duas vezes.",
+                            file.name
+                        ))
+                    })?;
+                written.task_files.push((index, n));
+            }
+        }
+        Ok(())
     }
 
     /// Concludes the automatic triage of the record this plan created, and
@@ -2881,9 +3263,12 @@ pub(crate) fn read_limited(file: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Reads the plan file at `file`, as the command reads it.
+/// Reads the plan file at `file`, as the command reads it, and the files
+/// it attaches, once (relative paths from the folder of `file`).
 pub fn load_plan(file: &Path) -> Result<Plan> {
-    parse_plan(&read_limited(&file.display().to_string())?)
+    let mut plan = parse_plan(&read_limited(&file.display().to_string())?)?;
+    plan.load_attachments(plan_files::folder_of(file))?;
+    Ok(plan)
 }
 
 /// Exit code of a plan that WAS applied but whose result could not be
@@ -3040,7 +3425,7 @@ fn execute_with(
         None => None,
     };
     let outcome = (|| -> Result<PlanResult> {
-        let plan = parse_plan(&read_limited(&options.file)?)?;
+        let plan = load_plan(Path::new(&options.file))?;
         // Everything that needs no library is settled before it is opened.
         check_plan(&plan)?;
         let _lock = if options.dry_run {
@@ -3137,6 +3522,7 @@ mod tests {
                 estimate_minutes: 0,
                 categories: vec![],
                 project: String::new(),
+                attachments: vec![],
             })
             .collect();
         plan

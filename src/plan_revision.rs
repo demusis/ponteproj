@@ -40,6 +40,19 @@
 //!   held back (`sem_sincronia`, pending in the receipt), and with it
 //!   the guarantee is the record form's on such a computer; the answer
 //!   says so (`avisos`).
+//! - Files are attached to the record (`changes.document.attachments`) and
+//!   to a task (`changes.tasks[i].attachments`) one by one, each a change
+//!   of its own, checked as the others (the item by its identity, its
+//!   content as read) and written by the function of the screens
+//!   (`add_attachment`). The same name and the same SHA-256 on the item is
+//!   `existing`, decided before the reading is checked (as `unchanged`);
+//!   the same name with another content is refused (see
+//!   [`crate::plan_files`]). The files of an item come before the change of
+//!   the item; one held back (`sem_sincronia`) holds back the later changes
+//!   of the same item, so they are checked again together, on the same
+//!   reading. The main computer checks no reading of an attachment, so on a
+//!   connected computer it needs the synchronisation and is sent at once or
+//!   not made, as the record edit and the Lixeira.
 //! - Nothing is written for a file with a problem the author can fix (its
 //!   shape, its values, a category or project it names wrongly, new tasks
 //!   the import would refuse) nor for a dry run, which gives the same
@@ -53,9 +66,11 @@
 //!   is never taken by a revision, nor the other way round. The new tasks
 //!   are the import's own (`plan_import_log`, under the revision's request
 //!   id, their uids derived from it as an import derives them).
+use crate::attachments::{Owner, MAX_PER_OWNER};
 use crate::cli_output::{self, Place, Refusal};
 use crate::manual::ManualFields;
 use crate::model::{Capture, MAX_CAPTURE_TEXT_BYTES};
+use crate::plan_files::{self, AttachedFile, PlanAttachment, Standing};
 use crate::plan_import::{self, Plan, PlanResult, PlanTask};
 use crate::storage::Store;
 use crate::tasks::{Task, ACTIONS};
@@ -118,6 +133,9 @@ pub struct DocumentChange {
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
+    /// Files to attach to the record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PlanAttachment>,
 }
 /// A task, as `--export-state` read it, and what changes in it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,6 +152,9 @@ pub struct TaskChange {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trash: Option<bool>,
+    /// Files to attach to the task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PlanAttachment>,
 }
 /// The fields `set` changes: only the ones given. The checklist is
 /// replaced whole.
@@ -168,7 +189,7 @@ pub struct TaskSet {
 
 const REVISION_FIELDS: [&str; 3] = ["request_id", "changes", "tasks"];
 const CHANGES_FIELDS: [&str; 3] = ["document", "trash_document", "tasks"];
-const DOCUMENT_FIELDS: [&str; 7] = [
+const DOCUMENT_FIELDS: [&str; 8] = [
     "reference",
     "version",
     "content_sha256",
@@ -176,8 +197,17 @@ const DOCUMENT_FIELDS: [&str; 7] = [
     "text",
     "origin",
     "date",
+    "attachments",
 ];
-const CHANGE_FIELDS: [&str; 6] = ["uid", "version", "content_sha256", "set", "status", "trash"];
+const CHANGE_FIELDS: [&str; 7] = [
+    "uid",
+    "version",
+    "content_sha256",
+    "set",
+    "status",
+    "trash",
+    "attachments",
+];
 const SET_FIELDS: [&str; 12] = [
     "title",
     "action",
@@ -374,6 +404,7 @@ fn document_shape(document: &serde_json::Map<String, Value>) -> Option<String> {
             ],
             path,
         )
+        .or_else(|| plan_import::attachments_shape(document, path))
     })
 }
 
@@ -412,6 +443,9 @@ fn change_shape(change: &serde_json::Map<String, Value>, path: &str) -> Option<S
                 value,
             ))
         }
+    }
+    if let Some(message) = plan_import::attachments_shape(change, path) {
+        return Some(message);
     }
     let set = change.get("set")?;
     let path = format!("{path}.set");
@@ -458,6 +492,58 @@ fn change_shape(change: &serde_json::Map<String, Value>, path: &str) -> Option<S
     None
 }
 
+impl Revision {
+    /// Reads, once, the files the revision attaches (to the record, to the
+    /// tasks and to the new tasks), with relative paths from `folder` (the
+    /// folder of the revision file): see [`crate::plan_files`].
+    pub fn load_attachments(&mut self, folder: &Path) -> Result<()> {
+        let mut total = 0;
+        if let Some(document) = &mut self.changes.document {
+            plan_files::load(
+                &mut document.attachments,
+                folder,
+                "changes.document.attachments",
+                &mut total,
+            )
+            .map_err(invalid)?;
+        }
+        for (index, change) in self.changes.tasks.iter_mut().enumerate() {
+            plan_files::load(
+                &mut change.attachments,
+                folder,
+                &format!("changes.tasks[{}].attachments", index + 1),
+                &mut total,
+            )
+            .map_err(invalid)?;
+        }
+        for (index, task) in self.tasks.iter_mut().enumerate() {
+            plan_files::load(
+                &mut task.attachments,
+                folder,
+                &format!("tasks[{}].attachments", index + 1),
+                &mut total,
+            )
+            .map_err(invalid)?;
+        }
+        Ok(())
+    }
+}
+
+/// The files of a list must have been read (they are part of the digest).
+fn check_files(list: &[PlanAttachment], field: &str) -> Result<()> {
+    ensure!(
+        list.len() <= MAX_PER_OWNER,
+        invalid(format!(
+            "{field}: {} anexos; o máximo é {MAX_PER_OWNER} por item.",
+            list.len()
+        ))
+    );
+    for (index, entry) in list.iter().enumerate() {
+        entry.loaded(&format!("{field}[{}]", index + 1))?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // What can be checked without the library
 // ---------------------------------------------------------------------------
@@ -499,6 +585,7 @@ struct CheckedDocument {
     sha: String,
     edit: DocumentEdit,
     trash: bool,
+    attachments: Vec<PlanAttachment>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -520,7 +607,9 @@ struct CheckedTask {
     version: i64,
     /// `None`: the reading had no digest.
     sha: Option<String>,
-    op: TaskOp,
+    /// `None`: the change only attaches files.
+    op: Option<TaskOp>,
+    attachments: Vec<PlanAttachment>,
 }
 
 /// A revision that passed every check that does not need the library.
@@ -607,12 +696,18 @@ fn check_document(document: &DocumentChange, trash: bool) -> Result<CheckedDocum
             ))
         );
     }
+    check_files(&document.attachments, &format!("{path}.attachments"))?;
+    ensure!(
+        !(trash && !document.attachments.is_empty()),
+        "changes.trash_document: o registro vai para a Lixeira; não anexe arquivos a ele (changes.document.attachments) na mesma revisão."
+    );
     Ok(CheckedDocument {
         reference,
         version: document.version,
         sha: sha_of(&document.content_sha256, path)?,
         edit,
         trash,
+        attachments: document.attachments.clone(),
     })
 }
 
@@ -763,21 +858,29 @@ fn check_task_change(change: &TaskChange, index: usize) -> Result<CheckedTask> {
         .as_deref()
         .map(|sha| sha_of(sha, &path))
         .transpose()?;
+    let files = !change.attachments.is_empty();
+    check_files(&change.attachments, &format!("{path}.attachments"))?;
     let op = match (change.trash, &change.set, &change.status) {
         (Some(false), _, _) => {
             return Err(invalid(format!(
                 "{path}.trash: use true para mandar a tarefa para a Lixeira, ou não informe o campo."
             )))
         }
-        (Some(true), None, None) => TaskOp::Trash,
+        (Some(true), None, None) if files => {
+            return Err(invalid(format!(
+                "{path}: trash manda a tarefa para a Lixeira; não informe também attachments na mesma mudança."
+            )))
+        }
+        (Some(true), None, None) => Some(TaskOp::Trash),
         (Some(true), _, _) => {
             return Err(invalid(format!(
                 "{path}: trash manda a tarefa para a Lixeira; não informe também set ou status na mesma mudança."
             )))
         }
+        (None, None, None) if files => None,
         (None, None, None) => {
             return Err(invalid(format!(
-                "{path}: informe o que muda na tarefa: set (os campos a trocar), status (concluida ou pendente) ou trash: true."
+                "{path}: informe o que muda na tarefa: set (os campos a trocar), status (concluida ou pendente), trash: true ou attachments (arquivos a anexar)."
             )))
         }
         (None, set, status) => {
@@ -794,10 +897,10 @@ fn check_task_change(change: &TaskChange, index: usize) -> Result<CheckedTask> {
             if let Some(set) = set {
                 check_set(set, &path)?;
             }
-            TaskOp::Change {
+            Some(TaskOp::Change {
                 set: set.clone().map(Box::new),
                 status,
-            }
+            })
         }
     };
     Ok(CheckedTask {
@@ -806,6 +909,7 @@ fn check_task_change(change: &TaskChange, index: usize) -> Result<CheckedTask> {
         version: change.version,
         sha,
         op,
+        attachments: change.attachments.clone(),
     })
 }
 
@@ -875,9 +979,14 @@ pub fn check_revision(revision: &Revision) -> Result<Checked> {
         }
         tasks.push(checked);
     }
+    let files = document.as_ref().is_some_and(|d| !d.attachments.is_empty());
     ensure!(
-        edits || changes.trash_document || !tasks.is_empty() || !revision.tasks.is_empty(),
-        "changes: a revisão não pede nenhuma mudança; informe o que trocar no registro (changes.document), changes.trash_document, mudanças de tarefa (changes.tasks) ou tarefas novas (tasks)."
+        edits
+            || files
+            || changes.trash_document
+            || !tasks.is_empty()
+            || !revision.tasks.is_empty(),
+        "changes: a revisão não pede nenhuma mudança; informe o que trocar no registro (changes.document), arquivos a anexar (attachments), changes.trash_document, mudanças de tarefa (changes.tasks) ou tarefas novas (tasks)."
     );
     if !revision.tasks.is_empty() {
         // The rules of `--import-plan` for the new tasks (the number of
@@ -918,6 +1027,9 @@ enum Verdict {
     Applied,
     /// The item already is what the change asks: nothing written.
     Unchanged,
+    /// The file is attached to the item already (the same name and the
+    /// same content): nothing written.
+    Existing,
     /// Not written, for the reason given.
     Refused,
 }
@@ -934,9 +1046,12 @@ pub struct ChangeOutcome {
     pub reference: Option<String>,
     /// The task's uid (a change of a task).
     pub uid: Option<String>,
+    /// The file of a change that attaches one (`operation: attach`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachedFile>,
     /// The title of the item now.
     pub title: Option<String>,
-    /// `edit`, `status`, `trash` or `create`.
+    /// `edit`, `status`, `trash`, `attach` or `create`.
     pub operation: String,
     /// The version the change read (`--export-state`).
     pub version_read: Option<i64>,
@@ -951,7 +1066,8 @@ pub struct ChangeOutcome {
     /// `na_lixeira`, `nao_manual`, `referencia_ambigua`,
     /// `referencia_por_numero`, `situacao`, `recusado_pelo_acervo`,
     /// `sem_resumo`, `sem_sincronia` (pending: the same command checks it
-    /// again), `ja_estava_assim`.
+    /// again), `ja_estava_assim`, `ja_anexado`, `mesmo_nome_outro_conteudo`,
+    /// `anexo_na_lixeira`, `limite_de_anexos`.
     pub motivo: Option<String>,
     /// The same in words.
     pub reason: Option<String>,
@@ -963,6 +1079,7 @@ impl ChangeOutcome {
             target: target.to_owned(),
             reference: None,
             uid: None,
+            attachment: None,
             title: None,
             operation: operation.to_owned(),
             version_read: None,
@@ -1010,6 +1127,9 @@ pub struct RevisionResult {
     pub document: Option<RevisedDocument>,
     pub applied: Vec<ChangeOutcome>,
     pub unchanged: Vec<ChangeOutcome>,
+    /// Files already attached to their item: nothing written.
+    #[serde(default)]
+    pub existing: Vec<ChangeOutcome>,
     pub refused: Vec<ChangeOutcome>,
     /// The answer of `--import-plan` for the new tasks.
     pub new_tasks: Option<PlanResult>,
@@ -1037,9 +1157,9 @@ const USED_BY_IMPORT: &str = "request_id: este identificador já foi usado por u
 const FOLDER_NOTICE: &str = "Pasta compartilhada: o que foi aplicado está gravado neste computador e na fila; os outros aparelhos (e o celular) o recebem na próxima sincronização. A revisão confere o que este computador tem: rode --sync (ou Sincronizar na janela) antes do --export-state e antes do --revise-plan. Uma mudança feita em outro aparelho que ainda não chegou aqui não é vista, e na troca seguinte pode aparecer como conflito no Ponte.";
 /// What the answer says on a computer connected to a main one, when what
 /// was applied went to it.
-const CLIENT_SENT: &str = "Computador conectado ao principal: as mudanças aplicadas foram enviadas a ele, depois de uma sincronização. As de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
+const CLIENT_SENT: &str = "Computador conectado ao principal: as mudanças aplicadas foram enviadas a ele, depois de uma sincronização. As de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro, os anexos e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
 /// ... when it waits in the queue here.
-const CLIENT_QUEUED: &str = "As outras mudanças aplicadas foram enviadas a ele. As de tarefa (set, status) que estão na fila são conferidas pelo computador principal quando chegarem lá, pela versão: uma que encontrar a tarefa mudada vira um cartão de conflito no Ponte. A edição do registro e a Lixeira não vão para a fila, porque lá não seriam conferidas: sem o principal na hora de gravar, ficam pendentes (sem_sincronia). Uma delas só aparece na fila quando o pedido chegou ao principal e a resposta se perdeu: ele pode já tê-la gravado, e a fila a reenvia com a mesma identidade.";
+const CLIENT_QUEUED: &str = "As outras mudanças aplicadas foram enviadas a ele. As de tarefa (set, status) que estão na fila são conferidas pelo computador principal quando chegarem lá, pela versão: uma que encontrar a tarefa mudada vira um cartão de conflito no Ponte. A edição do registro, os anexos e a Lixeira não vão para a fila, porque lá não seriam conferidas: sem o principal na hora de gravar, ficam pendentes (sem_sincronia). Uma delas só aparece na fila quando o pedido chegou ao principal e a resposta se perdeu: ele pode já tê-la gravado, e a fila a reenvia com a mesma identidade.";
 /// What a change held back at the time of its write says.
 const NOT_SENT: &str = "na hora de gravar, o computador principal não respondeu (ou há alterações mais antigas esperando na fila deste computador), e esta mudança iria para a fila, onde chegaria a ele sem conferência";
 /// How long the synchronisation of a revision may take: what a window
@@ -1052,9 +1172,11 @@ const WINDOW_OPEN_WHY: &str = "o Ponte está aberto neste computador, e a revis�
 /// ... with another command holding the library.
 const COMMAND_RUNNING_WHY: &str = "outra sincronização por linha de comando está em andamento neste computador, e a revisão não sincronizou com o computador principal";
 /// What a change held back for the synchronisation says after why.
-const NOT_SYNCED: &str = "Sem sincronizar antes, a revisão não sabe se o item mudou no computador principal, e a edição do registro e a Lixeira não levam versão que ele confira: esta mudança não foi aplicada. Ela fica pendente no recibo: sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando, que a confere de novo; as mudanças de tarefa (set, status) seguiram, porque o computador principal as confere pela versão.";
+const NOT_SYNCED: &str = "Sem sincronizar antes, a revisão não sabe se o item mudou no computador principal, e a edição do registro, os anexos e a Lixeira não levam versão que ele confira: esta mudança não foi aplicada. Ela fica pendente no recibo: sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando, que a confere de novo; as mudanças de tarefa (set, status) seguiram, porque o computador principal as confere pela versão.";
 /// The same, said once in the notices.
 const HELD_BACK: &str = "nada foi aplicado nelas. Sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando: elas são conferidas de novo; o resto do recibo fica como está.";
+/// What a change says that waits with an earlier change of the same item.
+const SAME_ITEM_HELD: &str = "uma mudança anterior deste mesmo item (um anexo) ficou pendente (sem_sincronia), e esta fica com ela, para as duas serem conferidas juntas, com a mesma leitura: esta mudança não foi aplicada. Ela fica pendente no recibo: sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando.";
 /// The refusal of an item whose content has no stable digest.
 const NO_DIGEST: &str = "este item não tem resumo estável de conteúdo: o --export-state dá content_sha256 nulo para ele (o registro dele não tem identidade estável, ou uma dependência ou a tarefa-mãe não tem uid), e a revisão não tem como conferir que ele não mudou depois da leitura. Nada foi gravado nesta mudança; edite-o no Ponte.";
 /// The same when the reading had no digest and the item has one now.
@@ -1253,6 +1375,16 @@ enum Action {
         id: i64,
         read: Reading,
     },
+    /// A file attached to the record or to a task by `add_attachment`, the
+    /// function of the screens; the item checked again against the reading
+    /// in the same transaction.
+    Attach {
+        owner: Owner,
+        /// `document` or `task`, for the versions.
+        kind: &'static str,
+        file: Box<PlanAttachment>,
+        read: Reading,
+    },
 }
 /// What `--export-state` gave of an item: its digest and its version.
 struct Reading {
@@ -1296,6 +1428,8 @@ struct Performed {
     /// Checked again in the transaction of the write, the item had changed
     /// after the reading: nothing was written (motive, reason).
     refused: Option<(String, String)>,
+    /// The file was on the item already, under this name: nothing written.
+    existing: Option<String>,
 }
 
 /// The steps of a revision, in the order they run: the edit of the
@@ -1303,17 +1437,31 @@ struct Performed {
 /// Lixeira (after its tasks were changed) and the new tasks.
 #[derive(Clone, Copy, Debug)]
 enum Step {
+    /// A file of the record (its position in the list).
+    DocumentAttachment(usize),
     EditDocument,
+    /// A file of a task change (the change, the file).
+    TaskAttachment(usize, usize),
     Task(usize),
     TrashDocument,
     NewTasks,
 }
+/// The files of an item come before its change; a revision without files
+/// has the steps it had before them (so a receipt of before them resumes).
 fn steps_of(checked: &Checked) -> Vec<Step> {
     let mut steps = Vec::new();
-    if checked.document.as_ref().is_some_and(|d| d.edit.any()) {
-        steps.push(Step::EditDocument);
+    if let Some(document) = &checked.document {
+        steps.extend((0..document.attachments.len()).map(Step::DocumentAttachment));
+        if document.edit.any() {
+            steps.push(Step::EditDocument);
+        }
     }
-    steps.extend((0..checked.tasks.len()).map(Step::Task));
+    for (n, task) in checked.tasks.iter().enumerate() {
+        steps.extend((0..task.attachments.len()).map(|k| Step::TaskAttachment(n, k)));
+        if task.op.is_some() {
+            steps.push(Step::Task(n));
+        }
+    }
     if checked.document.as_ref().is_some_and(|d| d.trash) {
         steps.push(Step::TrashDocument);
     }
@@ -1321,6 +1469,19 @@ fn steps_of(checked: &Checked) -> Vec<Step> {
         steps.push(Step::NewTasks);
     }
     steps
+}
+/// The item a step changes: the steps of one item are checked on one
+/// reading, so one held back holds back the later ones of the same item.
+fn item_of(checked: &Checked, step: Step) -> Option<String> {
+    match step {
+        Step::DocumentAttachment(_) | Step::EditDocument | Step::TrashDocument => {
+            Some("document".into())
+        }
+        Step::TaskAttachment(n, _) | Step::Task(n) => {
+            Some(format!("task:{}", checked.tasks[n].uid))
+        }
+        Step::NewTasks => None,
+    }
 }
 
 /// A value of a diff, in quotes and short: a long one shows where it starts
@@ -1472,7 +1633,7 @@ impl Store {
         let mut out = Vec::with_capacity(checked.tasks.len());
         let mut library: Option<(Vec<plan_import::Entry>, Vec<plan_import::Entry>)> = None;
         for task in &checked.tasks {
-            let TaskOp::Change { set: Some(set), .. } = &task.op else {
+            let Some(TaskOp::Change { set: Some(set), .. }) = &task.op else {
                 out.push(Names::default());
                 continue;
             };
@@ -1583,13 +1744,30 @@ impl Store {
         progress.steps.resize(steps.len(), StepMark::default());
         let mut settled: Vec<(Verdict, ChangeOutcome)> = Vec::with_capacity(steps.len());
         let mut new_tasks_result = progress.new_tasks_result.clone();
+        // The items with a change held back in this run.
+        let mut held_items: std::collections::BTreeSet<String> = Default::default();
+        // The files a dry run would already have attached, by item.
+        let mut planned: std::collections::BTreeMap<String, usize> = Default::default();
         for (index, step) in steps.iter().enumerate() {
             if let Some(done) = progress.steps[index].done.clone() {
                 settled.push(done);
                 continue;
             }
             let interrupted = progress.steps[index].started;
+            let item = item_of(&checked, *step);
+            let attaching = matches!(step, Step::DocumentAttachment(_) | Step::TaskAttachment(..));
             let evaluation = match step {
+                Step::DocumentAttachment(_) | Step::TaskAttachment(..) => self
+                    .evaluate_attachment(
+                        &checked,
+                        located.as_ref(),
+                        *step,
+                        interrupted,
+                        item.as_ref()
+                            .and_then(|key| planned.get(key))
+                            .copied()
+                            .unwrap_or(0),
+                    )?,
                 Step::EditDocument => self.evaluate_document_edit(&checked, located.as_ref())?,
                 Step::TrashDocument => self.evaluate_document_trash(&checked, located.as_ref())?,
                 Step::Task(n) => self.evaluate_task(&checked.tasks[*n], &names[*n])?,
@@ -1616,9 +1794,21 @@ impl Store {
                 }
                 (evaluation, _) => evaluation,
             };
+            // An earlier change of the same item was held back: this one
+            // waits with it, to be checked on the same reading.
+            let evaluation = match evaluation {
+                Evaluation::Apply(_, outcome)
+                    if item.as_ref().is_some_and(|key| held_items.contains(key)) =>
+                {
+                    held_back = true;
+                    Evaluation::Held(outcome.because("sem_sincronia", SAME_ITEM_HELD))
+                }
+                evaluation => evaluation,
+            };
             let (mut verdict, mut outcome) = match evaluation {
                 Evaluation::Held(outcome) => {
                     // Not marked: pending for the next run.
+                    held_items.extend(item.clone());
                     settled.push((Verdict::Refused, outcome));
                     continue;
                 }
@@ -1641,6 +1831,7 @@ impl Store {
                             }) =>
                         {
                             held_back = true;
+                            held_items.extend(item.clone());
                             progress.steps[index].started = false;
                             self.save_progress(&checked.request, &progress)?;
                             let reason = format!("{NOT_SENT}. {NOT_SYNCED}");
@@ -1659,7 +1850,13 @@ impl Store {
                             if let Some(note) = done.note {
                                 outcome.reason = Some(note);
                             }
-                            if done.unchanged {
+                            if let Some(name) = done.existing {
+                                outcome = outcome.because(
+                                    "ja_anexado",
+                                    format!("o arquivo já estava anexado a este item quando a revisão foi gravá-lo (como “{name}”); nada foi anexado de novo."),
+                                );
+                                (Verdict::Existing, outcome)
+                            } else if done.unchanged {
                                 outcome = outcome.because(
                                     "ja_estava_assim",
                                     "o registro já estava como a revisão pede; nenhuma versão nova foi gravada.",
@@ -1691,9 +1888,14 @@ impl Store {
                     }
                 }
             };
+            if dry_run && attaching && verdict == Verdict::Applied {
+                if let Some(key) = &item {
+                    *planned.entry(key.clone()).or_default() += 1;
+                }
+            }
             if interrupted {
                 // The run before stopped during this change.
-                if verdict == Verdict::Unchanged {
+                if verdict == Verdict::Unchanged || verdict == Verdict::Existing {
                     verdict = Verdict::Applied;
                     outcome.motivo = None;
                     outcome.reason = Some(
@@ -1724,6 +1926,7 @@ impl Store {
             },
             applied: Vec::new(),
             unchanged: Vec::new(),
+            existing: Vec::new(),
             refused: Vec::new(),
             new_tasks: new_tasks_result,
             // What this run or an earlier one queued, while the queue still
@@ -1742,6 +1945,7 @@ impl Store {
             match verdict {
                 Verdict::Applied => result.applied.push(outcome),
                 Verdict::Unchanged => result.unchanged.push(outcome),
+                Verdict::Existing => result.existing.push(outcome),
                 Verdict::Refused => result.refused.push(outcome),
             }
         }
@@ -1883,7 +2087,7 @@ impl Store {
             IntranetMode::Client => {
                 if let SyncState::Unavailable(why) = sync {
                     notices.push(format!(
-                        "{why}. A edição do registro e a Lixeira que a revisão pedia ficaram pendentes (sem_sincronia): {HELD_BACK}"
+                        "{why}. A edição do registro, os anexos e a Lixeira que a revisão pedia ficaram pendentes (sem_sincronia), e com eles as outras mudanças do mesmo item: {HELD_BACK}"
                     ));
                 }
                 if dry_run {
@@ -2100,7 +2304,11 @@ impl Store {
     }
 
     fn evaluate_task(&self, change: &CheckedTask, names: &Names) -> Result<Evaluation> {
-        let operation = match &change.op {
+        let op = change
+            .op
+            .as_ref()
+            .context("A mudança da tarefa não pede nada além de anexos.")?;
+        let operation = match op {
             TaskOp::Trash => "trash",
             TaskOp::Change { set: None, .. } => "status",
             TaskOp::Change { .. } => "edit",
@@ -2166,7 +2374,7 @@ impl Store {
                 ))),
             }
         };
-        let (set, status) = match &change.op {
+        let (set, status) = match op {
             TaskOp::Trash => {
                 if crate::trash::contains(&self.conn, Kind::Task, id)? {
                     return Ok(Evaluation::Settled(
@@ -2300,6 +2508,189 @@ impl Store {
         Ok(Evaluation::Apply(Box::new(action), outcome))
     }
 
+    /// A file to attach to the record or to a task (`step`), checked as the
+    /// other changes: the item found by its identity and not in the
+    /// Lixeira, its content as read (`content_sha256`). The file there
+    /// already (the same content, in use) is `existing` whatever the
+    /// reading, decided first, as `unchanged` is; the same name with
+    /// another content, the same file in the Lixeira of the item and an
+    /// item with 20 files are refused. `interrupted`: the run before started
+    /// this step, so the file there, even in the Lixeira, is the one it
+    /// attached. `planned`: the files a dry run would already have attached
+    /// to the same item.
+    fn evaluate_attachment(
+        &self,
+        checked: &Checked,
+        located: Option<&Located>,
+        step: Step,
+        interrupted: bool,
+        planned: usize,
+    ) -> Result<Evaluation> {
+        let refused =
+            |outcome: ChangeOutcome, motivo: &str, reason: String| -> Result<Evaluation> {
+                Ok(Evaluation::Settled(
+                    Verdict::Refused,
+                    outcome.because(motivo, reason),
+                ))
+            };
+        let (entry, mut outcome, owner, kind, now_sha, read) = match step {
+            Step::DocumentAttachment(k) => {
+                let change = checked
+                    .document
+                    .as_ref()
+                    .context("O registro da revisão.")?;
+                let entry = &change.attachments[k];
+                let mut outcome = Self::document_outcome(change, "attach");
+                outcome.path = format!("changes.document.attachments[{}]", k + 1);
+                outcome.attachment = entry.attached();
+                let row = match Self::record_of(located, &outcome) {
+                    Ok(row) => row,
+                    Err(refused) => return Ok(Evaluation::Settled(Verdict::Refused, *refused)),
+                };
+                outcome.title = Some(row.capture.title.clone());
+                let (version, sha) = self.record_reading(row.id)?;
+                outcome.version_now = Some(version);
+                if row.trashed {
+                    return refused(
+                        outcome,
+                        "na_lixeira",
+                        "o registro está na Lixeira; nada é anexado a ele. Restaure-o no Ponte e leia de novo.".into(),
+                    );
+                }
+                (
+                    entry,
+                    outcome,
+                    Owner::Document(row.id),
+                    "document",
+                    sha,
+                    (Some(change.sha.clone()), change.version),
+                )
+            }
+            Step::TaskAttachment(n, k) => {
+                let change = &checked.tasks[n];
+                let entry = &change.attachments[k];
+                let mut outcome = ChangeOutcome::new(
+                    &format!("{}.attachments[{}]", change.path, k + 1),
+                    "task",
+                    "attach",
+                );
+                outcome.uid = Some(change.uid.clone());
+                outcome.version_read = Some(change.version);
+                outcome.attachment = entry.attached();
+                let id = match crate::tasks::task_by_uid(&self.conn, &change.uid) {
+                    Ok(Some((id, _))) => id,
+                    Ok(None) => return refused(
+                        outcome,
+                        "nao_encontrado",
+                        "nenhuma tarefa com esse uid neste acervo (foi excluída de vez, ou ainda não chegou por sincronização). Leia de novo com o --export-state.".into(),
+                    ),
+                    Err(error) => return refused(outcome, "uid_repetido", format!("{error:#}")),
+                };
+                let Some(now) = crate::state_export::task_now(self, id)? else {
+                    return refused(
+                        outcome,
+                        "nao_encontrado",
+                        "a tarefa não pôde ser lida neste acervo; nada foi anexado a ela.".into(),
+                    );
+                };
+                outcome.title = now["title"].as_str().map(str::to_owned);
+                outcome.version_now = now["version"].as_i64();
+                if now["state"] == json!("trashed") {
+                    return refused(
+                        outcome,
+                        "na_lixeira",
+                        "a tarefa está na Lixeira (ela ou o documento dela); nada é anexado a ela. Restaure-a no Ponte e leia de novo.".into(),
+                    );
+                }
+                (
+                    entry,
+                    outcome,
+                    Owner::Task(id),
+                    "task",
+                    now["content_sha256"].as_str().map(str::to_owned),
+                    (change.sha.clone(), change.version),
+                )
+            }
+            _ => bail!("Etapa de anexo inválida."),
+        };
+        let file = entry.loaded(&outcome.path)?;
+        let description = entry.description();
+        outcome.diff.push(format!(
+            "anexo novo: \"{}\" ({}, {}){}",
+            file.name,
+            file.kind,
+            crate::labels::file_size(file.data.len() as u64),
+            if description.is_empty() {
+                String::new()
+            } else {
+                format!(", descrição \"{description}\"")
+            }
+        ));
+        match plan_files::standing(&self.conn, owner, file)? {
+            Standing::Present { name } => {
+                let said = if plan_files::same_name(&name, &file.name) {
+                    "o arquivo já está anexado a este item (mesmo nome e mesmo conteúdo); nada foi anexado de novo.".to_owned()
+                } else {
+                    format!("o mesmo conteúdo já está anexado a este item, com o nome “{name}”; nada foi anexado de novo.")
+                };
+                return Ok(Evaluation::Settled(
+                    Verdict::Existing,
+                    outcome.because("ja_anexado", said),
+                ));
+            }
+            Standing::Trashed if interrupted => {
+                return Ok(Evaluation::Settled(
+                    Verdict::Existing,
+                    outcome.because(
+                        "ja_anexado",
+                        "o arquivo foi anexado pela execução anterior e está agora na Lixeira deste item; nada foi anexado de novo.",
+                    ),
+                ))
+            }
+            Standing::Trashed => return refused(
+                outcome,
+                "anexo_na_lixeira",
+                "o mesmo arquivo está na Lixeira deste item; restaure-o pela Lixeira do Ponte, em vez de anexá-lo de novo. Nada foi anexado.".into(),
+            ),
+            Standing::NameTaken { name } => return refused(
+                outcome,
+                "mesmo_nome_outro_conteudo",
+                format!("este item já tem um anexo “{name}” com outro conteúdo. A revisão não põe dois arquivos com o mesmo nome num item nem renomeia um deles. Nada foi anexado; renomeie o arquivo (por exemplo, com a data ou a versão no nome) e faça uma revisão nova."),
+            ),
+            Standing::Absent => {}
+        }
+        let count = plan_files::in_use(&self.conn, owner)? + planned;
+        if count >= MAX_PER_OWNER {
+            return refused(
+                outcome,
+                "limite_de_anexos",
+                format!("este item já tem {count} anexos, o máximo é {MAX_PER_OWNER}; nada foi anexado. Exclua um anexo que não seja mais necessário (ele vai para a Lixeira) e faça uma revisão nova."),
+            );
+        }
+        let (read_sha, read_version) = read;
+        let sha = match (read_sha, now_sha) {
+            (Some(read), Some(now)) if read == now => read,
+            (Some(_), Some(_)) => {
+                let said = self.changed_after_reading(kind, owner.id(), read_version);
+                return refused(outcome, "alterado_depois_da_leitura", said);
+            }
+            (_, None) => return refused(outcome, "sem_resumo", NO_DIGEST.into()),
+            (None, Some(_)) => return refused(outcome, "sem_resumo", NO_DIGEST_READ.into()),
+        };
+        Ok(Evaluation::Apply(
+            Box::new(Action::Attach {
+                owner,
+                kind,
+                file: Box::new(entry.clone()),
+                read: Reading {
+                    sha,
+                    version: read_version,
+                },
+            }),
+            outcome,
+        ))
+    }
+
     /// What changes in a task, from what to what, by the names of `set`.
     fn task_diff(&self, before: &Task, after: &Task) -> Result<Vec<String>> {
         let mut lines = Vec::new();
@@ -2405,7 +2796,7 @@ impl Store {
                     note: (receipt.document_id != id).then(|| {
                         "o registro mudou de lugar ao sincronizar: a versão nova foi gravada no registro onde ele está agora.".to_owned()
                     }),
-                    refused: None,
+                    ..Performed::default()
                 })
             }),
             Action::TrashDocument { id, read } => self.checked_write(|store| {
@@ -2439,6 +2830,55 @@ impl Store {
                     version_after: version(store, "task", id),
                     ..Performed::default()
                 })
+            }),
+            Action::Attach {
+                owner,
+                kind,
+                file,
+                read,
+            } => self.checked_write(|store| {
+                let now = match owner {
+                    Owner::Task(id) => crate::state_export::task_now(store, id)?
+                        .and_then(|v| v["content_sha256"].as_str().map(str::to_owned)),
+                    _ => store.record_reading(owner.id())?.1,
+                };
+                if now.as_deref() != Some(read.sha.as_str()) {
+                    return Ok(store.refused_now(kind, owner.id(), read.version));
+                }
+                let loaded = file.loaded("attachments")?;
+                // Read again inside the write: the file there already, or a
+                // name taken since the check.
+                match plan_files::standing(&store.conn, owner, loaded)? {
+                    Standing::Present { name } => {
+                        return Ok(Performed {
+                            existing: Some(name),
+                            ..Performed::default()
+                        })
+                    }
+                    Standing::Trashed => {
+                        return Ok(Performed {
+                            refused: Some((
+                                "anexo_na_lixeira".into(),
+                                "o mesmo arquivo foi para a Lixeira deste item depois da conferência; restaure-o pela Lixeira do Ponte. Nada foi anexado.".into(),
+                            )),
+                            ..Performed::default()
+                        })
+                    }
+                    Standing::NameTaken { name } => {
+                        return Ok(Performed {
+                            refused: Some((
+                                "mesmo_nome_outro_conteudo".into(),
+                                format!("este item recebeu, depois da conferência, um anexo “{name}” com outro conteúdo; nada foi anexado."),
+                            )),
+                            ..Performed::default()
+                        })
+                    }
+                    Standing::Absent => {}
+                }
+                #[cfg(test)]
+                hooks::inside_checked_write();
+                store.add_attachment(owner, &loaded.name, file.description(), &loaded.data)?;
+                Ok(Performed::default())
             }),
             Action::SaveTask {
                 task,
@@ -2765,9 +3205,12 @@ pub fn parse_cli(args: &[String]) -> Result<CliOptions> {
     })
 }
 
-/// Reads the revision file at `file`, as the command reads it.
+/// Reads the revision file at `file`, as the command reads it, and the
+/// files it attaches, once (relative paths from the folder of `file`).
 pub fn load_revision(file: &Path) -> Result<Revision> {
-    parse_revision(&plan_import::read_limited(&file.display().to_string())?)
+    let mut revision = parse_revision(&plan_import::read_limited(&file.display().to_string())?)?;
+    revision.load_attachments(plan_files::folder_of(file))?;
+    Ok(revision)
 }
 
 /// What the command says when it did nothing.
@@ -2803,7 +3246,7 @@ pub fn execute(options: &CliOptions, place: &Place, stdout: &mut dyn Write) -> R
     };
     let db = crate::paths::db_path_in(place.data_dir);
     let outcome = (|| -> Result<RevisionResult> {
-        let revision = parse_revision(&plan_import::read_limited(&options.file)?)?;
+        let revision = load_revision(Path::new(&options.file))?;
         // Everything that needs no library is settled before it is opened.
         check_revision(&revision)?;
         if !db.is_file() {
@@ -2860,7 +3303,10 @@ pub fn execute(options: &CliOptions, place: &Place, stdout: &mut dyn Write) -> R
                     message: format!(
                         "{} de {} mudanças {} recusadas (a lista refused do resultado diz por quê); {}",
                         result.refused.len(),
-                        result.refused.len() + result.applied.len() + result.unchanged.len(),
+                        result.refused.len()
+                            + result.applied.len()
+                            + result.unchanged.len()
+                            + result.existing.len(),
                         if result.dry_run { "seriam" } else { "foram" },
                         if result.dry_run {
                             "a simulação não gravou nada."

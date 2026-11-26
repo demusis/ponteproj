@@ -202,3 +202,165 @@ fn revise_plan_reads_simulates_applies_repeats_and_refuses_a_stale_reading() {
     assert_eq!(run.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.stderr).contains("Uso: --revise-plan"));
 }
+
+/// Item 3 of the proposal through the real executable: a plan in its own
+/// folder brings a PDF named by a path relative to that folder (the command
+/// runs from another one); the real run attaches it, the repetition
+/// attaches nothing again, a missing file refuses the plan (in a dry run
+/// too), and a revision, simulated and then applied, attaches another PDF to
+/// the record and says `existing` for the one already there.
+#[test]
+fn a_plan_with_an_attachment_reads_it_from_its_folder_and_never_attaches_it_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("dados");
+    let plans = dir.path().join("planos");
+    std::fs::create_dir_all(plans.join("anexos")).unwrap();
+    let pdf = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/document.pdf"
+    ))
+    .unwrap();
+    std::fs::write(plans.join("anexos").join("manifestacao.pdf"), &pdf).unwrap();
+    let plan = json!({
+        "request_id": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+        "document": {"title": "Manifestação técnica", "text": "Texto.", "type": "reuniao",
+                     "attachments": [{"path": "anexos/manifestacao.pdf", "description": "Manifestação"}]},
+        "tasks": [{"title": "Examinar", "action": "examinar"}]
+    });
+    std::fs::write(plans.join("plano.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    let file = plans.join("plano.json").display().to_string();
+    let run = ponte(
+        &data,
+        &[
+            "--import-plan",
+            &file,
+            "--saida",
+            &path_of(dir.path(), "r1.json"),
+        ],
+    );
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let first = json_of(&dir.path().join("r1.json"));
+    let attached = &first["document"]["attachments"][0];
+    assert_eq!(attached["name"], "manifestacao.pdf", "{first}");
+    assert_eq!(attached["state"], "present");
+    assert_eq!(attached["created_now"], true);
+    assert_eq!(attached["size"], json!(pdf.len()));
+    let run = ponte(
+        &data,
+        &[
+            "--import-plan",
+            &file,
+            "--saida",
+            &path_of(dir.path(), "r2.json"),
+        ],
+    );
+    assert!(run.status.success());
+    let again = json_of(&dir.path().join("r2.json"));
+    assert_eq!(again["created"], false, "{again}");
+    assert_eq!(again["document"]["attachments"][0]["created_now"], false);
+
+    // A missing file: refused, naming the field, before anything.
+    let mut missing = plan.clone();
+    missing["request_id"] = json!("2c3d4e5f-6071-4b8c-9d0e-1f2a3b4c5d6e");
+    missing["document"]["attachments"][0]["path"] = json!("anexos/sumiu.pdf");
+    std::fs::write(
+        plans.join("falta.json"),
+        serde_json::to_vec(&missing).unwrap(),
+    )
+    .unwrap();
+    let run = ponte(
+        &data,
+        &[
+            "--import-plan",
+            &plans.join("falta.json").display().to_string(),
+            "--dry-run",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        said.contains("document.attachments[1].path") && said.contains("sumiu.pdf"),
+        "{said}"
+    );
+
+    // A revision: another PDF to the record; the first one is `existing`.
+    let run = ponte(
+        &data,
+        &[
+            "--export-state",
+            "--pedido",
+            "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+            "--saida",
+            &path_of(dir.path(), "estado.json"),
+        ],
+    );
+    assert!(run.status.success());
+    let record = json_of(&dir.path().join("estado.json"))["documents"][0].clone();
+    let mut other = pdf.clone();
+    other.extend_from_slice(b"\n% outra\n");
+    std::fs::write(plans.join("anexos").join("parecer.pdf"), &other).unwrap();
+    let revision = json!({
+        "request_id": "3d4e5f60-7182-4c9d-8e0f-2a3b4c5d6e7f",
+        "changes": {"document": {
+            "reference": record["reference"], "version": record["version"], "content_sha256": record["content_sha256"],
+            "attachments": [{"path": "anexos/manifestacao.pdf"}, {"path": "anexos/parecer.pdf"}]
+        }}
+    });
+    std::fs::write(
+        plans.join("revisao.json"),
+        serde_json::to_vec(&revision).unwrap(),
+    )
+    .unwrap();
+    let revision_file = plans.join("revisao.json").display().to_string();
+    let run = ponte(
+        &data,
+        &[
+            "--revise-plan",
+            &revision_file,
+            "--dry-run",
+            "--saida",
+            &path_of(dir.path(), "rev0.json"),
+        ],
+    );
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let simulated = json_of(&dir.path().join("rev0.json"));
+    assert_eq!(simulated["dry_run"], true);
+    assert_eq!(
+        applied(&simulated, "applied"),
+        ["changes.document.attachments[2]"],
+        "{simulated}"
+    );
+    let run = ponte(
+        &data,
+        &[
+            "--revise-plan",
+            &revision_file,
+            "--saida",
+            &path_of(dir.path(), "rev.json"),
+        ],
+    );
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let result = json_of(&dir.path().join("rev.json"));
+    assert_eq!(
+        applied(&result, "existing"),
+        ["changes.document.attachments[1]"],
+        "{result}"
+    );
+    assert_eq!(
+        applied(&result, "applied"),
+        ["changes.document.attachments[2]"],
+        "{result}"
+    );
+}

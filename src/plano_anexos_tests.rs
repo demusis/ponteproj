@@ -164,7 +164,10 @@ fn on(store: &Store, owner: Owner) -> Vec<(String, Vec<u8>, String)> {
         .collect()
 }
 fn names(store: &Store, owner: Owner) -> Vec<String> {
-    on(store, owner).into_iter().map(|(name, _, _)| name).collect()
+    on(store, owner)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect()
 }
 /// What a dry run must leave as it was.
 fn traces(store: &Store) -> (i64, usize, usize, usize, bool, bool) {
@@ -290,7 +293,11 @@ fn the_pdf_reaches_the_record_and_repeating_the_command_does_not_duplicate_it() 
     let record = record_id(&store);
     assert_eq!(
         on(&store, Owner::Document(record)),
-        [("manifestacao.pdf".to_owned(), manifest.clone(), DESCRIPTION.to_owned())]
+        [(
+            "manifestacao.pdf".to_owned(),
+            manifest.clone(),
+            DESCRIPTION.to_owned()
+        )]
     );
     assert_eq!(
         on(&store, Owner::Task(task_id(&store, 0))),
@@ -467,10 +474,17 @@ fn the_limits_are_checked_before_anything_is_written() {
     // Twenty are accepted (checked by the dry run).
     let twenty = plan_with(json!([]), Value::Array(many[..20].to_vec()));
     let result = import(&mut store, &folder, &twenty, true);
-    assert_eq!(result["tasks"][0]["attachments"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        result["tasks"][0]["attachments"].as_array().unwrap().len(),
+        20
+    );
 
     for (i, seed) in [3u8, 4, 5].iter().enumerate() {
-        put(&folder, &format!("seis-{i}.pdf"), &pdf_of_size(*seed, 6 * 1024 * 1024));
+        put(
+            &folder,
+            &format!("seis-{i}.pdf"),
+            &pdf_of_size(*seed, 6 * 1024 * 1024),
+        );
     }
     let said = refused(
         &mut store,
@@ -497,7 +511,10 @@ fn the_limits_are_checked_before_anything_is_written() {
         json!([{"path": "ok.pdf", "description": long}]),
         json!([]),
     );
-    assert!(said.contains("document.attachments[1].description"), "{said}");
+    assert!(
+        said.contains("document.attachments[1].description"),
+        "{said}"
+    );
     assert_eq!(traces(&store), before, "nothing was written");
 
     // An item that already has 20 files takes no other one.
@@ -561,7 +578,10 @@ fn a_missing_file_or_a_folder_is_refused_naming_the_path() {
         &folder,
         &attach_to_record(REVISION, &read, json!([{"path": "sumiu.pdf"}])),
     );
-    assert!(said.contains("changes.document.attachments[1].path"), "{said}");
+    assert!(
+        said.contains("changes.document.attachments[1].path"),
+        "{said}"
+    );
     assert!(said.contains("não existe"), "{said}");
     assert_eq!(traces(&store), before);
 
@@ -579,7 +599,10 @@ fn a_missing_file_or_a_folder_is_refused_naming_the_path() {
         ),
         false,
     );
-    assert_eq!(paths(&result, "applied"), ["changes.document.attachments[1]"]);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document.attachments[1]"]
+    );
     assert_eq!(
         names(&store, Owner::Document(record_id(&store))),
         ["absoluto.pdf"]
@@ -608,11 +631,7 @@ fn the_same_name_with_other_content_is_refused_and_the_same_content_is_existing(
     let read = state(&store);
 
     put(&folder, "outra/manifestacao.pdf", &pdf("versão 2"));
-    let revision = attach_to_record(
-        REVISION,
-        &read,
-        json!([{"path": "outra/manifestacao.pdf"}]),
-    );
+    let revision = attach_to_record(REVISION, &read, json!([{"path": "outra/manifestacao.pdf"}]));
     for dry_run in [true, false] {
         let result = revise(&mut store, &folder, &revision, dry_run);
         assert_eq!(
@@ -726,9 +745,11 @@ fn a_changed_file_is_another_plan_and_plans_without_attachments_keep_their_diges
             "set": {"notes": "x"}
         }]}
     });
-    let parsed = crate::plan_revision::parse_revision(&serde_json::to_vec(&revision).unwrap())
-        .unwrap();
-    let digest = crate::plan_revision::check_revision(&parsed).unwrap().digest;
+    let parsed =
+        crate::plan_revision::parse_revision(&serde_json::to_vec(&revision).unwrap()).unwrap();
+    let digest = crate::plan_revision::check_revision(&parsed)
+        .unwrap()
+        .digest;
     let mut hasher = Sha256::new();
     hasher.update(b"ponte-revisao-digest-v1\n");
     hasher.update(
@@ -768,7 +789,10 @@ fn an_interrupted_import_resumes_without_attaching_a_file_twice() {
         let said = import_refusal(&mut store, &folder, &plan, false);
         assert!(said.contains("tasks[1].attachments[2]"), "{said}");
         assert_eq!(names(&store, Owner::Task(task_id(&store, 0))), ["a.pdf"]);
-        store.conn.execute_batch("DROP TRIGGER fail_second").unwrap();
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_second")
+            .unwrap();
 
         let result = import(&mut store, &folder, &plan, false);
         assert_eq!(result["created"], true, "{result}");
@@ -827,7 +851,10 @@ fn an_interrupted_revision_does_not_attach_a_file_twice() {
 
     reopen(&store, REVISION, 0, false);
     let result = revise(&mut store, &folder, &revision, false);
-    assert_eq!(paths(&result, "existing"), ["changes.document.attachments[1]"]);
+    assert_eq!(
+        paths(&result, "existing"),
+        ["changes.document.attachments[1]"]
+    );
     assert_eq!(names(&store, Owner::Document(record)), ["parecer.pdf"]);
 
     // In the Lixeira: started, it was the run before's; unstarted, refused.
@@ -840,11 +867,17 @@ fn an_interrupted_revision_does_not_attach_a_file_twice() {
         .unwrap();
     reopen(&store, REVISION, 0, true);
     let result = revise(&mut store, &folder, &revision, false);
-    assert_eq!(paths(&result, "applied"), ["changes.document.attachments[1]"]);
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document.attachments[1]"]
+    );
     assert!(names(&store, Owner::Document(record)).is_empty());
     reopen(&store, REVISION, 0, false);
     let result = revise(&mut store, &folder, &revision, false);
-    assert_eq!(paths(&result, "refused"), ["changes.document.attachments[1]"]);
+    assert_eq!(
+        paths(&result, "refused"),
+        ["changes.document.attachments[1]"]
+    );
     assert_eq!(entries(&result, "refused")[0]["motivo"], "anexo_na_lixeira");
     assert!(names(&store, Owner::Document(record)).is_empty());
     let all: i64 = store
@@ -877,7 +910,11 @@ fn in_a_shared_folder_the_files_reach_the_other_library_with_the_same_bytes() {
     fsync(&mut b);
     assert_eq!(
         on(&b, Owner::Document(record_id(&b))),
-        [("manifestacao.pdf".to_owned(), manifest.clone(), DESCRIPTION.to_owned())]
+        [(
+            "manifestacao.pdf".to_owned(),
+            manifest.clone(),
+            DESCRIPTION.to_owned()
+        )]
     );
     assert_eq!(
         on(&b, Owner::Task(task_id(&b, 0))),
@@ -886,18 +923,25 @@ fn in_a_shared_folder_the_files_reach_the_other_library_with_the_same_bytes() {
 
     let opinion = pdf("parecer");
     put(&folder, "parecer.pdf", &opinion);
+    // A file of the largest size a screen takes goes through the queue too.
+    let large = pdf_of_size(7, 8 * 1024 * 1024);
+    put(&folder, "grande.pdf", &large);
     let read = state(&a);
     let revision = json!({
         "request_id": REVISION,
         "changes": {
-            "document": with(doc_reading(&read), json!({"attachments": [{"path": "parecer.pdf"}]})),
+            "document": with(doc_reading(&read), json!({"attachments": [{"path": "parecer.pdf"}, {"path": "grande.pdf"}]})),
             "tasks": [with(task_reading(&read, 1), json!({"attachments": [{"path": "planilha.csv"}]}))]
         }
     });
     let result = revise(&mut a, &folder, &revision, false);
     assert_eq!(
         paths(&result, "applied"),
-        ["changes.document.attachments[1]", "changes.tasks[1].attachments[1]"],
+        [
+            "changes.document.attachments[1]",
+            "changes.document.attachments[2]",
+            "changes.tasks[1].attachments[1]"
+        ],
         "{result}"
     );
     assert!(!a.list_offline_outbox().unwrap().is_empty(), "queued");
@@ -906,9 +950,11 @@ fn in_a_shared_folder_the_files_reach_the_other_library_with_the_same_bytes() {
     fsync(&mut a);
     for (who, store) in [("a", &a), ("b", &b)] {
         let record = on(store, Owner::Document(record_id(store)));
-        assert_eq!(record.len(), 2, "{who}");
+        assert_eq!(record.len(), 3, "{who}");
         assert_eq!(record[1].0, "parecer.pdf", "{who}");
         assert_eq!(record[1].1, opinion, "{who}: the same bytes");
+        assert_eq!(record[2].0, "grande.pdf", "{who}");
+        assert!(record[2].1 == large, "{who}: the same 8 MiB");
         assert_eq!(
             on(store, Owner::Task(task_id(store, 1))),
             [("planilha.csv".to_owned(), sheet.clone(), String::new())],
@@ -926,7 +972,7 @@ fn in_a_shared_folder_the_files_reach_the_other_library_with_the_same_bytes() {
     let result = import(&mut b, &folder, &plan, false);
     assert_eq!(result["applied_elsewhere"], true, "{result}");
     assert_eq!(result["created"], false);
-    assert_eq!(on(&b, Owner::Document(record_id(&b))).len(), 2);
+    assert_eq!(on(&b, Owner::Document(record_id(&b))).len(), 3);
     assert!(b.list_offline_outbox().unwrap().is_empty());
 }
 
@@ -990,10 +1036,17 @@ fn on_a_connected_computer_the_files_go_to_the_main_one() {
         json!([{"path": "planilha.csv"}]),
     );
     let result = import(&mut client, &folder, &plan, false);
-    assert_eq!(result["document"]["attachments"][0]["state"], "present", "{result}");
+    assert_eq!(
+        result["document"]["attachments"][0]["state"], "present",
+        "{result}"
+    );
     assert_eq!(
         on(&host, Owner::Document(record_id(&host))),
-        [("manifestacao.pdf".to_owned(), manifest.clone(), DESCRIPTION.to_owned())]
+        [(
+            "manifestacao.pdf".to_owned(),
+            manifest.clone(),
+            DESCRIPTION.to_owned()
+        )]
     );
     assert_eq!(
         on(&host, Owner::Task(task_id(&host, 0))),
@@ -1010,7 +1063,11 @@ fn on_a_connected_computer_the_files_go_to_the_main_one() {
         &attach_to_record(REVISION, &read, json!([{"path": "parecer.pdf"}])),
         false,
     );
-    assert_eq!(paths(&result, "applied"), ["changes.document.attachments[1]"], "{result}");
+    assert_eq!(
+        paths(&result, "applied"),
+        ["changes.document.attachments[1]"],
+        "{result}"
+    );
     let there = on(&host, Owner::Document(record_id(&host)));
     assert_eq!(there.len(), 2);
     assert_eq!(there[1].1, opinion, "the same bytes on the main computer");
@@ -1021,7 +1078,11 @@ fn on_a_connected_computer_the_files_go_to_the_main_one() {
         &attach_to_record(REVISION_2, &read, json!([{"path": "parecer.pdf"}])),
         false,
     );
-    assert_eq!(paths(&result, "existing"), ["changes.document.attachments[1]"], "{result}");
+    assert_eq!(
+        paths(&result, "existing"),
+        ["changes.document.attachments[1]"],
+        "{result}"
+    );
     assert_eq!(on(&host, Owner::Document(record_id(&host))).len(), 2);
 
     // The main computer out of reach: held back, nothing queued.
@@ -1047,7 +1108,11 @@ fn on_a_connected_computer_the_files_go_to_the_main_one() {
             .iter()
             .all(|r| r["motivo"] == "sem_sincronia"));
     }
-    assert_eq!(client.list_offline_outbox().unwrap().len(), outbox, "nothing queued");
+    assert_eq!(
+        client.list_offline_outbox().unwrap().len(),
+        outbox,
+        "nothing queued"
+    );
     reach(&mut client, &format!("http://{}", server.local_addr()));
     let result = revise(&mut client, &folder, &revision, false);
     assert_eq!(
@@ -1102,11 +1167,16 @@ fn a_connected_import_that_died_between_two_files_of_the_record_completes_them()
 /// to it) imports, and the revision reads.
 #[test]
 fn the_example_files_with_attachments_are_valid() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures");
     let plan = load_plan(&fixtures.join("import-plan-anexos-exemplo.json")).unwrap();
     let (_dir, mut store) = library();
     let result = serde_json::to_value(store.import_plan(&plan, false).unwrap()).unwrap();
-    assert_eq!(result["document"]["attachments"][0]["state"], "present", "{result}");
+    assert_eq!(
+        result["document"]["attachments"][0]["state"], "present",
+        "{result}"
+    );
     let revision = load_revision(&fixtures.join("revise-plan-anexos-exemplo.json")).unwrap();
     crate::plan_revision::check_revision(&revision).unwrap();
 }
