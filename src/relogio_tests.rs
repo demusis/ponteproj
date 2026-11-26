@@ -7,7 +7,8 @@
 //! The clock of a device cannot be moved in a test; the record is created
 //! instead as a device whose clock is ten minutes ahead creates it (or this
 //! device before its clock was set back). The edit made now is then made
-//! by a clock behind the version it edits.
+//! by a clock behind the version it edits. Analyses are tested the same
+//! way: the current one is stamped ahead, the new one now.
 #![allow(clippy::all)]
 
 use crate::intranet::{IntranetConfig, IntranetMode};
@@ -336,44 +337,151 @@ fn an_edit_queued_by_a_client_behind_the_main_computer_is_current_on_both() {
     }
 }
 
-/// Analyses go by the moment each was made, which the device that made it
-/// stamps: one made later on a device whose clock is behind the moment of
-/// the current one. Characterization: prints which one is shown.
-#[test]
-fn characterize_an_analysis_made_on_a_device_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("a.sqlite3")).unwrap();
-    let receipt = store
-        .import_capture(&crate::model::sample_capture())
-        .unwrap();
-    let analysis = |summary: &str, at: String| crate::model::Analysis {
-        capture_id: receipt.capture_id,
+/// An analysis as the AI step returns it: stamped by the clock of the
+/// device that made it, `minutes` ahead of now.
+fn analysis(capture_id: i64, summary: &str, minutes: i64) -> crate::model::Analysis {
+    crate::model::Analysis {
+        capture_id,
         summary: summary.into(),
         reason: "r".into(),
         model: "modelo-de-teste".into(),
-        created_at: at,
+        created_at: (chrono::Utc::now() + chrono::Duration::minutes(minutes))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         priority: "normal".into(),
         ..Default::default()
-    };
+    }
+}
+
+fn shown_analysis(store: &Store) -> Option<String> {
+    let doc = store.list_documents("").unwrap()[0].id;
     store
-        .save_analysis(
-            receipt.document_id,
-            &analysis("Análise do computador adiantado", ahead(10)),
-        )
-        .unwrap();
-    store
-        .save_analysis(
-            receipt.document_id,
-            &analysis(
-                "Análise feita depois, relógio atrasado",
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            ),
-        )
-        .unwrap();
-    let shown = store
-        .load_document(receipt.document_id)
+        .load_document(doc)
         .unwrap()
         .analysis
-        .map(|a| a.summary);
-    eprintln!("RELOGIO analysis shown: {shown:?}");
+        .map(|a| a.summary)
+}
+
+fn first_document(store: &Store) -> (i64, i64) {
+    let doc = store.list_documents("").unwrap()[0].id;
+    let latest: i64 = store
+        .conn
+        .query_row(
+            "SELECT latest_capture_id FROM documents WHERE id=?1",
+            [doc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (doc, latest)
+}
+
+/// Analyses, the same device with its clock set back: the analysis made
+/// now is the one shown, and a second one follows it.
+#[test]
+fn an_analysis_made_with_the_clock_set_back_is_the_current_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+    store
+        .import_capture(&crate::model::sample_capture())
+        .unwrap();
+    let (doc, capture) = first_document(&store);
+    store
+        .save_new_analysis(
+            doc,
+            &analysis(capture, "Análise antes de voltar o relógio", 10),
+        )
+        .unwrap();
+    store
+        .save_new_analysis(
+            doc,
+            &analysis(capture, "Análise feita depois, relógio atrasado", 0),
+        )
+        .unwrap();
+    assert_eq!(
+        shown_analysis(&store).as_deref(),
+        Some("Análise feita depois, relógio atrasado")
+    );
+    store
+        .save_new_analysis(doc, &analysis(capture, "Mais uma análise", 0))
+        .unwrap();
+    assert_eq!(shown_analysis(&store).as_deref(), Some("Mais uma análise"));
+}
+
+/// Analyses, shared folder: A (its clock ahead) analyses the document, B
+/// (behind) analyses it after; both show B's.
+#[test]
+fn an_analysis_from_a_device_behind_through_the_shared_folder_is_current_on_both() {
+    let mut p = pair();
+    let (doc, capture) = first_document(&p.a);
+    p.a.save_new_analysis(doc, &analysis(capture, "Análise de A, adiantado", 10))
+        .unwrap();
+    sync(&mut p.a);
+    sync(&mut p.b);
+    let (doc_b, capture_b) = first_document(&p.b);
+    p.b.save_new_analysis(doc_b, &analysis(capture_b, "Análise de B, atrasado", 0))
+        .unwrap();
+    sync(&mut p.b);
+    sync(&mut p.a);
+    for (who, store) in [("A", &p.a), ("B", &p.b)] {
+        assert_eq!(
+            shown_analysis(store).as_deref(),
+            Some("Análise de B, atrasado"),
+            "{who}"
+        );
+    }
+}
+
+/// Analyses, connected mode online: the client (behind the main computer)
+/// analyses after the main computer did; both show the client's.
+#[test]
+fn an_analysis_from_a_client_behind_the_main_computer_online_is_current_on_both() {
+    let mut t = Team::new();
+    let (doc, capture) = first_document(&t.host);
+    t.host
+        .save_new_analysis(doc, &analysis(capture, "Análise do principal", 10))
+        .unwrap();
+    t.client.sync_from_host(false).unwrap();
+    let (doc_c, capture_c) = first_document(&t.client);
+    t.client
+        .save_new_analysis(
+            doc_c,
+            &analysis(capture_c, "Análise do cliente, atrasado", 0),
+        )
+        .unwrap();
+    t.client.sync_from_host(false).unwrap();
+    for (who, store) in [("principal", &t.host), ("cliente", &t.client)] {
+        assert_eq!(
+            shown_analysis(store).as_deref(),
+            Some("Análise do cliente, atrasado"),
+            "{who}"
+        );
+    }
+}
+
+/// Analyses, connected mode: the client's analysis is made while the main
+/// computer is out of reach and sent when it comes back.
+#[test]
+fn an_analysis_queued_by_a_client_behind_the_main_computer_is_current_on_both() {
+    let mut t = Team::new();
+    let (doc, capture) = first_document(&t.host);
+    t.host
+        .save_new_analysis(doc, &analysis(capture, "Análise do principal", 10))
+        .unwrap();
+    t.client.sync_from_host(false).unwrap();
+    t.offline();
+    let (doc_c, capture_c) = first_document(&t.client);
+    t.client
+        .save_new_analysis(
+            doc_c,
+            &analysis(capture_c, "Análise do cliente, sem rede", 0),
+        )
+        .unwrap();
+    t.online();
+    t.client.sync_from_host(false).unwrap();
+    for (who, store) in [("principal", &t.host), ("cliente", &t.client)] {
+        assert_eq!(
+            shown_analysis(store).as_deref(),
+            Some("Análise do cliente, sem rede"),
+            "{who}"
+        );
+    }
 }
