@@ -557,8 +557,8 @@ pub struct Checked {
     /// The tasks, with their deterministic uids; the categories and the
     /// project are filled in later, from the library.
     pub tasks: Vec<Task>,
-    /// The projects of the section, as they are created when missing, with
-    /// their deterministic uids ([`entry_uid`]).
+    /// The projects of the section, as they are created when missing (the
+    /// uid is drawn when one is created).
     pub projects: Vec<crate::projects::Project>,
     /// The categories of the section, likewise (the colour is chosen when
     /// one is created, as the screens choose it).
@@ -573,13 +573,12 @@ pub(crate) fn uid(request: &str, index: usize) -> String {
     bytes[8] = (bytes[8] & 63) | 0x80;
     uuid::Uuid::from_bytes(bytes).to_string()
 }
-/// The uid a project (`kind` "project") or a category ("category") of the
-/// plan gets when the plan creates it: derived from the request id and the
-/// position, 32 hexadecimal digits like the ones the screens draw. It is
-/// how a rerun, or another computer, knows the item is the plan's own.
-pub(crate) fn entry_uid(kind: &str, request: &str, index: usize) -> String {
-    let hash = Sha256::digest(format!("ponte-plan-{kind}\n{request}\n{index}").as_bytes());
-    hex(&hash[..16])
+/// The uid of a project or a category the plan creates: drawn, as the
+/// screens draw it, so two runs of a plan (on two computers, or with a
+/// request id used again) never write the same item. It is kept in the
+/// receipt before the item is written.
+fn new_entry_uid() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 fn iso_date(value: &str) -> bool {
     chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
@@ -662,8 +661,8 @@ pub fn check_plan(plan: &Plan) -> Result<Checked> {
     for (index, input) in plan.tasks.iter().enumerate() {
         tasks.push(check_task(input, index, &request)?);
     }
-    let projects = check_projects(&plan.projects, &request)?;
-    let categories = check_categories(&plan.categories, &request)?;
+    let projects = check_projects(&plan.projects)?;
+    let categories = check_categories(&plan.categories)?;
     Ok(Checked {
         digest: canonical_digest(plan, &request)?,
         request,
@@ -705,7 +704,7 @@ fn project_day(value: &str) -> bool {
             .is_some_and(|year| (1900..=9999).contains(&year))
 }
 
-fn check_projects(inputs: &[PlanProject], request: &str) -> Result<Vec<crate::projects::Project>> {
+fn check_projects(inputs: &[PlanProject]) -> Result<Vec<crate::projects::Project>> {
     use crate::projects::{Project, ProjectStatus, MAX_NAME, MAX_OBJECTIVE};
     ensure!(
         inputs.len() <= MAX_ENTRIES,
@@ -749,23 +748,23 @@ fn check_projects(inputs: &[PlanProject], request: &str) -> Result<Vec<crate::pr
             ));
         }
         let offered = "ativo, pausado ou concluido (omitido vale ativo)";
-        let status = if input.status.trim().is_empty() {
-            ProjectStatus::Ativo
-        } else {
-            match ProjectStatus::parse(&input.status) {
-                Some(ProjectStatus::Arquivado) => {
-                    return Err(bad(
-                        "status",
-                        format!("um projeto não é criado arquivado; use {offered}."),
-                    ))
-                }
-                Some(status) => status,
-                None => {
-                    return Err(bad(
-                        "status",
-                        format!("valor inválido \"{}\"; use {offered}.", input.status),
-                    ))
-                }
+        let status = match input.status.as_str() {
+            "" | "ativo" => ProjectStatus::Ativo,
+            "pausado" => ProjectStatus::Pausado,
+            "concluido" => ProjectStatus::Concluido,
+            "arquivado" => {
+                return Err(bad(
+                    "status",
+                    format!("um projeto não é criado arquivado; use {offered}."),
+                ))
+            }
+            other => {
+                return Err(bad(
+                    "status",
+                    format!(
+                        "valor inválido \"{other}\"; use {offered}, em minúsculas e sem acento."
+                    ),
+                ))
             }
         };
         for (field, value) in [
@@ -789,7 +788,6 @@ fn check_projects(inputs: &[PlanProject], request: &str) -> Result<Vec<crate::pr
             ));
         }
         let project = Project {
-            uid: entry_uid("project", request, index),
             name: input.name.clone(),
             objective: input.objective.clone(),
             assignee: input.assignee.clone(),
@@ -813,10 +811,7 @@ fn check_projects(inputs: &[PlanProject], request: &str) -> Result<Vec<crate::pr
     Ok(out)
 }
 
-fn check_categories(
-    inputs: &[PlanCategory],
-    request: &str,
-) -> Result<Vec<crate::categories::Category>> {
+fn check_categories(inputs: &[PlanCategory]) -> Result<Vec<crate::categories::Category>> {
     use crate::categories::{Category, MAX_NAME};
     ensure!(
         inputs.len() <= MAX_ENTRIES,
@@ -832,11 +827,7 @@ fn check_categories(
                 "{bare}.name: informe o nome da categoria, com até {MAX_NAME} caracteres e sem quebras de linha."
             )));
         }
-        let category = Category {
-            uid: entry_uid("category", request, index),
-            ..Category::new(&input.name, 0)
-        }
-        .normalized();
+        let category = Category::new(&input.name, 0).normalized();
         // The library's own rules, as a second net.
         category
             .validate()
@@ -1082,7 +1073,7 @@ pub struct TaskOutcome {
     pub created_now: bool,
 }
 /// Whether a project or a category of the plan is the plan's own (created
-/// by it, with the uid derived from the request id) or was already in the
+/// by it, with a uid drawn and kept in its receipt) or was already in the
 /// library (found by name, accents and case ignored, and left alone).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1095,8 +1086,9 @@ pub enum EntryOrigin {
 pub struct EntryOutcome {
     /// Position in its section, counted from 1.
     pub index: usize,
-    /// The identity that survives synchronisation.
-    pub uid: String,
+    /// The identity that survives synchronisation; `None` (null) for one
+    /// still to be created in a dry run (its uid is drawn when it is made).
+    pub uid: Option<String>,
     /// The name as the library has it now (the plan's when it is not there).
     pub name: String,
     pub outcome: EntryOrigin,
@@ -1212,22 +1204,34 @@ struct PlanRun {
     triage_uid: String,
     /// Stable identity of the document a `document_number` plan targets.
     target: String,
-    /// The uids the sections resolved to (JSON of [`RecordedEntries`]),
-    /// written once every one of them exists; empty before.
+    /// The sections as they were settled (JSON of [`RecordedEntries`]);
+    /// empty before.
     entries: String,
 }
-/// What the receipt keeps of the sections: the uid of each project and
-/// category, in the order of the plan. The uid tells whether the plan
-/// created it (it is the plan's own, [`entry_uid`]) or found it.
-#[derive(Default, Serialize, Deserialize)]
+/// What the receipt keeps of the sections, in the order of the plan,
+/// written (and committed) BEFORE any of them is created: the uid of each
+/// project and category, found or drawn, whether the plan creates it, and
+/// whether its creation is done. So a rerun or a resume always finds the
+/// plan's own item, and never draws a second one.
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct RecordedEntries {
-    projects: Vec<String>,
-    categories: Vec<String>,
+    projects: Vec<RecordedEntry>,
+    categories: Vec<RecordedEntry>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct RecordedEntry {
+    uid: String,
+    created: bool,
+    done: bool,
 }
 /// Where a project or a category of the plan stands.
 #[derive(Clone)]
 struct EntryState {
-    uid: String,
+    /// `None` while the item is still to be created and its uid not drawn
+    /// yet (a dry run, or a first run before the receipt holds it).
+    uid: Option<String>,
+    /// It is in the library and archived.
+    archived: bool,
     /// The name in the plan (what tasks and the record name it by).
     plan_name: String,
     /// The name in the library now, when it is there.
@@ -1275,9 +1279,11 @@ struct State {
     tasks: Vec<(Option<TaskRow>, ItemState)>,
     projects: Vec<EntryState>,
     categories: Vec<EntryState>,
-    /// The sections were not settled yet: what is missing is created and
-    /// the uids are recorded in the receipt.
+    /// The sections are not done: they are not settled in the receipt yet,
+    /// or one of them is still to be created.
     entries_pending: bool,
+    /// What the receipt holds of the sections.
+    recorded: Option<RecordedEntries>,
     doc_state: ItemState,
     doc: Option<DocRow>,
     /// The record of the receipt cannot be recognised ([`Resolved::Renewed`]).
@@ -1642,27 +1648,49 @@ impl Store {
                 return Ok(true);
             }
         }
-        // A project or a category the plan created has the plan's own uid.
-        Ok(checked.projects.iter().any(|p| self.project_exists(&p.uid))
-            || checked
+        Ok(false)
+    }
+    /// Whether the receipt says a project or a category of the plan was
+    /// created (or its creation was asked for): the reservation is kept.
+    fn entries_written(&self, request: &str) -> bool {
+        let Some(record) = self
+            .plan_run(request)
+            .ok()
+            .flatten()
+            .and_then(|run| serde_json::from_str::<RecordedEntries>(&run.entries).ok())
+        else {
+            return false;
+        };
+        let made = |e: &RecordedEntry, exists: &dyn Fn(&str) -> bool| {
+            e.created && (e.done || exists(&e.uid))
+        };
+        record
+            .projects
+            .iter()
+            .any(|e| made(e, &|uid| self.project_exists(uid)))
+            || record
                 .categories
                 .iter()
-                .any(|c| self.category_exists(&c.uid)))
+                .any(|e| made(e, &|uid| self.category_exists(uid)))
     }
 
     /// Where each project (or category) of a section stands. A receipt
-    /// that recorded the section answers by the uids it kept, whatever the
-    /// names are now. Otherwise: the plan's own uid first (an earlier,
-    /// interrupted run created it), then the name with the key of the
+    /// that settled the section answers by the uids it kept, whatever the
+    /// names are now: one in the library is present; one that is not is
+    /// missing when its creation was done or when the library keeps a
+    /// version of it (`saved_before`: deleted since), and is still to be
+    /// created otherwise. Without a receipt: the name with the key of the
     /// screens (accents and case ignored) among the ones not archived; one
-    /// archived with that name is an error, as two with it are, and none
-    /// is one to create. `strict` (the section is still to be settled)
-    /// also refuses a section that would pass the limit of the library.
+    /// archived with that name is an error, as two with it are, and none is
+    /// one to create (with no uid yet). `strict` (the section is still to
+    /// be settled) also refuses a section that would pass the limit of the
+    /// library.
     #[allow(clippy::too_many_arguments)]
     fn entry_states(
-        wanted: &[(String, String)],
+        wanted: &[String],
         library: &[Entry],
-        recorded: Option<&[String]>,
+        recorded: Option<&[RecordedEntry]>,
+        saved_before: &dyn Fn(&str) -> Result<bool>,
         elsewhere: bool,
         strict: bool,
         section: &str,
@@ -1672,30 +1700,24 @@ impl Store {
         let (noun, archived_word) = what;
         let named = |uid: &str| library.iter().find(|e| e.uid == uid);
         let mut out = Vec::with_capacity(wanted.len());
-        for (index, (own, plan_name)) in wanted.iter().enumerate() {
+        for (index, plan_name) in wanted.iter().enumerate() {
             let path = format!("{section}[{}].name", index + 1);
-            if let Some(uid) = recorded.and_then(|r| r.get(index)) {
-                let here = named(uid);
+            if let Some(kept) = recorded.and_then(|r| r.get(index)) {
+                let here = named(&kept.uid);
+                let state = match here {
+                    Some(_) => ItemState::Present,
+                    None if kept.done || !kept.created || saved_before(&kept.uid)? => {
+                        ItemState::Missing
+                    }
+                    None => ItemState::ToCreate,
+                };
                 out.push(EntryState {
-                    uid: uid.clone(),
+                    uid: Some(kept.uid.clone()),
+                    archived: here.is_some_and(|e| e.archived),
                     plan_name: plan_name.clone(),
                     name: here.map(|e| e.name.clone()),
-                    created: uid == own,
-                    state: if here.is_some() {
-                        ItemState::Present
-                    } else {
-                        ItemState::Missing
-                    },
-                });
-                continue;
-            }
-            if let Some(found) = named(own) {
-                out.push(EntryState {
-                    uid: own.clone(),
-                    plan_name: plan_name.clone(),
-                    name: Some(found.name.clone()),
-                    created: true,
-                    state: ItemState::Present,
+                    created: kept.created,
+                    state,
                 });
                 continue;
             }
@@ -1731,14 +1753,16 @@ impl Store {
             };
             out.push(match found {
                 Some(entry) => EntryState {
-                    uid: entry.uid.clone(),
+                    uid: Some(entry.uid.clone()),
+                    archived: entry.archived,
                     plan_name: plan_name.clone(),
                     name: Some(entry.name.clone()),
                     created: false,
                     state: ItemState::Present,
                 },
                 None => EntryState {
-                    uid: own.clone(),
+                    uid: None,
+                    archived: false,
                     plan_name: plan_name.clone(),
                     name: None,
                     created: true,
@@ -1804,13 +1828,32 @@ impl Store {
             )));
         }
         // A name of the plan's own section is that item, created or found
-        // (by the uid the receipt kept, even if it was renamed since).
+        // (by the uid the receipt kept, even if it was renamed since). One
+        // that is gone, or archived since, is refused, as the record is: the
+        // item is not created loose nor put in an archived one in silence.
         let key = crate::labels::fold(wanted);
         if let Some(own) = section
             .iter()
             .find(|e| crate::labels::fold(&e.plan_name) == key)
         {
-            return Ok(own.uid.clone());
+            let name = own.name.as_deref().unwrap_or(&own.plan_name);
+            let o = if what == "projeto" { "o" } else { "a" };
+            match own.state {
+                ItemState::Missing | ItemState::Trashed => {
+                    return Err(invalid(format!(
+                        "{field}: {o} {what} \"{}\" deste plano não existe mais neste acervo (foi apagad{o} depois da execução anterior) e não é criad{o} de novo. Nada foi gravado. Crie o que falta à mão, ou use um request_id novo para um plano novo.",
+                        own.plan_name.trim()
+                    )))
+                }
+                _ if own.archived => {
+                    return Err(invalid(format!(
+                        "{field}: {o} {what} \"{name}\" deste plano foi arquivad{o} depois da execução anterior. Nada foi gravado. Reative-{o} no Ponte e repita o comando, ou crie o que falta à mão."
+                    )))
+                }
+                // Still to be created: in a dry run (or before the receipt
+                // holds it) it has no uid yet; nothing is written with this.
+                _ => return Ok(own.uid.clone().unwrap_or_else(|| "0".repeat(32))),
+            }
         }
         let uid = wanted.to_lowercase();
         if let Some(found) = entries.iter().find(|e| e.uid == uid) {
@@ -1993,7 +2036,9 @@ impl Store {
             _ => None,
         };
         let sections = !checked.projects.is_empty() || !checked.categories.is_empty();
-        let entries_pending = !elsewhere && sections && recorded.is_none();
+        // Names are resolved (and their rules enforced) only while the
+        // section is not settled in the receipt.
+        let strict = !elsewhere && sections && recorded.is_none();
         let projects = if checked.projects.is_empty() {
             Vec::new()
         } else {
@@ -2001,12 +2046,13 @@ impl Store {
                 &checked
                     .projects
                     .iter()
-                    .map(|p| (p.uid.clone(), p.name.clone()))
+                    .map(|p| p.name.clone())
                     .collect::<Vec<_>>(),
                 &self.library_projects()?,
                 recorded.as_ref().map(|r| r.projects.as_slice()),
+                &|uid| Ok(self.project_version(uid)? > 0),
                 elsewhere,
-                entries_pending,
+                strict,
                 "projects",
                 ("um projeto", "arquivado"),
                 crate::projects::MAX_PROJECTS,
@@ -2019,21 +2065,30 @@ impl Store {
                 &checked
                     .categories
                     .iter()
-                    .map(|c| (c.uid.clone(), c.name.clone()))
+                    .map(|c| c.name.clone())
                     .collect::<Vec<_>>(),
                 &self.library_categories()?,
                 recorded.as_ref().map(|r| r.categories.as_slice()),
+                &|uid| Ok(self.category_version(uid)? > 0),
                 elsewhere,
-                entries_pending,
+                strict,
                 "categories",
                 ("uma categoria", "arquivada"),
                 crate::categories::MAX_CATEGORIES,
             )?
         };
+        let entries_pending = !elsewhere
+            && sections
+            && (recorded.is_none()
+                || projects
+                    .iter()
+                    .chain(&categories)
+                    .any(|e| e.state == ItemState::ToCreate));
         Ok(State {
             projects,
             categories,
             entries_pending,
+            recorded,
             doc_pending: !elsewhere && new_document && doc_state == ItemState::ToCreate,
             note_pending: !elsewhere
                 && doc_plan.is_some_and(|d| !d.note.is_empty())
@@ -2377,7 +2432,11 @@ impl Store {
 
         let reserved_now = self.reserve_plan_run(&checked.request, &checked.digest, &target)?;
         let result = self.apply_plan(plan, &checked);
-        if result.is_err() && reserved_now && !self.plan_effects(plan, &checked).unwrap_or(true) {
+        if result.is_err()
+            && reserved_now
+            && !self.plan_effects(plan, &checked).unwrap_or(true)
+            && !self.entries_written(&checked.request)
+        {
             let _ = self.abandon_plan_run(&checked.request);
         }
         result
@@ -2395,46 +2454,78 @@ impl Store {
             return self.plan_outcome(plan, checked, false, &written, false);
         }
         self.guard_pending(plan, request, &state, Some(&run))?;
+        // The sections are settled in the receipt, committed, BEFORE any of
+        // them is written: the uid of each one found, and a uid drawn for
+        // each one to create. The state is read again with them.
+        let state = if state.entries_pending && state.recorded.is_none() {
+            let settle = |entries: &[EntryState]| -> Vec<RecordedEntry> {
+                entries
+                    .iter()
+                    .map(|e| RecordedEntry {
+                        uid: e.uid.clone().unwrap_or_else(new_entry_uid),
+                        created: e.created,
+                        done: !e.created,
+                    })
+                    .collect()
+            };
+            self.set_plan_entries(
+                request,
+                &RecordedEntries {
+                    projects: settle(&state.projects),
+                    categories: settle(&state.categories),
+                },
+            )?;
+            let run = self
+                .plan_run(request)?
+                .context("A reserva do plano não foi encontrada.")?;
+            self.plan_state(plan, checked, Some(&run), false)?
+        } else {
+            state
+        };
         let mut tasks = checked.tasks.clone();
         let document_categories = self.resolve_references(plan, &mut tasks, &state)?;
         let new_document = plan.document.is_some();
 
         // The projects and categories first: the record and the tasks name
         // them. Each is created as the screens create it (and so queued or
-        // sent in the team modes), with the plan's own uid; then the uids of
-        // the whole section are recorded, and never resolved again.
+        // sent in the team modes), with the uid the receipt holds, and is
+        // marked done in the receipt right after.
         if state.entries_pending {
+            let mut record = state
+                .recorded
+                .clone()
+                .context("O recibo do plano não guardou os projetos e categorias.")?;
             for (index, entry) in state.projects.iter().enumerate() {
                 if entry.state == ItemState::ToCreate {
-                    self.save_project(&checked.projects[index]).map_err(|e| {
-                        invalid(format!(
+                    let mut project = checked.projects[index].clone();
+                    project.uid = record.projects[index].uid.clone();
+                    self.save_project(&project).map_err(|e| {
+                        anyhow!(
                             "projects[{}]: não foi possível criar o projeto: {e}",
                             index + 1
-                        ))
+                        )
                     })?;
+                    record.projects[index].done = true;
+                    self.set_plan_entries(request, &record)?;
                     written.projects.push(index);
                 }
             }
             for (index, entry) in state.categories.iter().enumerate() {
                 if entry.state == ItemState::ToCreate {
                     let mut category = checked.categories[index].clone();
+                    category.uid = record.categories[index].uid.clone();
                     category.color = crate::category_ui::next_color(&self.list_categories()?);
                     self.save_category(&category).map_err(|e| {
-                        invalid(format!(
+                        anyhow!(
                             "categories[{}]: não foi possível criar a categoria: {e}",
                             index + 1
-                        ))
+                        )
                     })?;
+                    record.categories[index].done = true;
+                    self.set_plan_entries(request, &record)?;
                     written.categories.push(index);
                 }
             }
-            self.set_plan_entries(
-                request,
-                &RecordedEntries {
-                    projects: state.projects.iter().map(|e| e.uid.clone()).collect(),
-                    categories: state.categories.iter().map(|e| e.uid.clone()).collect(),
-                },
-            )?;
         }
 
         let document_id = if plan.without_document {
@@ -4016,8 +4107,8 @@ mod tests {
         let first = client.import_plan(&input, false).unwrap();
         assert_eq!(first.project_results[0].outcome, EntryOrigin::Created);
         assert_eq!(first.category_results[0].outcome, EntryOrigin::Created);
-        let project = first.project_results[0].uid.clone();
-        let category = first.category_results[0].uid.clone();
+        let project = first.project_results[0].uid.clone().unwrap();
+        let category = first.category_results[0].uid.clone().unwrap();
         // The main computer has them, and the task is in the project.
         assert!(host
             .list_projects()
@@ -4039,7 +4130,10 @@ mod tests {
         // A rerun only reports.
         let again = client.import_plan(&input, false).unwrap();
         assert!(!again.created);
-        assert_eq!(again.project_results[0].uid, project);
+        assert_eq!(
+            again.project_results[0].uid.as_deref(),
+            Some(project.as_str())
+        );
         assert_eq!(host.list_projects().unwrap().len(), 1);
         assert_eq!(host.list_categories().unwrap().len(), 1);
     }

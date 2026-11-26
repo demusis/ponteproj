@@ -1,0 +1,25 @@
+{
+  "request_id": "9a7c2e51-3b0d-4f6e-8c14-2d5b7a9e0f31",
+  "without_document": true,
+  "projects": [
+    {
+      "name": "Reunião com fornecedor X",
+      "objective": "Fechar o contrato com o fornecedor.",
+      "assignee": "Equipe",
+      "status": "ativo",
+      "start_date": "2026-11-25",
+      "target_date": "2026-12-10"
+    }
+  ],
+  "categories": [{"name": "Fornecedores"}],
+  "tasks": [
+    {
+      "title": "Examinar a proposta",
+      "action": "examinar",
+      "project": "Reunião com fornecedor X",
+      "categories": ["Fornecedores"],
+      "due_date": "2026-12-01"
+    },
+    {"title": "Responder ao fornecedor", "action": "responder", "project": "Reunião com fornecedor X"}
+  ]
+}

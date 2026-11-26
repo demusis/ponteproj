@@ -336,7 +336,8 @@ fn without_document_with_a_record_is_ambiguous_and_refused() {
 // ------------------------------------------------------------ the dry run --
 
 /// A dry run writes nothing and says, for each one, whether it would be
-/// created (with the uid it will have) or exists already.
+/// created or exists already (with its uid). The uid of a new one is drawn
+/// when it is created, as the screens draw it, so the simulation has none.
 #[test]
 fn a_dry_run_writes_nothing_and_says_what_would_be_created_or_existing() {
     let (_dir, mut store) = library();
@@ -354,6 +355,7 @@ fn a_dry_run_writes_nothing_and_says_what_would_be_created_or_existing() {
     assert_eq!(project["outcome"], "created", "{dry}");
     assert_eq!(project["state"], "to_create", "{dry}");
     assert_eq!(project["created_now"], false, "{dry}");
+    assert!(project["uid"].is_null(), "{dry}");
     let existing = entry(&dry, "category_results", 0);
     assert_eq!(existing["outcome"], "existing", "{dry}");
     assert_eq!(existing["state"], "present", "{dry}");
@@ -362,17 +364,24 @@ fn a_dry_run_writes_nothing_and_says_what_would_be_created_or_existing() {
     assert_eq!(new["outcome"], "created", "{dry}");
     assert_eq!(new["state"], "to_create", "{dry}");
 
-    // The real run creates them with the uids the simulation announced.
+    assert!(new["uid"].is_null(), "{dry}");
+
+    // The real run does what the simulation said.
     let real = run(&mut store, &plan, false);
-    assert_eq!(
-        uid_of(&real, "project_results", 0),
-        uid_of(&dry, "project_results", 0)
-    );
-    assert_eq!(
-        uid_of(&real, "category_results", 1),
-        uid_of(&dry, "category_results", 1)
-    );
-    assert!(category_named(&store, "Contratos").is_some());
+    for list in ["project_results", "category_results"] {
+        for (said, done) in dry[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(real[list].as_array().unwrap())
+        {
+            assert_eq!(said["outcome"], done["outcome"], "{list}");
+            assert_eq!(said["state"] == "to_create", done["created_now"] == true);
+        }
+    }
+    assert_eq!(uid_of(&real, "category_results", 0), ours.uid);
+    let contratos = category_named(&store, "Contratos").unwrap();
+    assert_eq!(uid_of(&real, "category_results", 1), contratos.uid);
 }
 
 // -------------------------------------------------------------- repeating --
@@ -590,8 +599,9 @@ fn in_a_shared_folder_the_project_category_and_tasks_reach_the_other_library() {
     let elsewhere = run(&mut b, &full_plan(), false);
     assert_eq!(elsewhere["applied_elsewhere"], true, "{elsewhere}");
     assert_eq!(elsewhere["created"], false);
+    // There the project is one that exists: found by its name.
     assert_eq!(elsewhere["project_results"][0]["uid"], project.as_str());
-    assert_eq!(elsewhere["project_results"][0]["outcome"], "created");
+    assert_eq!(elsewhere["project_results"][0]["outcome"], "existing");
 }
 
 /// The same with an existing project in shared-folder mode: it is used, not
@@ -618,4 +628,222 @@ fn in_a_shared_folder_an_existing_project_is_not_saved_again() {
         })
         .collect();
     assert_eq!(tasks, vec![mine.uid.clone(), mine.uid.clone()]);
+}
+
+// ------------------------------------------------- review of a45b513 ----
+
+/// The uids of what a plan creates are drawn, never derived from the
+/// request id: two runs of a plan never write the same new project.
+#[test]
+fn the_uid_of_a_new_project_or_category_is_drawn_not_derived() {
+    let (_dir, mut one) = library();
+    let (_dir2, mut other) = library();
+    let first = run(&mut one, &full_plan(), false);
+    let second = run(&mut other, &full_plan(), false);
+    for list in ["project_results", "category_results"] {
+        assert_ne!(uid_of(&first, list, 0), uid_of(&second, list, 0), "{list}");
+    }
+}
+
+/// Finding 1: A and B run the same plan before they sync; then A renames,
+/// archives and writes the objective of its project. After the exchange
+/// the edit of A is intact on both computers (the creation of B is another
+/// project, a visible duplicate, never written over the one of A).
+#[test]
+fn two_computers_running_the_same_plan_never_overwrite_an_edit() {
+    let (_dir, _path, mut a, mut b) = two();
+    let on_a = run(&mut a, &project_only_plan(), false);
+    let on_b = run(&mut b, &project_only_plan(), false);
+    let mine = uid_of(&on_a, "project_results", 0);
+    let theirs = uid_of(&on_b, "project_results", 0);
+    assert_ne!(mine, theirs);
+    let mut edited = a
+        .list_projects()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.uid == mine)
+        .unwrap();
+    edited.name = "Fornecedor X, renomeado em A".into();
+    edited.status = ProjectStatus::Arquivado;
+    edited.objective = "Objetivo escrito em A.".into();
+    a.save_project(&edited).unwrap();
+    fsync(&mut a);
+    fsync(&mut b);
+    fsync(&mut a);
+    fsync(&mut b);
+    for store in [&a, &b] {
+        let projects = store.list_projects().unwrap();
+        let kept = projects
+            .iter()
+            .find(|p| p.uid == mine)
+            .expect("the project of A is on both");
+        assert_eq!(kept.name, "Fornecedor X, renomeado em A");
+        assert_eq!(kept.status, ProjectStatus::Arquivado);
+        assert_eq!(kept.objective, "Objetivo escrito em A.");
+        assert!(projects.iter().any(|p| p.uid == theirs), "{projects:?}");
+    }
+}
+
+/// A trigger that refuses the second row of `table`.
+fn fail_second(store: &Store, table: &str) {
+    store
+        .conn
+        .execute_batch(&format!(
+            "CREATE TRIGGER falha_simulada BEFORE INSERT ON {table} WHEN (SELECT count(*) FROM {table}) >= 1 BEGIN SELECT RAISE(ABORT,'falha simulada'); END;"
+        ))
+        .unwrap();
+}
+fn stop_failing(store: &Store) {
+    store
+        .conn
+        .execute_batch("DROP TRIGGER falha_simulada")
+        .unwrap();
+}
+
+/// Findings 3 and 7, projects: the second project fails to be created (a
+/// failure of the library, not of the plan: it is not told as one), the
+/// person deletes the first; the simulation and the run agree that it is
+/// gone and is not created again, and the second is created.
+#[test]
+fn an_interrupted_section_whose_project_was_deleted_is_missing_in_the_dry_run_and_the_run() {
+    let (_dir, mut store) = library();
+    let mut plan = project_only_plan();
+    plan["projects"] = json!([{"name": PROJECT}, {"name": "Segundo projeto"}]);
+    plan["tasks"] = json!([{"title": "Solta", "action": "examinar"}]);
+    fail_second(&store, "projects");
+    let said = refusal(&mut store, &plan);
+    assert!(said.contains("falha simulada"), "{said}");
+    assert!(
+        !said.contains("a contagem começa em 1"),
+        "not a plan error: {said}"
+    );
+    stop_failing(&store);
+    let first = project_named(&store, PROJECT).expect("the first was created");
+    store.delete_project(&first.uid).unwrap();
+
+    let dry = run(&mut store, &plan, true);
+    assert_eq!(dry["project_results"][0]["state"], "missing", "{dry}");
+    assert_eq!(dry["project_results"][0]["uid"], first.uid.as_str());
+    assert_eq!(dry["project_results"][1]["state"], "to_create", "{dry}");
+    let real = run(&mut store, &plan, false);
+    assert_eq!(real["project_results"][0]["state"], "missing", "{real}");
+    assert_eq!(real["project_results"][0]["created_now"], false);
+    assert_eq!(real["project_results"][1]["state"], "present", "{real}");
+    assert_eq!(real["project_results"][1]["created_now"], true);
+    assert!(
+        project_named(&store, PROJECT).is_none(),
+        "not created again"
+    );
+    assert!(project_named(&store, "Segundo projeto").is_some());
+}
+
+/// Findings 3 and 2, categories: the same interruption and deletion; the
+/// pending record names the deleted category, so the simulation and the
+/// run refuse alike, naming the field, and nothing is written.
+#[test]
+fn an_interrupted_section_whose_category_was_deleted_is_refused_alike_by_the_dry_run_and_the_run() {
+    let (_dir, mut store) = library();
+    let mut plan = full_plan();
+    plan["categories"] = json!([{"name": "Fornecedores"}, {"name": "Contratos"}]);
+    fail_second(&store, "categories");
+    let said = refusal(&mut store, &plan);
+    assert!(said.contains("falha simulada"), "{said}");
+    stop_failing(&store);
+    let first = category_named(&store, "Fornecedores").expect("the first was created");
+    store.delete_category(&first.uid).unwrap();
+    let before = traces(&store);
+
+    let dry = store
+        .import_plan(&plan_of(&plan), true)
+        .map(|_| String::new())
+        .unwrap_or_else(|e| format!("{e:#}"));
+    let real = refusal(&mut store, &plan);
+    assert_eq!(dry, real);
+    assert!(real.contains("document.categories[1]"), "{real}");
+    assert!(real.contains("não existe mais"), "{real}");
+    assert_eq!(traces(&store), before);
+    assert!(category_named(&store, "Fornecedores").is_none());
+}
+
+/// Finding 2: a task left to create names the project of the plan, deleted
+/// since: the rerun refuses, naming the task, instead of creating it loose.
+#[test]
+fn a_pending_task_in_a_deleted_project_of_the_plan_is_refused() {
+    let (_dir, mut store) = library();
+    shared_folder(&mut store);
+    fail_second(&store, "tasks");
+    let said = refusal(&mut store, &project_only_plan());
+    assert!(said.contains("falha simulada"), "{said}");
+    stop_failing(&store);
+    let project = project_named(&store, PROJECT).unwrap();
+    store.delete_project(&project.uid).unwrap();
+    let before = traces(&store);
+    let said = refusal(&mut store, &project_only_plan());
+    assert!(said.contains("tasks[2].project"), "{said}");
+    assert!(said.contains("não existe mais"), "{said}");
+    assert_eq!(traces(&store), before);
+    assert_eq!(plan_tasks(&store).len(), 1);
+}
+
+/// Finding 5: the same with the project archived since: refused, not put
+/// in an archived project without a word.
+#[test]
+fn a_pending_task_in_an_archived_project_of_the_plan_is_refused() {
+    let (_dir, mut store) = library();
+    shared_folder(&mut store);
+    fail_second(&store, "tasks");
+    let said = refusal(&mut store, &project_only_plan());
+    assert!(said.contains("falha simulada"), "{said}");
+    stop_failing(&store);
+    let mut project = project_named(&store, PROJECT).unwrap();
+    project.status = ProjectStatus::Arquivado;
+    project.name = "Arquivado depois".into();
+    store.save_project(&project).unwrap();
+    let before = traces(&store);
+    let said = refusal(&mut store, &project_only_plan());
+    assert!(said.contains("tasks[2].project"), "{said}");
+    assert!(said.contains("arquivado"), "{said}");
+    assert_eq!(traces(&store), before);
+    // Brought back, the same command finishes the plan in it.
+    project.status = ProjectStatus::Ativo;
+    store.save_project(&project).unwrap();
+    run(&mut store, &project_only_plan(), false);
+    let tasks = plan_tasks(&store);
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|t| t.project_uid == project.uid));
+}
+
+/// Finding 6: only the documented spellings of `status`.
+#[test]
+fn status_takes_only_the_documented_words() {
+    let (_dir, mut store) = library();
+    for word in ["ativo", "pausado", "concluido"] {
+        let mut plan = project_only_plan();
+        plan["projects"][0]["status"] = json!(word);
+        assert!(
+            crate::plan_import::check_plan(&plan_of(&plan)).is_ok(),
+            "{word}"
+        );
+    }
+    for word in ["Concluído", "ATIVO", "concluído"] {
+        let mut plan = project_only_plan();
+        plan["projects"][0]["status"] = json!(word);
+        let said = refusal(&mut store, &plan);
+        assert!(said.contains("projects[1].status"), "{word}: {said}");
+    }
+}
+
+/// The example of a plan with the new sections is a valid plan.
+#[test]
+fn the_example_with_projects_is_a_valid_plan() {
+    let plan = parse_plan(include_bytes!(
+        "../tests/fixtures/import-plan-projeto-exemplo.json"
+    ))
+    .unwrap();
+    let checked = crate::plan_import::check_plan(&plan).unwrap();
+    assert!(plan.without_document);
+    assert!(!checked.projects.is_empty() && !checked.categories.is_empty());
+    let (_dir, mut store) = library();
+    let result = store.import_plan(&plan, false).unwrap();
+    assert!(result.created);
 }
