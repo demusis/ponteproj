@@ -1580,3 +1580,94 @@ fn the_export_lists_the_files_of_each_item_and_keeps_the_digests() {
                 "description": "", "state": "trashed"}])
     );
 }
+
+// ------------------------------------------ re-check of e687313 (R1, R3) --
+
+/// R1. A change that stays pending run after run (here the main computer
+/// out of reach each time) says, from its second pending run on, that
+/// repeating may not solve it: check the item in the Ponte, or try again
+/// with a new revision (a new `request_id`). Nothing is sent or queued
+/// meanwhile, and when the main computer answers the same command applies it.
+///
+/// Red on `e687313`: every run says only "sincronize e repita".
+#[test]
+fn a_change_pending_again_says_to_check_the_item_or_use_a_new_request_id() {
+    let (dir, host, server, mut client) = team();
+    let folder = folder(dir.path());
+    import(
+        &mut client,
+        &folder,
+        &plan_with(json!([]), json!([])),
+        false,
+    );
+    client.sync_from_host(false).unwrap();
+    put(&folder, "parecer.pdf", &pdf("parecer"));
+    let read = state(&client);
+    let revision = attach_to_record(REVISION, &read, json!([{"path": "parecer.pdf"}]));
+    let reason = |result: &Value| {
+        entries(result, "refused")[0]["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    reach(&mut client, NOWHERE);
+    let first = revise(&mut client, &folder, &revision, false);
+    assert_eq!(
+        paths(&first, "refused"),
+        ["changes.document.attachments[1]"],
+        "{first}"
+    );
+    assert!(!reason(&first).contains("request_id novo"), "{first}");
+    for dry_run in [true, false] {
+        let again = revise(&mut client, &folder, &revision, dry_run);
+        assert_eq!(
+            paths(&again, "refused"),
+            ["changes.document.attachments[1]"],
+            "{again}"
+        );
+        let said = reason(&again);
+        assert!(
+            said.contains("request_id novo") && said.contains("confira"),
+            "{said}"
+        );
+    }
+    assert!(names(&host, Owner::Document(record_id(&host))).is_empty());
+    assert!(
+        client.list_offline_outbox().unwrap().is_empty(),
+        "nothing queued"
+    );
+    reach(&mut client, &format!("http://{}", server.local_addr()));
+    let done = revise(&mut client, &folder, &revision, false);
+    assert_eq!(
+        paths(&done, "applied"),
+        ["changes.document.attachments[1]"],
+        "{done}"
+    );
+    assert_eq!(
+        names(&host, Owner::Document(record_id(&host))),
+        ["parecer.pdf"]
+    );
+}
+
+/// R3. A file the library here refuses is never said to be maybe stored on
+/// the main computer, whatever an earlier call left in
+/// `may_be_stored_there`.
+///
+/// Red on `e687313`: the flag left by an earlier call is read as this one's.
+#[test]
+fn a_file_refused_here_is_never_said_maybe_stored_on_the_main_computer() {
+    let (dir, mut store) = library();
+    let folder = folder(dir.path());
+    put(&folder, "a.pdf", &pdf("a"));
+    let plan = plan_with(json!([]), json!([{"path": "a.pdf"}]));
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_files BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT,'falha simulada'); END;",
+        )
+        .unwrap();
+    store.may_be_stored_there = true;
+    let said = import_refusal(&mut store, &folder, &plan, false);
+    assert!(said.contains("não foi possível anexar"), "{said}");
+    assert!(!said.contains("pode ter gravado"), "{said}");
+}

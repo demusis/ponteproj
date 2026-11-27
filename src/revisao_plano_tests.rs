@@ -2139,3 +2139,29 @@ fn a_started_change_held_back_at_its_write_keeps_its_mark() {
         "{result}"
     );
 }
+
+/// R2 (re-check of `e687313`). On a connected computer, a revision whose
+/// changes all stayed pending does not say that changes were applied and
+/// sent to the main computer.
+///
+/// Red on `e687313`: "as mudanças aplicadas foram enviadas a ele".
+#[test]
+fn the_connected_notice_does_not_say_sent_when_nothing_was_applied() {
+    let (_dir, _host, _server, mut client) = team();
+    post(&mut client);
+    client.sync_from_host(false).unwrap();
+    let read = state(&client, PLAN);
+    reach(&mut client, NOWHERE);
+    let result = revise(&mut client, &record_edit(&read), false);
+    assert!(entries(&result, "applied").is_empty(), "{result}");
+    assert_eq!(paths(&result, "refused"), ["changes.document"], "{result}");
+    let said = result["avisos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!said.contains("foram enviadas"), "{said}");
+    assert!(said.contains("nada foi aplicado nesta execução"), "{said}");
+}
