@@ -1125,7 +1125,7 @@ impl Store {
         files: &[crate::files::PreparedFile],
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<ImportReceipt> {
-        self.import_capture_core(capture, files, None, target)
+        self.import_capture_core(capture, files, None, target, false)
             .map(|(receipt, _)| receipt)
     }
 
@@ -1144,6 +1144,7 @@ impl Store {
         files: &[crate::files::PreparedFile],
         extras: Option<&ImportExtras<'_>>,
         target: Option<&crate::idrefs::ManualTarget>,
+        replayed_creation: bool,
     ) -> Result<(ImportReceipt, usize)> {
         capture.validate()?;
         let queued_capture = capture;
@@ -1202,6 +1203,14 @@ impl Store {
             [&request_key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         ).optional()?;
         if let Some((document_id, capture_id, old_identity, old_content)) = prior {
+            // Compare the original creation while holding the same write lock
+            // as the request lookup, including on a connected principal.
+            if replayed_creation && pending_manual {
+                ensure!(
+                    creation_here(&tx, queued_capture)? != CreationHere::Other,
+                    REQUEST_OF_ANOTHER_RECORD
+                );
+            }
             // The request is on another record: refused, never answered as
             // a repeat (adendo §9 rule 2).
             ensure!(
@@ -3026,27 +3035,54 @@ fn with_manual_number(capture: &Capture, number: &str) -> Capture {
     assigned
 }
 
-/// Whether `capture`, the creation of a manual record replayed by its
-/// request, is the record the stored version `capture_id` (the one that
-/// request made) holds: the same title, text, kind, date, origin and every
-/// other field, whoever registered it, whenever, and whatever number each
-/// library gave it. A request reused with another record is not, nor a
-/// version that cannot be read here.
-pub(crate) fn same_manual_creation(
-    conn: &Connection,
-    capture_id: i64,
-    capture: &Capture,
-) -> Result<bool> {
-    let blob: Option<Vec<u8>> = conn
+/// Where a record came from, not what it holds: who registered it and how
+/// it reached the library (a file, an account, the extension). The same
+/// record imported through two of them on two computers is the same record.
+const PROVENANCE_KEYS: [&str; 4] = [
+    "registered_by",
+    "imported_from",
+    "mail_account",
+    "mail_account_name",
+];
+
+/// What this library holds under the request of `capture`, the creation of
+/// a manual record (still to be numbered) replayed here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreationHere {
+    /// Not such a creation, or its request is not here.
+    Absent,
+    /// The record that request made here is this very record: the same
+    /// title, text, kind, date, origin and every other field (with a plan,
+    /// its digest: the same plan), whoever registered it, how it arrived,
+    /// whenever, and whatever number each library gave it.
+    Same { document: i64, capture: i64 },
+    /// Another record holds the request: another content, or another plan
+    /// under the same `request_id`.
+    Other,
+    /// The version that request made cannot be read here: nothing is told.
+    Unreadable,
+}
+
+/// See [`CreationHere`].
+pub(crate) fn creation_here(conn: &Connection, capture: &Capture) -> Result<CreationHere> {
+    if !capture.is_pending_manual() {
+        return Ok(CreationHere::Absent);
+    }
+    let Ok(request) = uuid::Uuid::parse_str(&capture.request_id) else {
+        return Ok(CreationHere::Absent);
+    };
+    let stored: Option<(i64, i64, Vec<u8>)> = conn
         .query_row(
-            "SELECT payload FROM captures WHERE id=?1",
-            [capture_id],
-            |r| r.get(0),
+            "SELECT r.document_id,r.capture_id,c.payload FROM requests r JOIN captures c ON c.id=r.capture_id WHERE r.request_id=?1",
+            [request.hyphenated().to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    // Not read here: not proved the same.
-    let Some(stored) = blob.and_then(|blob| decode::<Capture>(&blob).ok()) else {
-        return Ok(false);
+    let Some((document, capture_id, blob)) = stored else {
+        return Ok(CreationHere::Absent);
+    };
+    let Ok(stored) = decode::<Capture>(&blob) else {
+        return Ok(CreationHere::Unreadable);
     };
     let record = |capture: &Capture| {
         let mut record = capture.clone();
@@ -3054,11 +3090,27 @@ pub(crate) fn same_manual_creation(
         record.captured_at.clear();
         record.document_number.clear();
         record.source_url.clear();
-        record.metadata.remove("registered_by");
+        for key in PROVENANCE_KEYS {
+            record.metadata.remove(key);
+        }
         record
     };
-    Ok(stored.is_manual() && record(&stored) == record(capture))
+    Ok(
+        if stored.is_manual() && record(&stored) == record(capture) {
+            CreationHere::Same {
+                document,
+                capture: capture_id,
+            }
+        } else {
+            CreationHere::Other
+        },
+    )
 }
+
+/// What a replay of the creation of another record under a request this
+/// library already holds is told (review of `723fcc6`, finding 2): the
+/// creation is kept whole in a card, never answered with the other record.
+pub const REQUEST_OF_ANOTHER_RECORD: &str = "O identificador desta criação (request_id) já é de outro registro, criado em outro computador com outro conteúdo ou por outro plano. Este registro não foi juntado àquele nem gravado; use “Manter a minha” para guardá-lo como um registro à parte, com um identificador novo.";
 
 fn content_hash(capture: &Capture) -> Result<Vec<u8>> {
     let mut canonical = capture.clone();

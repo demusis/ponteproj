@@ -2362,9 +2362,9 @@ fn f0_a_team_client_s_older_plain_edit_does_not_overwrite_the_principal_s_newer_
 /// F0 (R2-B8), a plan that creates its record: B's plan creates record Y
 /// (with the plan's request id) and is interrupted after its first task. A
 /// already published a record X that came with the same request id. When B
-/// exchanges, Y is refused (the request id is taken), and the request id now
-/// names X. Resuming B's plan must not write on X: it is refused, in
-/// Portuguese, before anything is written.
+/// exchanges, Y is refused (the request id is taken) and kept in a card, and
+/// the request id now names X. Resuming B's plan must not write on X: it is
+/// refused, in Portuguese, before anything is written.
 #[cfg(feature = "desktop")]
 #[test]
 fn f0_a_resumed_plan_that_created_its_record_refuses_another_record_with_its_request_id() {
@@ -2390,8 +2390,8 @@ fn f0_a_resumed_plan_that_created_its_record_refuses_another_record_with_its_req
     p.b.conn
         .execute_batch("DROP TRIGGER falha_simulada")
         .unwrap();
-    // B's record went into A's (same request id): its automatic triage task
-    // is in no copy any more, so B keeps a copy of its library and says so.
+    // B's record is not taken for A's (same request id, another record): it
+    // is kept whole in a card of B (review of `723fcc6`, finding 2).
     let report = sync_raw(&mut p.b);
     eprintln!(
         "F0 plan: notes {:?} cards {:?}",
@@ -2429,12 +2429,22 @@ fn f0_a_resumed_plan_that_created_its_record_refuses_another_record_with_its_req
         note_before,
         "note on X"
     );
-    // F0 (R2-B4): B's record went into A's in the replay (same request id),
-    // with no conflict card, so B kept a copy of its library and named it.
+    // F0 (R2-B4), since the review of `723fcc6` (finding 2): B's record is
+    // not taken for A's in the replay (same request id, another record); a
+    // card of B keeps its whole creation, so nothing of B is missing.
     let title = plan.document.as_ref().unwrap().title.trim().to_owned();
     assert!(
-        report.notes.iter().any(|n| n.contains(&title)),
-        "B's record is named: {:?}",
+        p.b.list_sync_conflicts().unwrap().iter().any(|c| matches!(
+            &c.mutation,
+            crate::intranet::IntranetMutation::ImportCapture { capture }
+                if capture.title.trim() == title
+                    && c.reason == crate::storage::REQUEST_OF_ANOTHER_RECORD
+        )),
+        "B's record is kept in a card"
+    );
+    assert!(
+        !report.notes.iter().any(|n| n.contains(&title)),
+        "nothing of B is missing: {:?}",
         report.notes
     );
 }

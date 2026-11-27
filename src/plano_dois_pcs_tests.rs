@@ -416,6 +416,36 @@ fn a_request_reused_with_another_record_keeps_that_record_in_a_card() {
     assert!(creation_card(&b).is_none());
 }
 
+/// A competing writer takes the request just before the import acquires its
+/// write lock. The replay must still compare the creation inside that lock.
+#[test]
+fn a_request_taken_just_before_the_replay_is_kept_in_a_card() {
+    let (_dir, mut a, mut b) = computers();
+    let mut first = document_plan();
+    let other_request = "992ec93e-7c84-499a-9eca-bdfe122d2a12";
+    first["request_id"] = json!(other_request);
+    run(&mut a, &first);
+    fsync(&mut a);
+    run(&mut b, &other_plan());
+    crate::idents::hooks::before_import_tx(move |conn| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE requests SET request_id=?1 WHERE request_id=?2",
+                [REQUEST, other_request],
+            )
+            .unwrap(),
+            1
+        );
+    });
+    fsync(&mut b);
+    assert_eq!(b.load_document(record_id(&b)).unwrap().capture.title, TITLE);
+    let card = creation_card(&b).unwrap();
+    assert_eq!(card.reason, crate::storage::REQUEST_OF_ANOTHER_RECORD);
+    assert!(
+        matches!(card.mutation, IntranetMutation::ImportCapture { capture } if capture.title == OTHER_TITLE)
+    );
+}
+
 /// Finding 2 on a computer connected to a main computer: the client ran the
 /// other plan while the main one was out of reach (queued). When the queue
 /// is sent, the main computer refuses the creation of the other record

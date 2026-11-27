@@ -671,8 +671,16 @@ pub fn check_plan(plan: &Plan) -> Result<Checked> {
     }
     let projects = check_projects(&plan.projects)?;
     let categories = check_categories(&plan.categories)?;
+    let digest = canonical_digest(plan, &request)?;
+    // The record carries the plan it came from: the same plan run on
+    // another computer is the same record, another plan is not.
+    if let Some(record) = record.as_mut() {
+        record
+            .metadata
+            .insert(crate::manual::PLAN_KEY.to_owned(), digest.clone());
+    }
     Ok(Checked {
-        digest: canonical_digest(plan, &request)?,
+        digest,
         request,
         record,
         tasks,
