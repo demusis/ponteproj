@@ -1217,6 +1217,8 @@ const FOLDER_NOTICE: &str = "Pasta compartilhada: o que foi aplicado está grava
 /// What the answer says on a computer connected to a main one, when what
 /// was applied went to it.
 const CLIENT_SENT: &str = "Computador conectado ao principal: as mudanças aplicadas foram enviadas a ele, depois de uma sincronização. As de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro, os anexos e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
+/// ... when nothing was applied (all pending, refused or already so).
+const CLIENT_NOTHING: &str = "Computador conectado ao principal: nada foi aplicado nesta execução, então nada foi enviado a ele.";
 /// ... when it waits in the queue here.
 const CLIENT_QUEUED: &str = "As outras mudanças aplicadas foram enviadas a ele. As de tarefa (set, status) que estão na fila são conferidas pelo computador principal quando chegarem lá, pela versão: uma que encontrar a tarefa mudada vira um cartão de conflito no Ponte. A edição do registro, os anexos e a Lixeira não vão para a fila, porque lá não seriam conferidas: sem o principal na hora de gravar, ficam pendentes (sem_sincronia). Uma delas só aparece na fila quando o pedido chegou ao principal e a resposta se perdeu: ele pode já tê-la gravado, e a fila a reenvia com a mesma identidade.";
 /// What a change held back at the time of its write says.
@@ -1290,6 +1292,22 @@ struct StepMark {
     started: bool,
     /// What it gave, once settled.
     done: Option<(Verdict, ChangeOutcome)>,
+    /// How many runs left it pending (`sem_sincronia`,
+    /// `gravada_sem_confirmacao`): from the second one on the answer says
+    /// that repeating may not solve it.
+    #[serde(default)]
+    pending: u32,
+}
+
+/// The reason of a change left pending, for the `attempt`-th run that left
+/// it so: from the second one on, what to do if repeating does not solve it.
+fn pending_reason(reason: &str, attempt: u32) -> String {
+    if attempt < 2 {
+        return reason.to_owned();
+    }
+    format!(
+        "{reason} Esta mudança já ficou pendente em {attempt} execuções: se a causa não passar (por exemplo, o principal fora de alcance por muito tempo, ou uma falha deste computador que a sincronização também encontra), repetir não resolve. Abra o Ponte e confira o item; para tentar de novo, faça uma revisão nova, com um request_id novo e uma leitura nova do --export-state."
+    )
 }
 /// A row of the receipt: digest, finished, progress and result (sealed).
 type ReceiptRow = (String, i64, Option<Vec<u8>>, Option<Vec<u8>>);
@@ -1923,9 +1941,15 @@ impl Store {
                 evaluation => evaluation,
             };
             let (mut verdict, mut outcome) = match evaluation {
-                Evaluation::Held(outcome) => {
-                    // Not marked: pending for the next run.
+                Evaluation::Held(mut outcome) => {
+                    // Not settled: pending for the next run (which counts).
                     held_items.extend(item.clone());
+                    let attempt = progress.steps[index].pending + 1;
+                    if !dry_run {
+                        progress.steps[index].pending = attempt;
+                        self.save_progress(&checked.request, &progress)?;
+                    }
+                    outcome.reason = outcome.reason.map(|r| pending_reason(&r, attempt));
                     settled.push((Verdict::Refused, outcome));
                     continue;
                 }
@@ -1953,8 +1977,11 @@ impl Store {
                             // Nothing was written now: the mark is what it
                             // was (started by a run that stopped, or not).
                             progress.steps[index].started = interrupted;
+                            let attempt = progress.steps[index].pending + 1;
+                            progress.steps[index].pending = attempt;
                             self.save_progress(&checked.request, &progress)?;
-                            let reason = format!("{NOT_SENT}. {NOT_SYNCED}");
+                            let reason =
+                                pending_reason(&format!("{NOT_SENT}. {NOT_SYNCED}"), attempt);
                             settled.push((
                                 Verdict::Refused,
                                 outcome.because("sem_sincronia", reason),
@@ -1999,11 +2026,17 @@ impl Store {
                         Err(error) if self.connected()? && self.may_be_stored_there => {
                             held_back = true;
                             held_items.extend(item.clone());
+                            let attempt = progress.steps[index].pending + 1;
+                            progress.steps[index].pending = attempt;
+                            self.save_progress(&checked.request, &progress)?;
                             settled.push((
                                 Verdict::Refused,
                                 outcome.because(
                                     "gravada_sem_confirmacao",
-                                    format!("{STORED_UNCONFIRMED} ({error:#})."),
+                                    pending_reason(
+                                        &format!("{STORED_UNCONFIRMED} ({error:#})."),
+                                        attempt,
+                                    ),
                                 ),
                             ));
                             continue;
@@ -2075,6 +2108,9 @@ impl Store {
                 } else {
                     &progress.queued
                 },
+                settled
+                    .iter()
+                    .any(|(verdict, _)| *verdict == Verdict::Applied),
             )?,
         };
         for (verdict, outcome) in settled {
@@ -2256,6 +2292,7 @@ impl Store {
         sync: &SyncState,
         dry_run: bool,
         queued: &[String],
+        applied: bool,
     ) -> Result<Vec<String>> {
         use crate::intranet::IntranetMode;
         let mut notices = Vec::new();
@@ -2269,6 +2306,8 @@ impl Store {
                 }
                 if dry_run {
                     notices.push(CLIENT_DRY_RUN.to_owned());
+                } else if !applied {
+                    notices.push(CLIENT_NOTHING.to_owned());
                 } else if queued.is_empty() {
                     notices.push(CLIENT_SENT.to_owned());
                 } else {

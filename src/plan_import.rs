@@ -3319,6 +3319,8 @@ impl Store {
                 }
                 let file = entry.loaded(&field)?;
                 let owner = Owner::Task(row.id);
+                // What an earlier call left is not this one's.
+                self.may_be_stored_there = false;
                 let added = if send_only {
                     crate::storage::SendOnly::on(self).add_attachment(
                         owner,
