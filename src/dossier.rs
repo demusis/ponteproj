@@ -1216,4 +1216,16 @@ mod tests {
         new.metadata.insert("origin".into(), "Outra".into());
         assert_eq!(changed_metadata(&old, &new).len(), 1);
     }
+
+    /// The digest a plan keeps in its record (review of `723fcc6`, finding
+    /// 1) is internal like `creation_request`. Red on `723fcc6`.
+    #[test]
+    fn the_plan_digest_is_never_shown_as_a_changed_field() {
+        let old = crate::model::sample_capture();
+        let mut new = old.clone();
+        new.metadata
+            .insert("plan_digest".into(), "d1e5c0ffee0plano".into());
+        assert!(changed_metadata(&old, &new).is_empty());
+        assert!(changed_metadata(&new, &old).is_empty());
+    }
 }

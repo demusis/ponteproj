@@ -206,6 +206,10 @@ mod pacote_tests;
 /// Attachments in plans: `--import-plan` and `--revise-plan` (tests only).
 #[cfg(test)]
 mod plano_anexos_tests;
+/// The same `--import-plan` with a record on two computers of one shared
+/// folder before they sync (tests only).
+#[cfg(test)]
+mod plano_dois_pcs_tests;
 /// `--import-plan` with projects, categories and `without_document`
 /// (tests only).
 #[cfg(test)]

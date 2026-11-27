@@ -119,9 +119,10 @@ fn x_and_y() -> (tempfile::TempDir, Store, Store, i64, i64, i64) {
 
 /// Finding 1, scenario 1b (probe P2). A and B each create a manual record
 /// under the SAME request id (the same WhatsApp conversation imported on
-/// both), and B edits its own. B's creation is a duplicate in the copy, so
-/// its record never gets there: B's edit becomes a card with the
-/// `TARGET_GONE` words, and A's record keeps its one version on both.
+/// both), and B edits its own. B's creation lands on another record in the
+/// copy, so its record never gets there: since the review of `723fcc6`
+/// (finding 2) it is kept whole in a card, B's edit becomes a card with
+/// the `TARGET_GONE` words, and A's record keeps its one version on both.
 ///
 /// Red on `77e24b7`: the folder compares the edit's epoch with the
 /// temporary library's (always empty), takes the route of "another epoch",
@@ -144,7 +145,7 @@ fn rev_f31b1_1_same_request_edit_never_lands_on_the_other_record() {
     let report = sync(&mut b);
     sync(&mut a);
     sync(&mut b);
-    assert_eq!(report.conflicts, 1, "B's edit is a card");
+    assert_eq!(report.conflicts, 2, "B's record and B's edit are cards");
     for store in [&a, &b] {
         assert_eq!(
             versions(store, row_of_ident(&store.conn, &ia)),
@@ -154,9 +155,21 @@ fn rev_f31b1_1_same_request_edit_never_lands_on_the_other_record() {
         assert!(!written_anywhere(store, "Texto de B, editado"));
     }
     let card = cards(&b);
-    assert_eq!(card.len(), 1, "{card:?}");
-    assert!(card[0].reason.contains(TARGET_GONE), "{}", card[0].reason);
-    assert!(!card[0].unresolved);
+    assert_eq!(card.len(), 2, "{card:?}");
+    let (creation, edit): (Vec<&SyncConflict>, Vec<&SyncConflict>) = card.iter().partition(|c| {
+        matches!(&c.mutation, IntranetMutation::ImportCapture { capture } if capture.is_pending_manual())
+    });
+    assert_eq!(creation.len(), 1, "{card:?}");
+    assert_eq!(
+        creation[0].reason,
+        crate::storage::REQUEST_OF_ANOTHER_RECORD
+    );
+    assert!(matches!(
+        &creation[0].mutation,
+        IntranetMutation::ImportCapture { capture } if capture.title == "Conversa em B"
+    ));
+    assert!(edit[0].reason.contains(TARGET_GONE), "{}", edit[0].reason);
+    assert!(!edit[0].unresolved);
     assert!(cards(&a).is_empty());
 }
 

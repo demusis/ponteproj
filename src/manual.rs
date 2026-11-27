@@ -30,10 +30,17 @@ pub const KINDS: &[(&str, &str)] = &[
 /// [`Store::record_creation`]).
 pub const CREATION_KEY: &str = "creation_request";
 
+/// Metadata key of the record an `--import-plan` creates: the digest of the
+/// whole plan (`plan_import::Checked::digest`). It travels with the version,
+/// so a synchronisation tells the same plan run on two computers (one
+/// record) from another plan under the same `request_id` (see
+/// [`crate::storage::creation_here`]).
+pub const PLAN_KEY: &str = "plan_digest";
+
 /// Metadata the Ponte keeps for itself: never shown, exported or searched
 /// as a field of the document.
 pub fn internal_metadata(key: &str) -> bool {
-    key == CREATION_KEY
+    key == CREATION_KEY || key == PLAN_KEY
 }
 
 /// A request id as the library keeps it: lowercase and hyphenated.
@@ -216,7 +223,7 @@ impl Store {
         // Where the record came from stays with every version: an e-mail's
         // identity and digest let a later import of it be recognized.
         for (key, value) in &detail.capture.metadata {
-            if key.starts_with("mail_") || key == "imported_from" {
+            if key.starts_with("mail_") || key == "imported_from" || key == PLAN_KEY {
                 capture
                     .metadata
                     .entry(key.clone())

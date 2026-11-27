@@ -486,6 +486,9 @@ pub struct Rekeyed {
     pub applied: Vec<(SlotIdent, i64)>,
     /// Carried identities already held by another row (left as they were).
     pub skipped: usize,
+    /// Carried identities bound to the row the same creation already made
+    /// there (see `bind_converged`).
+    pub bound: usize,
 }
 
 /// The identity of row `row` of kind `kind` (none in a library left at
@@ -1502,7 +1505,11 @@ pub(crate) fn rekey(
     #[cfg(any(test, feature = "test-support"))]
     hooks::fail_rekey_at(conn)?;
     // An import that landed on a version already there proves nothing: what
-    // it inserted (a triage task) keeps its own identity (frozen rule 9).
+    // it inserted (a triage task) keeps its own identity (frozen rule 9). A
+    // row never takes another identity: the one exception (rule 9a), a
+    // creation of the folder exchange that found the very record the same
+    // creation made, binds the carried identity by alias, apart
+    // (`Store::execute_carrying`, `bind_converged`).
     if matches!(reply, MutationReply::Receipt(receipt) if receipt.duplicate) {
         return Ok(out);
     }
@@ -1594,25 +1601,198 @@ impl Store {
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<Carried> {
         if carried.is_empty() {
-            return Ok(match self.execute_bound(actor, mutation, target) {
+            return Ok(match self.execute_replayed(actor, mutation, target) {
                 Ok(reply) => Carried::Applied(reply, Rekeyed::default()),
                 Err(error) => Carried::Refused(error),
             });
         }
         let applied = mutation.clone();
-        let logged = self.run_logged(|store| store.execute_bound(actor, mutation, target))?;
+        let logged = self.run_logged(|store| store.execute_replayed(actor, mutation, target))?;
         let reply = match logged.result {
             Ok(reply) => reply,
             Err(error) => {
                 logged.closed?;
+                if error
+                    .downcast_ref::<crate::attachments::OwnerRefused>()
+                    .is_some()
+                {
+                    if let Some(id) = self.matching_replayed_attachment(&applied)? {
+                        let bound = bind_carried(&self.conn, carried, "attachment", "", id)?;
+                        return Ok(Carried::Applied(
+                            MutationReply::Id(id),
+                            Rekeyed {
+                                bound: usize::from(bound),
+                                ..Rekeyed::default()
+                            },
+                        ));
+                    }
+                }
                 return Ok(Carried::Refused(error));
             }
         };
         logged.closed?;
         let inserted = logged.inserted?;
         let rekeyed = rekey(&self.conn, carried, &applied, &reply, &inserted)?;
-        Ok(Carried::Applied(reply, rekeyed))
+        let bound = bind_converged(&self.conn, carried, &applied, &reply)?;
+        Ok(Carried::Applied(reply, Rekeyed { bound, ..rekeyed }))
     }
+}
+
+/// The rows a replayed creation found already made by the same creation,
+/// under the address that creation has on every device, as (kind, slot,
+/// row): a manual record by the request of its creation when the version
+/// that request made here is the very record replayed (with a plan, the
+/// same plan: the same `--import-plan` run on two computers before they
+/// synchronised; see [`crate::storage::creation_here`]), and a task by its
+/// uid (F3.2) when it is a task of such a record, joined in this very
+/// exchange (the uid of a plan's task is only its request and position:
+/// another plan under the same request is no proof). Nothing for any
+/// other change, nor for anything else such a creation made (its triage
+/// task: frozen rule 9).
+fn converged_rows(
+    conn: &Connection,
+    mutation: &IntranetMutation,
+    reply: &MutationReply,
+) -> Result<Vec<(&'static str, &'static str, i64)>> {
+    match (mutation, reply) {
+        (IntranetMutation::SaveTask { task, .. }, MutationReply::Id(id))
+            if task.id <= 0 && !task.uid.is_empty() =>
+        {
+            let Some(document) = task.document_id else {
+                return Ok(Vec::new());
+            };
+            // The one row with the uid (two rows: neither is the task), on
+            // the same record.
+            let rows: Vec<(i64, Option<i64>)> = conn
+                .prepare("SELECT id,document_id FROM tasks WHERE uid=?1 LIMIT 2")?
+                .query_map([&task.uid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let found = match rows[..] {
+                [(row, Some(of))] if row == *id && of == document => row,
+                _ => return Ok(Vec::new()),
+            };
+            Ok(if joined_record(conn, document)? {
+                vec![("task", "", found)]
+            } else {
+                Vec::new()
+            })
+        }
+        (IntranetMutation::ImportCapture { capture }, MutationReply::Receipt(receipt))
+            if receipt.duplicate
+                && receipt.outcome == Some(crate::model::ImportOutcome::Confirmed) =>
+        {
+            let same = crate::storage::creation_here(conn, capture)?
+                == crate::storage::CreationHere::Same {
+                    document: receipt.document_id,
+                    capture: receipt.capture_id,
+                };
+            Ok(if same {
+                vec![
+                    ("document", "", receipt.document_id),
+                    ("capture", "", receipt.capture_id),
+                ]
+            } else {
+                Vec::new()
+            })
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Whether record `document` is one a replayed creation was joined to in
+/// this library: an identity is bound to its own. The bindings of a joined
+/// creation live only in the temporary library of a folder exchange, where
+/// they are the only ones.
+pub(crate) fn joined_record(conn: &Connection, document: i64) -> Result<bool> {
+    let Some(ident) = ident_of(conn, "document", document)? else {
+        return Ok(false);
+    };
+    let kept: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ident_alias')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !kept {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ident_alias WHERE kind='document' AND ident=?1)",
+        [ident],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether `mutation`, a change already in the copy being built (its
+/// exchange published it and stopped before this library adopted it), is a
+/// creation of a manual record whose version here is that very record
+/// ([`converged_rows`]): what it made there is what it found, and counts as
+/// such for this library (review of `723fcc6`, finding 3).
+pub(crate) fn same_creation_here(conn: &Connection, mutation: &IntranetMutation) -> bool {
+    match mutation {
+        IntranetMutation::ImportCapture { capture } => matches!(
+            crate::storage::creation_here(conn, capture),
+            Ok(crate::storage::CreationHere::Same { .. })
+        ),
+        _ => false,
+    }
+}
+
+/// Binds each identity a replayed creation carried for a row it found
+/// already made by the same creation ([`converged_rows`]) to the identity
+/// that row holds (see [`bind_carried`]). How many were bound.
+fn bind_converged(
+    conn: &Connection,
+    carried: &[SlotIdent],
+    mutation: &IntranetMutation,
+    reply: &MutationReply,
+) -> Result<usize> {
+    let mut bound = 0;
+    for (kind, slot, row) in converged_rows(conn, mutation, reply)? {
+        if bind_carried(conn, carried, kind, slot, row)? {
+            bound += 1;
+        }
+    }
+    Ok(bound)
+}
+
+/// Binds the identity `carried` holds for the slot (`kind`, `slot`) to the
+/// identity row `row` holds, as a late receipt binds it ([`bind_inserted`]):
+/// the row keeps its own (it is published already), and what later changes
+/// prove by the carried one resolves to it (frozen rule 9a: only in the
+/// temporary library of a folder exchange, for a row the same creation
+/// made). Only when no row holds the carried identity and it is bound to
+/// nothing yet (the first binding stays). Whether it was bound.
+pub(crate) fn bind_carried(
+    conn: &Connection,
+    carried: &[SlotIdent],
+    kind: &str,
+    slot: &str,
+    row: i64,
+) -> Result<bool> {
+    let Some(ident) = carried
+        .iter()
+        .find(|c| c.kind == kind && c.slot == slot)
+        .map(|c| &c.ident)
+    else {
+        return Ok(false);
+    };
+    let Some(there) = ident_of(conn, kind, row)? else {
+        return Ok(false);
+    };
+    let held: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item_ident WHERE ident=?1)",
+        [ident],
+        |r| r.get(0),
+    )?;
+    if held || there == *ident || alias_of(conn, kind, ident)?.is_some() {
+        return Ok(false);
+    }
+    ensure_aliases(conn)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO ident_alias(kind,alias,ident) VALUES(?1,?2,?3)",
+        params![kind, ident, there],
+    )?;
+    Ok(true)
 }
 
 /// Failure and pause points for the tests of the migration.

@@ -4105,7 +4105,46 @@ impl Store {
         mutation: IntranetMutation,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<MutationReply> {
-        self.execute_prepared(actor, mutation, target, None)
+        self.execute_prepared(actor, mutation, target, None, false)
+    }
+
+    /// An attachment already present on the record joined in this exchange.
+    pub(crate) fn matching_replayed_attachment(
+        &self,
+        mutation: &IntranetMutation,
+    ) -> Result<Option<i64>> {
+        let IntranetMutation::AddAttachment {
+            owner_kind,
+            owner_id,
+            name,
+            description,
+            data_base64,
+        } = mutation
+        else {
+            return Ok(None);
+        };
+        if owner_kind != "document" || !crate::idents::joined_record(&self.conn, *owner_id)? {
+            return Ok(None);
+        }
+        let sha256 = format!("{:x}", Sha256::digest(STANDARD.decode(data_base64.trim())?));
+        Ok(self
+            .list_attachments(crate::attachments::Owner::Document(*owner_id))?
+            .into_iter()
+            .find(|a| {
+                a.sha256 == sha256 && a.name == name.trim() && a.description == description.trim()
+            })
+            .map(|a| a.id))
+    }
+
+    /// Executes a change already made on another computer. Its pending
+    /// manual creation must match any record that already holds the request.
+    pub(crate) fn execute_replayed(
+        &mut self,
+        actor: &str,
+        mutation: IntranetMutation,
+        target: Option<&crate::idrefs::ManualTarget>,
+    ) -> Result<MutationReply> {
+        self.execute_prepared(actor, mutation, target, None, true)
     }
 
     /// [`Store::execute_bound`] with the slow part of the change already
@@ -4116,11 +4155,15 @@ impl Store {
         mutation: IntranetMutation,
         target: Option<&crate::idrefs::ManualTarget>,
         prepared: Option<Prepared>,
+        replayed: bool,
     ) -> Result<MutationReply> {
         let prev_suppress = self.suppress_remote;
         let prev_actor = std::mem::replace(&mut self.actor_override, actor.trim().to_owned());
         self.suppress_remote = true;
         let result = match mutation {
+            IntranetMutation::ImportCapture { capture } if replayed => self
+                .import_capture_core(&capture, &[], None, target, true)
+                .map(|(receipt, _)| MutationReply::Receipt(receipt)),
             IntranetMutation::ImportCapture { capture } => self
                 .import_capture_to(&capture, target)
                 .map(MutationReply::Receipt),
@@ -6654,6 +6697,9 @@ impl Store {
                 // copy of format 9); a failure of the identities after the
                 // change may have been applied stops the whole exchange.
                 let mut broken: Option<anyhow::Error> = None;
+                // A creation the same creation already made there (see
+                // `idents::bind_converged`): what it made is what it found.
+                let mut converged = false;
                 let outcome = match &remapped {
                     Ok(mutation) => {
                         plain_edit_conflict(mutation, base.as_ref(), &store).and_then(|_| {
@@ -6669,7 +6715,16 @@ impl Store {
                                         .as_ref(),
                                 )
                             }) {
-                                Ok(crate::idents::Carried::Applied(reply, _)) => Ok(reply),
+                                Ok(crate::idents::Carried::Applied(reply, rekeyed)) => {
+                                    converged = rekeyed.bound > 0;
+                                    Ok(reply)
+                                }
+                                // Made there too: it changes nothing.
+                                Ok(crate::idents::Carried::Refused(error))
+                                    if already_holds(&store, mutation, &error) =>
+                                {
+                                    Ok(MutationReply::Unit)
+                                }
                                 Ok(crate::idents::Carried::Refused(error)) => {
                                     Err(error.to_string())
                                 }
@@ -6692,10 +6747,12 @@ impl Store {
                     (Ok(mutation), Ok(reply)) => {
                         let created = crate::idmap::created_ids(&store, &mutation, &reply)?;
                         // An import that landed on a record already there
-                        // (another one with the same request) proves nothing.
+                        // (another one with the same request) proves nothing,
+                        // unless it is the very record replayed (converged).
                         // Every copy that holds this change: what it created
                         // there is what it created here.
-                        if !matches!(&reply, MutationReply::Receipt(r) if r.duplicate) {
+                        if converged || !matches!(&reply, MutationReply::Receipt(r) if r.duplicate)
+                        {
                             for (holder, there) in holders_of.get(&entry.uid).into_iter().flatten()
                             {
                                 replayed_from
@@ -6839,6 +6896,13 @@ impl Store {
                     // history: same numbers.
                     if let Some(Some(there)) = resolved.get(&entry.uid) {
                         ids.learn(&entry.created, Some(there));
+                        // A creation joined to the very record the same
+                        // creation made there: what it found is what it
+                        // made, as when it was replayed (review of
+                        // `723fcc6`, finding 3).
+                        if crate::idents::same_creation_here(&store.conn, &entry.mutation) {
+                            replayed_here.learn(&entry.created, there);
+                        }
                     }
                     if let (Some(doc), Some(known)) = (
                         crate::renumber::creation_document(&entry.mutation, &entry.created),
@@ -6962,6 +7026,9 @@ impl Store {
                 // change: the whole exchange stops here, before anything is
                 // written or adopted, and the queue stays as it is.
                 let mut broken: Option<anyhow::Error> = None;
+                // A creation the same creation already made there (see
+                // `idents::bind_converged`): what it made is what it found.
+                let mut converged = false;
                 let outcome = match &remapped {
                     Ok(mutation) => {
                         plain_edit_conflict(mutation, base.as_ref(), &store).and_then(|_| {
@@ -6979,7 +7046,16 @@ impl Store {
                                         .as_ref(),
                                 )
                             }) {
-                                Ok(crate::idents::Carried::Applied(reply, _)) => Ok(reply),
+                                Ok(crate::idents::Carried::Applied(reply, rekeyed)) => {
+                                    converged = rekeyed.bound > 0;
+                                    Ok(reply)
+                                }
+                                // Made there too: it changes nothing.
+                                Ok(crate::idents::Carried::Refused(error))
+                                    if already_holds(&store, mutation, &error) =>
+                                {
+                                    Ok(MutationReply::Unit)
+                                }
                                 Ok(crate::idents::Carried::Refused(error)) => {
                                     Err(error.to_string())
                                 }
@@ -7001,7 +7077,8 @@ impl Store {
                 match (remapped, outcome) {
                     (Ok(mutation), Ok(reply)) => {
                         let created = crate::idmap::created_ids(&store, &mutation, &reply)?;
-                        if !matches!(&reply, MutationReply::Receipt(r) if r.duplicate) {
+                        if converged || !matches!(&reply, MutationReply::Receipt(r) if r.duplicate)
+                        {
                             replayed_here.learn(&entry.created, &created);
                         }
                         ids.learn(&entry.created, Some(&created));
@@ -7951,7 +8028,9 @@ impl Store {
                 Ok(mutation) => plain_edit_conflict(mutation, entry.base.as_ref(), &*store)
                     .and_then(|_| {
                         let logged = match replaying_to(mutation, entry.leaves, || {
-                            store.run_logged(|s| s.execute_mutation(&entry.actor, mutation.clone()))
+                            store.run_logged(|s| {
+                                s.execute_replayed(&entry.actor, mutation.clone(), None)
+                            })
                         }) {
                             Ok(logged) => logged,
                             Err(error) => {
@@ -8575,8 +8654,8 @@ impl Store {
         // The proofs of what the change and its base name, before it runs.
         let refs = crate::idrefs::Refs::capture(&self.conn, &queued_mutation, base.as_ref())?
             .map(|refs| with_target(refs, &queued_mutation, target));
-        let logged =
-            self.run_logged(|store| store.execute_prepared(actor, mutation, target, prepared))?;
+        let logged = self
+            .run_logged(|store| store.execute_prepared(actor, mutation, target, prepared, false))?;
         let reply = match logged.result {
             Ok(reply) => reply,
             Err(error) => {
@@ -9287,7 +9366,7 @@ impl Store {
             self.suppress_remote = true;
             self.actor_override = actor.clone();
         }
-        let result = self.import_capture_core(capture, &[], Some(&extras), None);
+        let result = self.import_capture_core(capture, &[], Some(&extras), None, false);
         self.suppress_remote = prev_suppress;
         self.actor_override = prev_actor;
         result.map(Some)
@@ -9442,7 +9521,32 @@ impl Store {
                 let (mutation, target) = self
                     .revalidated_manual_edit(&conflict)
                     .map_err(anyhow::Error::msg)?;
-                let rebased = self.rebase_mutation_to_current(mutation)?;
+                let rebased = match mutation {
+                    IntranetMutation::ImportCapture { mut capture }
+                        if capture.is_pending_manual()
+                            && (conflict
+                                .reason
+                                .contains(crate::storage::REQUEST_OF_ANOTHER_RECORD)
+                                || crate::storage::creation_here(&self.conn, &capture)?
+                                    == crate::storage::CreationHere::Other) =>
+                    {
+                        // A retry after the principal applied the resolution but
+                        // before this card was retired must find that same copy.
+                        let uid =
+                            outbox_uid(&conflict.mutation_uid, &conflict.created_at, conflict.id);
+                        let digest = Sha256::digest(format!(
+                            "ponte-keep-creation\n{}\n{uid}",
+                            capture.request_id
+                        ));
+                        let mut bytes = [0; 16];
+                        bytes.copy_from_slice(&digest[..16]);
+                        capture.request_id = uuid::Builder::from_custom_bytes(bytes)
+                            .into_uuid()
+                            .to_string();
+                        IntranetMutation::ImportCapture { capture }
+                    }
+                    other => self.rebase_mutation_to_current(other)?,
+                };
                 self.redo_and_retire(&conflict.actor, rebased, target.as_ref(), conflict_id)
             }
             ConflictResolution::Merge => {
@@ -12727,6 +12831,32 @@ pub(crate) fn plain_edit_conflict(
     }
 }
 
+/// Whether a versioned edit replayed in a folder exchange and refused for
+/// its version (`error`) gives its item exactly what the item already
+/// holds there: the same note, or the same context of the document (its
+/// categories). The same edit was made on another computer too (the same
+/// `--import-plan` run on two computers before they synchronised), so
+/// applying it would change nothing: it is taken as applied, never a card.
+/// Another value, or any other refusal or change, is refused as before.
+fn already_holds(store: &Store, mutation: &IntranetMutation, error: &anyhow::Error) -> bool {
+    if !format!("{error:#}").contains(EDIT_CONFLICT) {
+        return false;
+    }
+    match mutation {
+        IntranetMutation::SaveNote {
+            document_id, note, ..
+        } => store
+            .current_note_text(*document_id)
+            .is_ok_and(|now| now == *note),
+        IntranetMutation::SaveWorkContext {
+            document_id, value, ..
+        } => store
+            .load_work_context(*document_id)
+            .is_ok_and(|now| now == *value),
+        _ => false,
+    }
+}
+
 fn conflict_for(
     entry: &OutboxEntry,
     reason: &str,
@@ -13862,7 +13992,13 @@ fn process_rpc_at(
                 crate::idents::open_carry(&store.conn, &mutation_uid, &idents)?;
             }
             let logged = replaying_to(&applied, leaves, || {
-                store.run_logged(|store| store.execute_bound(&actor, mutation, target.as_ref()))
+                store.run_logged(|store| {
+                    if idents.is_empty() {
+                        store.execute_bound(&actor, mutation, target.as_ref())
+                    } else {
+                        store.execute_replayed(&actor, mutation, target.as_ref())
+                    }
+                })
             });
             let carry_closed = crate::idents::close_carry(&store.conn);
             let logged = logged?;
