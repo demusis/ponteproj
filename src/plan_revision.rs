@@ -1218,7 +1218,7 @@ const FOLDER_NOTICE: &str = "Pasta compartilhada: o que foi aplicado está grava
 /// was applied went to it.
 const CLIENT_SENT: &str = "Computador conectado ao principal: as mudanças aplicadas foram enviadas a ele, depois de uma sincronização. As de tarefa (set, status) são conferidas de novo pelo computador principal, pela versão; a edição do registro, os anexos e a Lixeira (do registro ou de uma tarefa) não são: uma gravação feita no computador principal entre a sincronização desta revisão e a gravação dela fica por baixo (a versão anterior continua em Mais ▸ Versões, e o item na Lixeira pode ser restaurado), como no formulário da tela.";
 /// ... when nothing was applied (all pending, refused or already so).
-const CLIENT_NOTHING: &str = "Computador conectado ao principal: nada foi aplicado nesta execução, então nada foi enviado a ele.";
+const CLIENT_NOTHING: &str = "Computador conectado ao principal. Nenhuma mudança desta revisão foi confirmada como aplicada no computador principal.";
 /// ... when it waits in the queue here.
 const CLIENT_QUEUED: &str = "As outras mudanças aplicadas foram enviadas a ele. As de tarefa (set, status) que estão na fila são conferidas pelo computador principal quando chegarem lá, pela versão: uma que encontrar a tarefa mudada vira um cartão de conflito no Ponte. A edição do registro, os anexos e a Lixeira não vão para a fila, porque lá não seriam conferidas: sem o principal na hora de gravar, ficam pendentes (sem_sincronia). Uma delas só aparece na fila quando o pedido chegou ao principal e a resposta se perdeu: ele pode já tê-la gravado, e a fila a reenvia com a mesma identidade.";
 /// What a change held back at the time of its write says.

@@ -1403,12 +1403,12 @@ fn a_connected_computer_brings_the_main_one_before_checking() {
     );
     assert_eq!(record_text(&host), "Escrito no principal.");
     assert_eq!(task_of(&host, 3).notes, "anotada no principal");
-    // The answer says what the main computer cannot check again.
+    // The notice reflects the refusal of both changes after checking the host.
     let notices = result["avisos"].as_array().expect("avisos");
     assert!(
-        notices
-            .iter()
-            .any(|n| n.as_str().unwrap().contains("computador principal")),
+        notices.iter().any(|n| n.as_str().unwrap().contains(
+            "Nenhuma mudança desta revisão foi confirmada como aplicada no computador principal"
+        )),
         "{result}"
     );
 }
