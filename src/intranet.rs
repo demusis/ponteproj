@@ -8221,6 +8221,7 @@ impl Store {
         mutation: IntranetMutation,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<MutationReply> {
+        self.may_be_stored_there = false;
         cfg.validate()?;
         let actor = cfg.member_name.trim().to_owned();
         // What the project of a task means is settled here, where the person
@@ -8295,10 +8296,14 @@ impl Store {
                 &mut reached,
             )
         };
+        // A transport failure after the request reached the main computer
+        // may leave the change there; an answer says (below).
+        self.may_be_stored_there = reached;
         match attempt {
             Ok(RpcResponse::Mutated {
                 reply, snapshot, ..
             }) if crate::idents::check(&snapshot, None).is_err() => {
+                self.may_be_stored_there = true;
                 // Applied there, but the answer cannot be used. The request
                 // is kept as it was sent, under its identity, WITHOUT being
                 // applied here first (that could fail and lose it): the next
@@ -8336,6 +8341,9 @@ impl Store {
                 proof,
                 ..
             }) => {
+                // Stored there: a failure from here on (the answer cannot be
+                // applied in this copy) leaves it on the main computer.
+                self.may_be_stored_there = true;
                 // The change is on that computer, but is it still the history
                 // this copy comes from? If it went back, its answer replaces
                 // nothing here: the next synchronization asks the person.
@@ -8379,6 +8387,7 @@ impl Store {
             // change, as it was made, is kept as a card, never applied there
             // or here by number (review F3.0a2, finding 7).
             Ok(RpcResponse::ProofRefused { message }) => {
+                self.may_be_stored_there = false;
                 let made = OutboxEntry {
                     id: 0,
                     created_at: now_iso(),
@@ -8403,10 +8412,12 @@ impl Store {
                 if message == HISTORY_CHANGED =>
             {
                 // Refused there, never applied: with `send_only` not kept.
+                self.may_be_stored_there = false;
                 self.refuse_unsent()?;
                 self.queue_locally_as(&actor, mutation, Some((uid, false)), target)
             }
             Ok(RpcResponse::Error { message }) | Err(RpcError::Rejected(message)) => {
+                self.may_be_stored_there = false;
                 bail!("{message}")
             }
             Ok(_) => bail!("Resposta inesperada do computador principal ao gravar a alteração."),

@@ -627,6 +627,48 @@ impl Plan {
         }
         Ok(())
     }
+    /// The lists of files of the plan, by their place in the file.
+    pub(crate) fn file_lists(&self) -> Vec<(String, &[PlanAttachment])> {
+        let mut lists = Vec::new();
+        if let Some(document) = &self.document {
+            lists.push(("document.attachments".to_owned(), &document.attachments[..]));
+        }
+        for (index, task) in self.tasks.iter().enumerate() {
+            lists.push((
+                format!("tasks[{}].attachments", index + 1),
+                &task.attachments[..],
+            ));
+        }
+        lists
+    }
+    fn file_lists_mut(&mut self) -> Vec<(String, &mut [PlanAttachment])> {
+        let mut lists = Vec::new();
+        if let Some(document) = &mut self.document {
+            lists.push((
+                "document.attachments".to_owned(),
+                &mut document.attachments[..],
+            ));
+        }
+        for (index, task) in self.tasks.iter_mut().enumerate() {
+            lists.push((
+                format!("tasks[{}].attachments", index + 1),
+                &mut task.attachments[..],
+            ));
+        }
+        lists
+    }
+    /// Whether a file of the plan was not there when the plan was read.
+    pub fn files_gone(&self) -> bool {
+        self.file_lists()
+            .iter()
+            .any(|(_, list)| list.iter().any(PlanAttachment::is_gone))
+    }
+    /// Whether every file of the plan is known (read, or from the receipt).
+    pub fn files_known(&self) -> bool {
+        self.file_lists()
+            .iter()
+            .all(|(_, list)| list.iter().all(PlanAttachment::is_known))
+    }
     /// Whether a task of the plan attaches a file.
     fn task_files(&self) -> bool {
         self.tasks.iter().any(|t| !t.attachments.is_empty())
@@ -793,8 +835,8 @@ pub fn check_plan(plan: &Plan) -> Result<Checked> {
                 crate::attachments::MAX_PER_OWNER
             ))
         );
-        if let Some(index) = list.iter().position(|a| !a.is_loaded()) {
-            list[index].loaded(&format!("{field}[{}]", index + 1))?;
+        if let Some(index) = list.iter().position(|a| !a.is_known()) {
+            list[index].known(&format!("{field}[{}]", index + 1))?;
         }
     }
     Ok(Checked {
@@ -1208,6 +1250,10 @@ pub struct AttachmentOutcome {
     pub size: usize,
     /// The SHA-256 of the bytes read from the file.
     pub sha256: String,
+    /// The absolute path the file was read from (or looked for at, when it
+    /// is not there any more and the receipt says what it was).
+    #[serde(default)]
+    pub path: String,
     /// `present` (on the item: the same content), `trashed` (in the Lixeira
     /// of the item), `missing` (attached before and deleted for good since,
     /// or its item is gone: not attached again) or `to_create`.
@@ -1334,7 +1380,8 @@ const PLAN_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_import_log(
                 target TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 entries TEXT NOT NULL DEFAULT '',
-                attachments_step INTEGER NOT NULL DEFAULT 0
+                attachments_step INTEGER NOT NULL DEFAULT 0,
+                files BLOB
             )";
 /// The column a receipt of before the sections lacks (added when a plan is
 /// reserved; a dry run reads it as empty).
@@ -1345,6 +1392,9 @@ const ENTRIES_COLUMN: &str =
 /// again, even one deleted for good since).
 const ATTACHMENTS_COLUMN: &str =
     "ALTER TABLE plan_import_log ADD COLUMN attachments_step INTEGER NOT NULL DEFAULT 0";
+/// ... and what it keeps of the files (sealed [`plan_files::Manifest`]), so a
+/// repetition answers without them.
+const FILES_COLUMN: &str = "ALTER TABLE plan_import_log ADD COLUMN files BLOB";
 
 /// The steps of the record that are written once: 0 not started, 1 started,
 /// 2 done. A step that was started is never performed again, whatever the
@@ -1373,6 +1423,8 @@ struct PlanRun {
     entries: String,
     /// The files of the tasks: `STEP_DONE` once all were attached.
     attachments_step: i64,
+    /// What the run that reserved the plan read of its files.
+    files: Option<plan_files::Manifest>,
 }
 /// What the receipt keeps of the sections, in the order of the plan,
 /// written (and committed) BEFORE any of them is created: the uid of each
@@ -1510,6 +1562,9 @@ struct Written {
     doc_files: Vec<usize>,
     /// The files of the tasks attached now (task, file).
     task_files: Vec<(usize, usize)>,
+    /// Files the main computer refused as already there (task or `None`
+    /// for the record, file): it has them.
+    confirmed: Vec<(Option<usize>, usize)>,
 }
 impl Written {
     fn any(&self) -> bool {
@@ -1565,10 +1620,15 @@ impl Store {
         } else {
             "0"
         };
-        Ok(self
+        let files = if self.plan_log_has("files")? {
+            "files"
+        } else {
+            "NULL"
+        };
+        let run = self
             .conn
             .query_row(
-                &format!("SELECT digest,doc_created,tasks_created,note_step,categories_step,triage_step,triage_uid,target,{entries},{attachments} FROM plan_import_log WHERE request_id=?1"),
+                &format!("SELECT digest,doc_created,tasks_created,note_step,categories_step,triage_step,triage_uid,target,{entries},{attachments},{files} FROM plan_import_log WHERE request_id=?1"),
                 [request],
                 |r| {
                     Ok(PlanRun {
@@ -1582,10 +1642,19 @@ impl Store {
                         target: r.get(7)?,
                         entries: r.get(8)?,
                         attachments_step: r.get(9)?,
+                        files: None,
                     })
+                    .map(|run| (run, r.get::<_, Option<Vec<u8>>>(10)))
                 },
             )
-            .optional()?)
+            .optional()?;
+        let Some((mut run, files)) = run else {
+            return Ok(None);
+        };
+        if let Some(blob) = files? {
+            run.files = Some(plan_files::unseal(&blob)?);
+        }
+        Ok(Some(run))
     }
     /// Whether this computer holds a receipt of a plan with this request id.
     pub(crate) fn plan_receipt_exists(&self, request: &str) -> Result<bool> {
@@ -1608,7 +1677,13 @@ impl Store {
     /// new. A row that exists with the same digest is a previous run that was
     /// interrupted (the caller holds the lock of the import, so nobody else is
     /// running it) and is resumed; a different digest is refused.
-    fn reserve_plan_run(&mut self, request: &str, digest: &str, target: &str) -> Result<bool> {
+    fn reserve_plan_run(
+        &mut self,
+        request: &str,
+        digest: &str,
+        target: &str,
+        files: &plan_files::Manifest,
+    ) -> Result<bool> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1629,6 +1704,14 @@ impl Store {
         if !has_attachments {
             tx.execute_batch(ATTACHMENTS_COLUMN)?;
         }
+        let has_files: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_import_log') WHERE name='files')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_files {
+            tx.execute_batch(FILES_COLUMN)?;
+        }
         let stored: Option<String> = tx
             .query_row(
                 "SELECT digest FROM plan_import_log WHERE request_id=?1",
@@ -1638,9 +1721,12 @@ impl Store {
             .optional()?;
         let fresh = match stored {
             None => {
+                let files = (!files.is_empty())
+                    .then(|| plan_files::seal(files))
+                    .transpose()?;
                 tx.execute(
-                    "INSERT INTO plan_import_log(request_id,digest,target,created_at) VALUES(?1,?2,?3,?4)",
-                    rusqlite::params![request, digest, target, chrono::Utc::now().to_rfc3339()],
+                    "INSERT INTO plan_import_log(request_id,digest,target,created_at,files) VALUES(?1,?2,?3,?4,?5)",
+                    rusqlite::params![request, digest, target, chrono::Utc::now().to_rfc3339(), files],
                 )?;
                 true
             }
@@ -2352,6 +2438,9 @@ impl Store {
     /// in the library). `pending`: the files of the item are still to be
     /// attached, so one not there is to be created (otherwise it was
     /// attached and deleted for good since, and is not attached again).
+    /// `confirmed`: the main computer said, refusing it as already there,
+    /// that it has the file (its copy has not reached this one yet).
+    #[allow(clippy::too_many_arguments)]
     fn file_outcomes(
         &self,
         list: &[PlanAttachment],
@@ -2359,15 +2448,17 @@ impl Store {
         owner: Option<Owner>,
         pending: bool,
         written: &dyn Fn(usize) -> bool,
+        confirmed: &dyn Fn(usize) -> bool,
     ) -> Result<Vec<AttachmentOutcome>> {
         list.iter()
             .enumerate()
             .map(|(index, entry)| {
-                let file = entry.loaded(&format!("{field}[{}]", index + 1))?;
+                let file = entry.known(&format!("{field}[{}]", index + 1))?;
                 let state = match owner {
                     Some(owner) => match plan_files::standing(&self.conn, owner, file)? {
                         Standing::Present { .. } => ItemState::Present,
                         Standing::Trashed => ItemState::Trashed,
+                        _ if confirmed(index) => ItemState::Present,
                         _ if pending => ItemState::ToCreate,
                         _ => ItemState::Missing,
                     },
@@ -2378,8 +2469,9 @@ impl Store {
                     index: index + 1,
                     name: file.name.clone(),
                     description: entry.description().to_owned(),
-                    size: file.data.len(),
+                    size: file.size,
                     sha256: file.sha256.clone(),
+                    path: file.path.clone(),
                     state,
                     state_label: state.label().to_owned(),
                     created_now: written(index),
@@ -2432,6 +2524,7 @@ impl Store {
                 state.doc.as_ref().map(|d| Owner::Document(d.id)),
                 state.doc_state == ItemState::ToCreate || state.doc_files_pending,
                 &|index| written.document || written.doc_files.contains(&index),
+                &|index| written.confirmed.contains(&(None, index)),
             )?,
             None => Vec::new(),
         };
@@ -2445,6 +2538,7 @@ impl Store {
                 *item == ItemState::ToCreate
                     || (state.task_files_pending && *item == ItemState::Present),
                 &|file| written.task_files.contains(&(index, file)),
+                &|file| written.confirmed.contains(&(Some(index), file)),
             )?);
         }
         let document = (!plan.without_document).then(|| DocumentOutcome {
@@ -2674,7 +2768,7 @@ impl Store {
             };
             for (n, entry) in input.attachments.iter().enumerate() {
                 let field = format!("tasks[{}].attachments[{}]", index + 1, n + 1);
-                let file = entry.loaded(&field)?;
+                let file = entry.known(&field)?;
                 if let Standing::NameTaken { name } =
                     plan_files::standing(&self.conn, Owner::Task(row.id), file)?
                 {
@@ -2750,6 +2844,8 @@ impl Store {
     /// function of its screen, before the record and the tasks. The plan as
     /// a whole is never one transaction.
     pub fn import_plan(&mut self, plan: &Plan, dry_run: bool) -> Result<PlanResult> {
+        let filled = self.with_recorded_files(plan)?;
+        let plan = filled.as_ref().unwrap_or(plan);
         let checked = check_plan(plan)?;
         // The request id of a revision (`--revise-plan`) is never a plan's.
         ensure!(
@@ -2759,6 +2855,26 @@ impl Store {
         self.import_checked(plan, checked, dry_run)
     }
 
+    /// The plan with what its receipt kept of the files that are not there
+    /// any more (`None`: none is missing, or there is no receipt): a plan
+    /// with nothing left to do answers without them, and the digest is
+    /// checked with what they were.
+    fn with_recorded_files(&self, plan: &Plan) -> Result<Option<Plan>> {
+        if !plan.files_gone() {
+            return Ok(None);
+        }
+        let Ok(request) = uuid::Uuid::parse_str(plan.request_id.trim()) else {
+            return Ok(None);
+        };
+        let request = request.hyphenated().to_string();
+        let Some(recorded) = self.plan_run(&request)?.and_then(|run| run.files) else {
+            return Ok(None);
+        };
+        let mut filled = plan.clone();
+        plan_files::fill(filled.file_lists_mut(), &recorded);
+        Ok(Some(filled))
+    }
+
     /// The new tasks of a revision (`--revise-plan`): a plan on the record
     /// of the revision, under its request id, run as any other.
     pub(crate) fn import_plan_of_revision(
@@ -2766,6 +2882,8 @@ impl Store {
         plan: &Plan,
         dry_run: bool,
     ) -> Result<PlanResult> {
+        let filled = self.with_recorded_files(plan)?;
+        let plan = filled.as_ref().unwrap_or(plan);
         let checked = check_plan(plan)?;
         self.import_checked(plan, checked, dry_run)
     }
@@ -2792,15 +2910,61 @@ impl Store {
             return self.plan_outcome(plan, &checked, dry_run, &Written::default(), false);
         }
         self.guard_pending(plan, &checked.request, &state, run.as_ref())?;
+        // A file still to attach must be there (a finished plan answers
+        // without its files; this one has work left).
+        let mut needed: Vec<(String, &PlanAttachment)> = Vec::new();
+        if state.doc_pending || state.doc_files_pending {
+            if let Some(doc) = &plan.document {
+                needed.extend(
+                    doc.attachments
+                        .iter()
+                        .enumerate()
+                        .map(|(n, a)| (format!("document.attachments[{}]", n + 1), a)),
+                );
+            }
+        }
+        if state.task_files_pending {
+            for (index, task) in plan.tasks.iter().enumerate() {
+                needed.extend(
+                    task.attachments
+                        .iter()
+                        .enumerate()
+                        .map(|(n, a)| (format!("tasks[{}].attachments[{}]", index + 1, n + 1), a)),
+                );
+            }
+        }
+        for (field, entry) in needed {
+            entry.loaded(&field)?;
+        }
         // The references are settled before anything is reserved, so a plan
         // that names a category wrongly leaves no trace at all.
         self.resolve_references(plan, &mut checked.tasks.clone(), &state)?;
+        // A resume with files still to attach, on a computer connected to a
+        // main one: the run before may have sent files whose answer never
+        // came back. The main computer's copy comes first, and the files go
+        // there at once or not at all (never to the queue, from where one
+        // could arrive twice).
+        let resume_files = run.is_some()
+            && (state.doc_files_pending || state.task_files_pending)
+            && self
+                .client_config()?
+                .is_some_and(|cfg| cfg.mode == crate::intranet::IntranetMode::Client);
+        if resume_files {
+            use crate::plan_revision::{Subject, SyncState};
+            if let SyncState::Unavailable(why) = self.sync_before(dry_run, Subject::Import, true)? {
+                bail!(
+                    "{why}. A execução anterior deste plano pode ter mandado arquivos ao computador principal sem que a resposta chegasse aqui; os arquivos que faltam só são anexados depois de sincronizar, para nunca irem duas vezes. Nada foi gravado agora. Sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando."
+                );
+            }
+        }
         if dry_run {
             return self.plan_outcome(plan, &checked, true, &Written::default(), false);
         }
 
-        let reserved_now = self.reserve_plan_run(&checked.request, &checked.digest, &target)?;
-        let result = self.apply_plan(plan, &checked);
+        let files = plan_files::manifest(plan.file_lists());
+        let reserved_now =
+            self.reserve_plan_run(&checked.request, &checked.digest, &target, &files)?;
+        let result = self.apply_plan(plan, &checked, resume_files);
         if result.is_err()
             && reserved_now
             && !self.plan_effects(plan, &checked).unwrap_or(true)
@@ -2811,7 +2975,14 @@ impl Store {
         result
     }
 
-    fn apply_plan(&mut self, plan: &Plan, checked: &Checked) -> Result<PlanResult> {
+    /// `send_only_files`: the files go to the main computer at once or are
+    /// not attached (a connected resume, see [`Store::import_checked`]).
+    fn apply_plan(
+        &mut self,
+        plan: &Plan,
+        checked: &Checked,
+        send_only_files: bool,
+    ) -> Result<PlanResult> {
         let request = checked.request.as_str();
         // What the reservation found may differ from what was read before it.
         let run = self
@@ -2956,10 +3127,10 @@ impl Store {
             // The record and its files: one transaction, all or nothing
             // (on a computer connected to a main one, one request each, and
             // the receipt of the import lets a rerun send only the missing).
-            let files = plan.record_files()?;
             let id = if state.doc_pending {
+                let files = plan.record_files()?;
                 match self
-                    .create_record_with_attachments(record, &files)
+                    .create_record_of_plan(record, &files)
                     .map_err(|e| anyhow!("document: não foi possível criar o registro: {e}"))?
                 {
                     Created::New { document_id, .. } => {
@@ -2978,30 +3149,43 @@ impl Store {
                     .expect("a present document has its row")
                     .id;
                 if state.doc_files_pending {
+                    let files = plan.record_files()?;
                     let doc = plan.document.as_ref().expect("new document");
                     let missing: Vec<usize> = doc
                         .attachments
                         .iter()
                         .enumerate()
                         .filter_map(|(index, entry)| {
-                            let file = entry.loaded("document.attachments").ok()?;
+                            let file = entry.known("document.attachments").ok()?;
                             match plan_files::standing(&self.conn, Owner::Document(id), file) {
                                 Ok(Standing::Present { .. } | Standing::Trashed) => None,
                                 _ => Some(index),
                             }
                         })
                         .collect();
-                    self.create_record_with_attachments(record, &files)
-                        .map_err(|e| {
+                    let completed = if send_only_files {
+                        crate::storage::SendOnly::on(self).create_record_of_plan(record, &files)
+                    } else {
+                        self.create_record_of_plan(record, &files)
+                    };
+                    completed.map_err(|e| {
+                        if would_queue(&e) {
+                            anyhow!("document.attachments: {NOT_SENT_FILES}")
+                        } else {
                             anyhow!("document.attachments: não foi possível completar os anexos do registro: {e}")
-                        })?;
+                        }
+                    })?;
                     for index in missing {
-                        let file = doc.attachments[index].loaded("document.attachments")?;
+                        let file = doc.attachments[index].known("document.attachments")?;
                         if matches!(
                             plan_files::standing(&self.conn, Owner::Document(id), file)?,
                             Standing::Present { .. }
                         ) {
                             written.doc_files.push(index);
+                        } else {
+                            // Not here, and the completion went through: the
+                            // main computer refused it as already there.
+                            written.confirmed.push((None, index));
                         }
                     }
                 }
@@ -3086,7 +3270,7 @@ impl Store {
         // Lixeira) is not attached again: a run that died between a file
         // and the mark below is finished without a second copy.
         if state.task_files_pending {
-            self.attach_task_files(plan, checked, &mut written)?;
+            self.attach_task_files(plan, checked, &mut written, send_only_files)?;
             self.mark_plan(request, "attachments_step", STEP_DONE)?;
         }
 
@@ -3109,6 +3293,7 @@ impl Store {
         plan: &Plan,
         checked: &Checked,
         written: &mut Written,
+        send_only: bool,
     ) -> Result<()> {
         for (index, input) in plan.tasks.iter().enumerate() {
             if input.attachments.is_empty() {
@@ -3122,24 +3307,51 @@ impl Store {
             }
             for (n, entry) in input.attachments.iter().enumerate() {
                 let field = format!("tasks[{}].attachments[{}]", index + 1, n + 1);
-                let file = entry.loaded(&field)?;
-                match plan_files::standing(&self.conn, Owner::Task(row.id), file)? {
+                let known = entry.known(&field)?;
+                match plan_files::standing(&self.conn, Owner::Task(row.id), known)? {
                     Standing::Present { .. } | Standing::Trashed => continue,
                     Standing::NameTaken { name } => {
                         return Err(invalid(format!(
-                            "{field}.path: a tarefa já tem um anexo \"{name}\" com outro conteúdo; nada foi anexado a ela. Confira os anexos da tarefa no Ponte."
+                            "{field}.path: a tarefa já tem um anexo \"{name}\" com outro conteúdo; este arquivo não foi anexado (os anteriores da lista, se havia, já foram). Confira os anexos da tarefa no Ponte e repita o mesmo comando."
                         )))
                     }
                     Standing::Absent => {}
                 }
-                self.add_attachment(Owner::Task(row.id), &file.name, entry.description(), &file.data)
-                    .map_err(|e| {
-                        invalid(format!(
-                            "{field}: não foi possível anexar o arquivo \"{}\": {e}. O que veio antes já foi gravado; repita o mesmo comando para continuar de onde parou, sem anexar nada duas vezes.",
+                let file = entry.loaded(&field)?;
+                let owner = Owner::Task(row.id);
+                let added = if send_only {
+                    crate::storage::SendOnly::on(self).add_attachment(
+                        owner,
+                        &file.name,
+                        entry.description(),
+                        &file.data,
+                    )
+                } else {
+                    self.add_attachment(owner, &file.name, entry.description(), &file.data)
+                };
+                match added {
+                    Ok(_) => written.task_files.push((index, n)),
+                    // The main computer has this content on the task already
+                    // (sent by the run before, whose answer never came back).
+                    Err(error) if crate::attachments::is_same_content(&error) => {
+                        written.confirmed.push((Some(index), n));
+                    }
+                    Err(error) if would_queue(&error) => {
+                        return Err(invalid(format!("{field}: {NOT_SENT_FILES}")))
+                    }
+                    Err(error) if self.may_be_stored_there => {
+                        return Err(invalid(format!(
+                            "{field}: o computador principal pode ter gravado o arquivo \"{}\", mas a resposta dele não pôde ser conferida aqui ({error:#}). O que veio antes já foi gravado. Sincronize e repita o mesmo comando: a repetição sincroniza antes e não manda de novo o que já estiver lá.",
                             file.name
-                        ))
-                    })?;
-                written.task_files.push((index, n));
+                        )))
+                    }
+                    Err(error) => {
+                        return Err(invalid(format!(
+                            "{field}: não foi possível anexar o arquivo \"{}\": {error:#}. O que veio antes já foi gravado; repita o mesmo comando para continuar de onde parou, sem anexar nada duas vezes.",
+                            file.name
+                        )))
+                    }
+                }
             }
         }
         Ok(())
@@ -3169,6 +3381,18 @@ impl Store {
         self.complete_task(row.id)?;
         Ok((STEP_DONE, true))
     }
+}
+
+/// What a file of a connected resume that would only be queued says.
+const NOT_SENT_FILES: &str = "na hora de anexar, o computador principal não respondeu (ou há alterações mais antigas esperando na fila deste computador), e o arquivo iria para a fila, de onde poderia chegar duas vezes (a execução anterior pode já tê-lo mandado). Ele não foi anexado. Sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando.";
+
+/// A write refused because it would only be queued ([`Store::send_only`]).
+fn would_queue(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::intranet::WouldQueue>()
+            .is_some()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3426,8 +3650,11 @@ fn execute_with(
     };
     let outcome = (|| -> Result<PlanResult> {
         let plan = load_plan(Path::new(&options.file))?;
-        // Everything that needs no library is settled before it is opened.
-        check_plan(&plan)?;
+        // Everything that needs no library is settled before it is opened
+        // (with a file that is not there, the receipt says the rest).
+        if plan.files_known() {
+            check_plan(&plan)?;
+        }
         let _lock = if options.dry_run {
             check_readable_as_is(db)?;
             None
@@ -4054,17 +4281,17 @@ mod tests {
         let checked = check_plan(&plan()).unwrap();
         // The run that reserved the request ended without writing more.
         assert!(store
-            .reserve_plan_run(&checked.request, &checked.digest, "")
+            .reserve_plan_run(&checked.request, &checked.digest, "", &Default::default())
             .unwrap());
         let done = store.import_plan(&plan(), false).unwrap();
         assert!(done.created && done.document.as_ref().unwrap().created_now);
         assert_eq!(store.list_tasks().unwrap().len(), 3);
         // The same digest reserves again without a new row; another one never.
         assert!(!store
-            .reserve_plan_run(&checked.request, &checked.digest, "")
+            .reserve_plan_run(&checked.request, &checked.digest, "", &Default::default())
             .unwrap());
         assert!(store
-            .reserve_plan_run(&checked.request, "outro-resumo", "")
+            .reserve_plan_run(&checked.request, "outro-resumo", "", &Default::default())
             .is_err());
         let columns: Vec<String> = store
             .conn

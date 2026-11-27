@@ -987,8 +987,20 @@ pub(crate) fn hashes_including_trash(
         .collect()
 }
 
+/// How the refusal of a content already attached to the item starts, here
+/// and as the main computer sends it back (the same words).
+pub(crate) const SAME_CONTENT: &str = "Este arquivo já está anexado como";
+
+/// The refusal of a file whose content the item already has (here or on
+/// the main computer): the file is there.
+pub(crate) fn is_same_content(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().starts_with(SAME_CONTENT))
+}
+
 /// Every attachment of `owner`, oldest first, each with whether it is in the
-/// trash (`true`). Used by the files of the plans (the desktop command line).
+/// trash (`true`). Used by the command line of the desktop build.
 #[cfg(feature = "desktop")]
 pub(crate) fn metas_including_trash(
     conn: &rusqlite::Connection,
@@ -1052,7 +1064,7 @@ fn insert_attachment(
     let sha256 = format!("{:x}", Sha256::digest(data));
     if let Some(same) = existing.iter().find(|a| a.sha256 == sha256) {
         return Err(OwnerRefused(format!(
-            "Este arquivo já está anexado como “{}” (conteúdo idêntico). Se quiser outra descrição, edite a do anexo existente.",
+            "{SAME_CONTENT} “{}” (conteúdo idêntico). Se quiser outra descrição, edite a do anexo existente.",
             same.name
         ))
         .into());

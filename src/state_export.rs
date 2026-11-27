@@ -314,6 +314,9 @@ struct Reader<'a> {
     with_text: bool,
     /// A document is answered with its tasks (not for [`document_now`]).
     with_tasks: bool,
+    /// Each item is answered with its files (not for [`task_now`] and
+    /// [`document_now`], which only compare digests).
+    with_files: bool,
     /// Every task row number with its uid (for parents and dependencies).
     uids: HashMap<i64, String>,
     /// How many rows hold each uid.
@@ -360,6 +363,7 @@ impl<'a> Reader<'a> {
             store,
             with_text: options.with_text,
             with_tasks: true,
+            with_files: true,
             uids: rows.into_iter().collect(),
             uid_rows,
             trashed_tasks,
@@ -553,7 +557,7 @@ impl<'a> Reader<'a> {
             && task
                 .document_id
                 .is_some_and(|d| self.provisional.contains(&d));
-        Ok(json!({
+        let mut out = json!({
             "uid": task.uid,
             "uid_provisional": uid_provisional,
             "title": task.title,
@@ -584,7 +588,32 @@ impl<'a> Reader<'a> {
             "state": state(row.trashed),
             "uid_repeated": self.uid_rows.get(&task.uid).copied().unwrap_or(0) > 1,
             "content_sha256": digest,
-        }))
+        });
+        if self.with_files {
+            out["attachments"] = self.attachments(crate::attachments::Owner::Task(task.id))?;
+        }
+        Ok(out)
+    }
+
+    /// The files attached to `owner`, oldest first, those in the Lixeira
+    /// too (`state`): name, SHA-256, size and description. Never part of a
+    /// digest (attaching a file changes neither the version nor the
+    /// `content_sha256` of the item).
+    fn attachments(&self, owner: crate::attachments::Owner) -> Result<Value> {
+        Ok(Value::Array(
+            crate::attachments::metas_including_trash(&self.store.conn, owner)?
+                .into_iter()
+                .map(|(meta, trashed)| {
+                    json!({
+                        "name": meta.name,
+                        "sha256": meta.sha256,
+                        "size": meta.size,
+                        "description": meta.description,
+                        "state": state(trashed),
+                    })
+                })
+                .collect(),
+        ))
     }
 
     /// The document `id` with its tasks (only those of `project`, when
@@ -643,6 +672,9 @@ impl<'a> Reader<'a> {
         });
         if self.with_text {
             out["text"] = json!(capture.text);
+        }
+        if self.with_files {
+            out["attachments"] = self.attachments(crate::attachments::Owner::Document(id))?;
         }
         out["tasks"] = json!(tasks);
         Ok(Some(out))
@@ -731,7 +763,8 @@ impl<'a> Reader<'a> {
 /// code; `None` when the row is not there or cannot be read. For
 /// `--revise-plan`, which compares what it read with what is saved now.
 pub(crate) fn task_now(store: &Store, id: i64) -> Result<Option<Value>> {
-    let reader = Reader::new(store, &everything())?;
+    let mut reader = Reader::new(store, &everything())?;
+    reader.with_files = false;
     let rows = reader.task_rows("id=?1", &[&id])?;
     rows.first().map(|row| reader.task(row)).transpose()
 }
@@ -740,6 +773,7 @@ pub(crate) fn task_now(store: &Store, id: i64) -> Result<Option<Value>> {
 pub(crate) fn document_now(store: &Store, id: i64) -> Result<Option<Value>> {
     let mut reader = Reader::new(store, &everything())?;
     reader.with_tasks = false;
+    reader.with_files = false;
     reader.document(id, None)
 }
 

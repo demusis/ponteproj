@@ -213,8 +213,17 @@ fn failed(message: &str) -> Error {
 
 /// A fixed sentence for a store refusal; the text of the error is passed on
 /// only when it is one of the application's own sentences about the main
-/// computer (they carry no names).
+/// computer (they carry no names). A change refused because it would only
+/// be queued ([`crate::intranet::WouldQueue`], asked by the caller) is
+/// passed on as it is: the caller decides what to say.
 fn store_refusal(err: &Error) -> Error {
+    if err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::intranet::WouldQueue>()
+            .is_some()
+    }) {
+        return anyhow::Error::new(crate::intranet::WouldQueue);
+    }
     let text = err.to_string();
     if text.contains("lixeira") {
         return failed("Esta conversa já foi guardada antes e está na Lixeira. Restaure-a de lá para vê-la no Ponte.");
@@ -233,6 +242,33 @@ pub(crate) fn injected_failure() -> Result<()> {
         anyhow::bail!("falha simulada depois de gravar o registro");
     }
     Ok(())
+}
+
+/// The answer for a failed import of a plan (`--import-plan`, on this
+/// computer's own files): the record's words, and the reason. The words of
+/// the browser extension stay fixed sentences ([`refusal_of_import`]).
+fn plan_refusal(err: &Error) -> Error {
+    if err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::intranet::WouldQueue>()
+            .is_some()
+    }) {
+        return anyhow::Error::new(crate::intranet::WouldQueue);
+    }
+    if let Some(step) = err.downcast_ref::<AttachmentStepFailed>() {
+        return failed(&if step.completing {
+            format!(
+                "Um dos arquivos do registro não pôde ser guardado ({:#}). O registro já estava no Ponte e continua como estava; repita o mesmo comando.",
+                step.source
+            )
+        } else {
+            format!(
+                "Um dos arquivos do registro não pôde ser guardado ({:#}), então o registro não foi guardado: nada ficou no acervo.",
+                step.source
+            )
+        });
+    }
+    failed(&format!("O registro não pôde ser guardado: {err:#}"))
 }
 
 /// The answer for a failed import: a fixed sentence, never the raw error.
@@ -295,6 +331,18 @@ impl Store {
         self.create_record_for_operation(record, files, None)
     }
 
+    /// [`Store::create_record_with_attachments`] for `--import-plan`: the
+    /// files are the person's own, so a refusal names the file and says why
+    /// (the browser extension keeps fixed sentences).
+    #[cfg(feature = "desktop")]
+    pub(crate) fn create_record_of_plan(
+        &mut self,
+        record: &NewRecord,
+        files: &[NewAttachment],
+    ) -> Result<Created> {
+        self.create_record_inner(record, files, None, true)
+    }
+
     /// [`Store::create_record_with_attachments`] for an action of the phone app
     /// that carries an `operation_id`: the id is its idempotency key. The row
     /// that says "this operation was committed" is written in the very
@@ -308,6 +356,18 @@ impl Store {
         record: &NewRecord,
         files: &[NewAttachment],
         operation_id: Option<&str>,
+    ) -> Result<Created> {
+        self.create_record_inner(record, files, operation_id, false)
+    }
+
+    /// The body of the two above; `detailed`: a refusal names the file and
+    /// the reason (a plan), instead of a fixed sentence.
+    fn create_record_inner(
+        &mut self,
+        record: &NewRecord,
+        files: &[NewAttachment],
+        operation_id: Option<&str>,
+        detailed: bool,
     ) -> Result<Created> {
         let operation_id = operation_id.map(str::trim).filter(|id| !id.is_empty());
         if let Some(id) = operation_id {
@@ -344,9 +404,10 @@ impl Store {
         match self.import_with_attachments_atomically(&capture, &inputs, operation_id) {
             Ok(Some((receipt, added))) => return Ok(created_from(&receipt, added)),
             Ok(None) => {}
+            Err(err) if detailed => return Err(plan_refusal(&err)),
             Err(err) => return Err(refusal_of_import(&err)),
         }
-        let created = self.create_record_through_the_main_computer(&capture, &inputs)?;
+        let created = self.create_record_through_the_main_computer(&capture, &inputs, detailed)?;
         if let (Some(id), Created::New { document_id, .. }) = (operation_id, &created) {
             // Not in one transaction here (every change is a request to the
             // main computer): written once the record and its files are in.
@@ -385,6 +446,7 @@ impl Store {
         &mut self,
         capture: &crate::model::Capture,
         files: &[AttachmentInput<'_>],
+        detailed: bool,
     ) -> Result<Created> {
         let request_key = uuid::Uuid::parse_str(&capture.request_id)
             .map_err(|_| invalid("O identificador da importação é inválido."))?
@@ -406,10 +468,14 @@ impl Store {
                 if before.is_none() {
                     let _ = remove_in_progress_import_receipt(&self.conn, &request_key);
                 }
-                return Err(store_refusal(&err));
+                return Err(if detailed {
+                    plan_refusal(&err)
+                } else {
+                    store_refusal(&err)
+                });
             }
         };
-        self.send_files_of_import(&receipt, &request_key, files, &manifest, before)
+        self.send_files_of_import(&receipt, &request_key, files, &manifest, before, detailed)
     }
 
     /// The files of an import on a computer connected to a main computer, one
@@ -423,6 +489,7 @@ impl Store {
         files: &[AttachmentInput<'_>],
         manifest: &BTreeSet<String>,
         before: Option<ReceiptState>,
+        detailed: bool,
     ) -> Result<Created> {
         let document_id = receipt.document_id;
         let completing = receipt.effective_outcome() != ImportOutcome::Imported;
@@ -470,8 +537,29 @@ impl Store {
                 continue;
             };
             if completing {
+                // The main computer already has this content on the record
+                // (sent by the run before, whose answer never arrived): it
+                // is there, as the rule of this loop says.
+                if crate::attachments::is_same_content(&err) {
+                    continue;
+                }
+                // Refused as it would only be queued (asked by the caller):
+                // nothing was written; the caller says what to do.
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<crate::intranet::WouldQueue>()
+                        .is_some()
+                }) {
+                    return Err(err);
+                }
                 // The record was there before this import: it stays, and the
                 // receipt stays "in progress" for the next try.
+                if detailed {
+                    return Err(failed(&format!(
+                        "O arquivo “{}” não pôde ser guardado ({err:#}). O registro já estava no Ponte e continua como estava; repita o mesmo comando para mandar os arquivos que faltam.",
+                        file.name
+                    )));
+                }
                 return Err(refusal_of_import(&Error::new(AttachmentStepFailed {
                     completing: true,
                     source: err,
@@ -487,6 +575,20 @@ impl Store {
             // again starts clean. If that cannot be done it stays in the
             // Lixeira and the person is told.
             let removed = trashed.is_ok() && self.purge_trash_item(target).is_ok();
+            if detailed {
+                let said = format!(
+                    "O arquivo “{}” não pôde ser guardado no computador principal ({err:#})",
+                    file.name
+                );
+                if removed {
+                    let _ = remove_in_progress_import_receipt(&self.conn, request_key);
+                }
+                return Err(failed(&match (removed, trashed.is_ok()) {
+                    (true, _) => format!("{said}, então o registro não foi guardado: nada ficou no acervo. Corrija o que foi recusado e repita o comando."),
+                    (false, true) => format!("{said}, então o registro não foi guardado; ele foi para a Lixeira. Repita o comando."),
+                    (false, false) => format!("{said}, e o registro ficou incompleto. Exclua-o na lista de documentos e repita o comando."),
+                }));
+            }
             if removed {
                 let _ = remove_in_progress_import_receipt(&self.conn, request_key);
                 return Err(failed("Um dos arquivos não pôde ser guardado, então a conversa não foi guardada. Tente de novo."));
@@ -1211,7 +1313,7 @@ mod tests {
             rec.request_id.clone(),
             rec.metadata.clone(),
         );
-        store.create_record_through_the_main_computer(&capture, &inputs)
+        store.create_record_through_the_main_computer(&capture, &inputs, false)
     }
 
     #[test]

@@ -493,6 +493,64 @@ fn change_shape(change: &serde_json::Map<String, Value>, path: &str) -> Option<S
 }
 
 impl Revision {
+    /// The lists of files of the revision, by their place in the file.
+    pub(crate) fn file_lists(&self) -> Vec<(String, &[PlanAttachment])> {
+        let mut lists = Vec::new();
+        if let Some(document) = &self.changes.document {
+            lists.push((
+                "changes.document.attachments".to_owned(),
+                &document.attachments[..],
+            ));
+        }
+        for (index, change) in self.changes.tasks.iter().enumerate() {
+            lists.push((
+                format!("changes.tasks[{}].attachments", index + 1),
+                &change.attachments[..],
+            ));
+        }
+        for (index, task) in self.tasks.iter().enumerate() {
+            lists.push((
+                format!("tasks[{}].attachments", index + 1),
+                &task.attachments[..],
+            ));
+        }
+        lists
+    }
+    fn file_lists_mut(&mut self) -> Vec<(String, &mut [PlanAttachment])> {
+        let mut lists = Vec::new();
+        if let Some(document) = &mut self.changes.document {
+            lists.push((
+                "changes.document.attachments".to_owned(),
+                &mut document.attachments[..],
+            ));
+        }
+        for (index, change) in self.changes.tasks.iter_mut().enumerate() {
+            lists.push((
+                format!("changes.tasks[{}].attachments", index + 1),
+                &mut change.attachments[..],
+            ));
+        }
+        for (index, task) in self.tasks.iter_mut().enumerate() {
+            lists.push((
+                format!("tasks[{}].attachments", index + 1),
+                &mut task.attachments[..],
+            ));
+        }
+        lists
+    }
+    /// Whether a file of the revision was not there when it was read.
+    pub fn files_gone(&self) -> bool {
+        self.file_lists()
+            .iter()
+            .any(|(_, list)| list.iter().any(PlanAttachment::is_gone))
+    }
+    /// Whether every file of the revision is known (read, or from the
+    /// receipt).
+    pub fn files_known(&self) -> bool {
+        self.file_lists()
+            .iter()
+            .all(|(_, list)| list.iter().all(PlanAttachment::is_known))
+    }
     /// Reads, once, the files the revision attaches (to the record, to the
     /// tasks and to the new tasks), with relative paths from `folder` (the
     /// folder of the revision file): see [`crate::plan_files`].
@@ -539,7 +597,7 @@ fn check_files(list: &[PlanAttachment], field: &str) -> Result<()> {
         ))
     );
     for (index, entry) in list.iter().enumerate() {
-        entry.loaded(&format!("{field}[{}]", index + 1))?;
+        entry.known(&format!("{field}[{}]", index + 1))?;
     }
     Ok(())
 }
@@ -1067,7 +1125,8 @@ pub struct ChangeOutcome {
     /// `referencia_por_numero`, `situacao`, `recusado_pelo_acervo`,
     /// `sem_resumo`, `sem_sincronia` (pending: the same command checks it
     /// again), `ja_estava_assim`, `ja_anexado`, `mesmo_nome_outro_conteudo`,
-    /// `anexo_na_lixeira`, `limite_de_anexos`.
+    /// `anexo_na_lixeira`, `limite_de_anexos`, `gravada_sem_confirmacao`
+    /// (pending: the main computer may have stored it).
     pub motivo: Option<String>,
     /// The same in words.
     pub reason: Option<String>,
@@ -1167,10 +1226,30 @@ const NOT_SENT: &str = "na hora de gravar, o computador principal não respondeu
 pub const SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// ... and in a dry run there.
 const CLIENT_DRY_RUN: &str = "Simulação: conferida com a cópia deste computador, sem sincronizar com o computador principal (a simulação não grava nada; ela só pergunta se ele responde); a execução real sincroniza antes de conferir.";
-/// Why a connected revision did not synchronise, with a window open.
-const WINDOW_OPEN_WHY: &str = "o Ponte está aberto neste computador, e a revisão não sincroniza com o computador principal ao lado de uma janela aberta (a janela troca com ele sozinha, e duas trocas não correm juntas, como no --sync)";
-/// ... with another command holding the library.
-const COMMAND_RUNNING_WHY: &str = "outra sincronização por linha de comando está em andamento neste computador, e a revisão não sincronizou com o computador principal";
+/// Who synchronises with the main computer before writing: a revision, or
+/// the resume of a plan with files still to attach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Revision,
+    Import,
+}
+impl Subject {
+    fn who(self) -> &'static str {
+        match self {
+            Self::Revision => "a revisão",
+            Self::Import => "a importação do plano",
+        }
+    }
+    fn before(self) -> &'static str {
+        match self {
+            Self::Revision => "antes de conferir",
+            Self::Import => "antes de anexar o que falta",
+        }
+    }
+}
+/// A change the main computer may have stored (the request reached it, the
+/// answer could not be used here): pending, never "refused".
+const STORED_UNCONFIRMED: &str = "o computador principal pode ter gravado esta mudança, mas a resposta dele não pôde ser conferida aqui. Ela não foi dada como recusada: fica pendente no recibo. Sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando, que a confere de novo; se ela já estiver lá, sai como aplicada pela execução anterior, sem ser gravada duas vezes";
 /// What a change held back for the synchronisation says after why.
 const NOT_SYNCED: &str = "Sem sincronizar antes, a revisão não sabe se o item mudou no computador principal, e a edição do registro, os anexos e a Lixeira não levam versão que ele confira: esta mudança não foi aplicada. Ela fica pendente no recibo: sincronize (com o Ponte fechado, ou pela janela e depois feche-o) e repita o mesmo comando, que a confere de novo; as mudanças de tarefa (set, status) seguiram, porque o computador principal as confere pela versão.";
 /// The same, said once in the notices.
@@ -1200,6 +1279,10 @@ struct Progress {
     /// connected computer whose main one did not answer them), by path.
     #[serde(default)]
     queued: Vec<String>,
+    /// What the run that reserved the revision read of its files (never
+    /// their bytes): a repetition answers without them.
+    #[serde(default)]
+    files: plan_files::Manifest,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct StepMark {
@@ -1408,7 +1491,7 @@ impl Action {
 }
 /// The synchronisation with the main computer before the checks.
 #[derive(Debug, PartialEq, Eq)]
-enum SyncState {
+pub(crate) enum SyncState {
     /// Not a computer connected to a main one.
     NotConnected,
     /// Synchronised (a real run).
@@ -1682,8 +1765,11 @@ impl Store {
     /// what each one gave. A dry run does all of it but the reservation and
     /// the writes.
     pub fn revise_plan(&mut self, revision: &Revision, dry_run: bool) -> Result<RevisionResult> {
+        let filled = self.revision_with_recorded_files(revision)?;
+        let revision = filled.as_ref().unwrap_or(revision);
         let checked = check_revision(revision)?;
         let run = self.revision_run(&checked.request)?;
+        let reserved = run.is_some();
         if let Some(run) = &run {
             ensure!(run.digest == checked.digest, CHANGED_REVISION);
             if run.finished {
@@ -1707,6 +1793,30 @@ impl Store {
             None => None,
         };
         let mut progress = run.map(|r| r.progress).unwrap_or_default();
+        // A file still to attach must be there (a finished revision answered
+        // above without its files).
+        for (index, step) in steps_of(&checked).into_iter().enumerate() {
+            if progress.steps.get(index).is_some_and(|m| m.done.is_some()) {
+                continue;
+            }
+            match step {
+                Step::DocumentAttachment(k) => {
+                    if let Some(document) = &checked.document {
+                        document.attachments[k]
+                            .loaded(&format!("changes.document.attachments[{}]", k + 1))?;
+                    }
+                }
+                Step::TaskAttachment(n, k) => {
+                    let change = &checked.tasks[n];
+                    change.attachments[k].loaded(&format!(
+                        "{}.attachments[{}]",
+                        change.path,
+                        k + 1
+                    ))?;
+                }
+                _ => {}
+            }
+        }
         let mut new_tasks = if checked.new_tasks {
             Some(self.new_tasks_target(&checked, located.as_ref(), &progress)?)
         } else {
@@ -1724,7 +1834,7 @@ impl Store {
         // computer has: the record and the Lixeira, which it cannot check
         // again, are checked against it, never against an old copy. Without
         // it they are held back (`sem_sincronia`).
-        let sync = self.sync_first(dry_run)?;
+        let sync = self.sync_before(dry_run, Subject::Revision, reserved)?;
         if sync == SyncState::Synced {
             located = match &checked.document {
                 Some(document) => Some(self.locate(&document.reference)?),
@@ -1739,6 +1849,13 @@ impl Store {
         let mut held_back = false;
         if !dry_run {
             self.reserve_revision(&checked.request, &checked.digest)?;
+            if progress.files.is_empty() {
+                let files = plan_files::manifest(revision.file_lists());
+                if !files.is_empty() {
+                    progress.files = files;
+                    self.save_progress(&checked.request, &progress)?;
+                }
+            }
         }
         let steps = steps_of(&checked);
         progress.steps.resize(steps.len(), StepMark::default());
@@ -1822,6 +1939,7 @@ impl Store {
                         edit(self);
                     }
                     let queue_before = self.queue_length()?;
+                    self.may_be_stored_there = false;
                     match self.perform(*action) {
                         // Would only have been queued (connected): held back,
                         // nothing written, pending for the next run.
@@ -1832,7 +1950,9 @@ impl Store {
                         {
                             held_back = true;
                             held_items.extend(item.clone());
-                            progress.steps[index].started = false;
+                            // Nothing was written now: the mark is what it
+                            // was (started by a run that stopped, or not).
+                            progress.steps[index].started = interrupted;
                             self.save_progress(&checked.request, &progress)?;
                             let reason = format!("{NOT_SENT}. {NOT_SYNCED}");
                             settled.push((
@@ -1872,6 +1992,22 @@ impl Store {
                         // A busy library: the run stops here, unfinished, and
                         // the same command goes on from this change.
                         Err(error) if busy(&error) => return Err(error),
+                        // The request reached the main computer and no
+                        // refusal came back: it may be stored there. Pending,
+                        // marked started: the next run, after synchronising,
+                        // finds it there and says it was applied by this one.
+                        Err(error) if self.connected()? && self.may_be_stored_there => {
+                            held_back = true;
+                            held_items.extend(item.clone());
+                            settled.push((
+                                Verdict::Refused,
+                                outcome.because(
+                                    "gravada_sem_confirmacao",
+                                    format!("{STORED_UNCONFIRMED} ({error:#})."),
+                                ),
+                            ));
+                            continue;
+                        }
                         // The store (here or on the main computer) refused
                         // the save because the version moved after the check.
                         Err(error) if version_conflict(&error) => (
@@ -1955,6 +2091,27 @@ impl Store {
         Ok(result)
     }
 
+    /// The revision with what its receipt kept of the files that are not
+    /// there any more (`None`: none is missing, or no receipt says what
+    /// they were).
+    fn revision_with_recorded_files(&self, revision: &Revision) -> Result<Option<Revision>> {
+        if !revision.files_gone() {
+            return Ok(None);
+        }
+        let Ok(request) = uuid::Uuid::parse_str(revision.request_id.trim()) else {
+            return Ok(None);
+        };
+        let Some(run) = self.revision_run(&request.hyphenated().to_string())? else {
+            return Ok(None);
+        };
+        if run.progress.files.is_empty() {
+            return Ok(None);
+        }
+        let mut filled = revision.clone();
+        plan_files::fill(filled.file_lists_mut(), &run.progress.files);
+        Ok(Some(filled))
+    }
+
     /// On a computer connected to a main one, the synchronisation before
     /// anything is checked. It takes the place of the windows, as `--sync`
     /// does, while it lasts: with a window of the library open (which
@@ -1964,8 +2121,14 @@ impl Store {
     /// 7), with nothing of it written, and the process with it. A dry run
     /// writes nothing: it only asks whether it could take that place and
     /// whether the main computer answers.
-    fn sync_first(&mut self, dry_run: bool) -> Result<SyncState> {
+    pub(crate) fn sync_before(
+        &mut self,
+        dry_run: bool,
+        subject: Subject,
+        reserved: bool,
+    ) -> Result<SyncState> {
         use crate::single_instance::{self, CommandInfo, CommandStart};
+        let who = subject.who();
         if !self.connected()? {
             return Ok(SyncState::NotConnected);
         }
@@ -1985,14 +2148,18 @@ impl Store {
             match single_instance::acquire_for_command(&data_dir, &CommandInfo::now(deadline)) {
                 CommandStart::Ready(guard) => guard,
                 CommandStart::WindowOpen => {
-                    return Ok(SyncState::Unavailable(WINDOW_OPEN_WHY.to_owned()))
+                    return Ok(SyncState::Unavailable(format!(
+                        "o Ponte está aberto neste computador, e {who} não sincroniza com o computador principal ao lado de uma janela aberta (a janela troca com ele sozinha, e duas trocas não correm juntas, como no --sync)"
+                    )))
                 }
                 CommandStart::CommandRunning => {
-                    return Ok(SyncState::Unavailable(COMMAND_RUNNING_WHY.to_owned()))
+                    return Ok(SyncState::Unavailable(format!(
+                        "outra sincronização por linha de comando está em andamento neste computador, e {who} não sincronizou com o computador principal"
+                    )))
                 }
                 CommandStart::Unknown(error) => {
                     return Ok(SyncState::Unavailable(format!(
-                        "não foi possível confirmar que o Ponte está fechado neste computador ({error}), e a revisão não sincronizou com o computador principal"
+                        "não foi possível confirmar que o Ponte está fechado neste computador ({error}), e {who} não sincronizou com o computador principal"
                     )))
                 }
             };
@@ -2001,9 +2168,14 @@ impl Store {
             hook(&data_dir);
         }
         let failed = |error: anyhow::Error| {
-            SyncState::Unavailable(format!(
-                "a sincronização com o computador principal não deu certo ({error:#}), e a revisão conferiu sem ela"
-            ))
+            SyncState::Unavailable(match subject {
+                Subject::Revision => format!(
+                    "a sincronização com o computador principal não deu certo ({error:#}), e a revisão conferiu sem ela"
+                ),
+                Subject::Import => format!(
+                    "a sincronização com o computador principal não deu certo ({error:#})"
+                ),
+            })
         };
         if dry_run {
             drop(guard);
@@ -2014,10 +2186,9 @@ impl Store {
         }
         let Some(db) = db else {
             drop(guard);
-            return Ok(SyncState::Unavailable(
-                "o acervo não tem arquivo, e a revisão não sincronizou com o computador principal"
-                    .into(),
-            ));
+            return Ok(SyncState::Unavailable(format!(
+                "o acervo não tem arquivo, e {who} não sincronizou com o computador principal"
+            )));
         };
         #[cfg(test)]
         let slow = hooks::SLOW_SYNC.with(|h| h.borrow_mut().take());
@@ -2059,10 +2230,16 @@ impl Store {
                     motivo: "prazo_esgotado",
                     exit_code: crate::cli_sync::EXIT_DEADLINE,
                     message: format!(
-                        "A sincronização com o computador principal, que a revisão faz antes de conferir, passou de {} e foi encerrada. Nada foi revisado (o recibo nem foi reservado). Sincronize pela janela, que não tem esse prazo, feche o Ponte e repita o mesmo comando.",
+                        "A sincronização com o computador principal, que {who} faz {}, passou de {} e foi encerrada. {} Sincronize pela janela, que não tem esse prazo, feche o Ponte e repita o mesmo comando.",
+                        subject.before(),
                         match deadline.as_secs().div_ceil(60) {
                             0 | 1 => "1 minuto".to_owned(),
                             n => format!("{n} minutos"),
+                        },
+                        if subject == Subject::Revision && !reserved {
+                            "Nada foi revisado (o recibo nem foi reservado)."
+                        } else {
+                            "Nada desta execução foi gravado."
                         }
                     ),
                 }
@@ -2613,13 +2790,13 @@ impl Store {
             }
             _ => bail!("Etapa de anexo inválida."),
         };
-        let file = entry.loaded(&outcome.path)?;
+        let file = entry.known(&outcome.path)?;
         let description = entry.description();
         outcome.diff.push(format!(
             "anexo novo: \"{}\" ({}, {}){}",
             file.name,
             file.kind,
-            crate::labels::file_size(file.data.len() as u64),
+            crate::labels::file_size(file.size as u64),
             if description.is_empty() {
                 String::new()
             } else {
@@ -2845,10 +3022,10 @@ impl Store {
                 if now.as_deref() != Some(read.sha.as_str()) {
                     return Ok(store.refused_now(kind, owner.id(), read.version));
                 }
-                let loaded = file.loaded("attachments")?;
+                let known = file.known("attachments")?;
                 // Read again inside the write: the file there already, or a
                 // name taken since the check.
-                match plan_files::standing(&store.conn, owner, loaded)? {
+                match plan_files::standing(&store.conn, owner, known)? {
                     Standing::Present { name } => {
                         return Ok(Performed {
                             existing: Some(name),
@@ -2877,6 +3054,7 @@ impl Store {
                 }
                 #[cfg(test)]
                 hooks::inside_checked_write();
+                let loaded = file.loaded("attachments")?;
                 store.add_attachment(owner, &loaded.name, file.description(), &loaded.data)?;
                 Ok(Performed::default())
             }),
@@ -2913,10 +3091,9 @@ impl Store {
         if !self.connected()? {
             return self.in_one_transaction(work);
         }
-        let before = std::mem::replace(&mut self.send_only, true);
-        let result = work(self);
-        self.send_only = before;
-        result
+        // Put back by the guard however the write ends (a panic too).
+        let mut guard = crate::storage::SendOnly::on(self);
+        work(&mut guard)
     }
 
     /// How many changes wait in the queue of this computer.
@@ -3247,8 +3424,11 @@ pub fn execute(options: &CliOptions, place: &Place, stdout: &mut dyn Write) -> R
     let db = crate::paths::db_path_in(place.data_dir);
     let outcome = (|| -> Result<RevisionResult> {
         let revision = load_revision(Path::new(&options.file))?;
-        // Everything that needs no library is settled before it is opened.
-        check_revision(&revision)?;
+        // Everything that needs no library is settled before it is opened
+        // (with a file that is not there, the receipt says the rest).
+        if revision.files_known() {
+            check_revision(&revision)?;
+        }
         if !db.is_file() {
             return Err(cli_output::refusal(
                 "sem_acervo",

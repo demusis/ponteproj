@@ -47,8 +47,17 @@ pub struct Store {
     /// here and queued without the main computer receiving it now is
     /// refused with [`crate::intranet::WouldQueue`], with nothing written.
     /// Off for every screen; `--revise-plan` sets it around the writes the
-    /// main computer does not check again (the record, the Lixeira).
+    /// main computer does not check again (the record, the Lixeira, the
+    /// files), and `--import-plan` around the files of a resume (see
+    /// [`SendOnly`], which puts it back however the write ends).
     pub(crate) send_only: bool,
+    /// The last change sent to the main computer may be stored there even
+    /// though this call failed: the request reached it and no refusal came
+    /// back (the answer was lost, or could not be applied here). Reset at
+    /// the start of every send; never kept in the library. Read by the
+    /// command line of the desktop build.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) may_be_stored_there: bool,
     pub(crate) actor_override: String,
     /// Mutations applied locally and queued because the host was unreachable,
     /// not yet reported to the person. Saves in shared-folder mode are never
@@ -223,6 +232,44 @@ impl Store {
             });
         }
         *self.read_cache.borrow_mut() = ReadCache::default();
+    }
+}
+
+/// [`Store::send_only`] on while the guard lives, put back as it was when
+/// it goes, however the write it guards ends (a return, an error, a panic).
+#[cfg(feature = "desktop")]
+pub(crate) struct SendOnly<'a> {
+    store: &'a mut Store,
+    before: bool,
+}
+
+#[cfg(feature = "desktop")]
+impl<'a> SendOnly<'a> {
+    pub(crate) fn on(store: &'a mut Store) -> Self {
+        let before = std::mem::replace(&mut store.send_only, true);
+        Self { store, before }
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl std::ops::Deref for SendOnly<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        self.store
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl std::ops::DerefMut for SendOnly<'_> {
+    fn deref_mut(&mut self) -> &mut Store {
+        self.store
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl Drop for SendOnly<'_> {
+    fn drop(&mut self) {
+        self.store.send_only = self.before;
     }
 }
 
@@ -672,6 +719,7 @@ impl Store {
             conn,
             suppress_remote: true,
             send_only: false,
+            may_be_stored_there: false,
             actor_override: String::new(),
             offline_queued: 0,
             host_unreachable_until: None,
@@ -783,6 +831,7 @@ impl Store {
             conn,
             suppress_remote: false,
             send_only: false,
+            may_be_stored_there: false,
             actor_override: String::new(),
             offline_queued: 0,
             host_unreachable_until: None,

@@ -2247,6 +2247,7 @@ mod planning_tests {
                 conn,
                 suppress_remote: false,
                 send_only: false,
+                may_be_stored_there: false,
                 actor_override: String::new(),
                 offline_queued: 0,
                 host_unreachable_until: None,
