@@ -2163,5 +2163,8 @@ fn the_connected_notice_does_not_say_sent_when_nothing_was_applied() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(!said.contains("foram enviadas"), "{said}");
-    assert!(said.contains("nada foi aplicado nesta execução"), "{said}");
+    assert!(
+        said.contains("Nenhuma mudança desta revisão foi confirmada como aplicada"),
+        "{said}"
+    );
 }
