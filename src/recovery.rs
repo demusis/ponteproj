@@ -29,6 +29,9 @@
 //! in use, and the browser keeps writing to the library in use). Adopting it
 //! is one atomic write of the pointer (`paths::write_pointer`); the previous
 //! library stays whole in its folder and can be chosen again.
+mod content;
+pub use content::{ContentEntry, CONTENT_TYPES};
+
 use crate::paths;
 use crate::storage::Store;
 use anyhow::{bail, ensure, Context, Result};
@@ -461,7 +464,7 @@ fn immutable_uri(path: &Path) -> String {
 
 /// A connection to the copy being prepared, with the function the guard
 /// triggers of the library call.
-fn open_raw(path: &Path) -> Result<Connection> {
+pub(crate) fn open_raw(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)
         .context("Não foi possível abrir o acervo de recuperação em montagem.")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -961,11 +964,71 @@ pub fn hold_server_lock(dir: &Path) -> Result<std::fs::File> {
     }
 }
 
+/// Held by the browser's host (`ponteproj --native-host`) for the length of
+/// each request, shared, in the main folder (the one with the pointer); taken
+/// without sharing by whoever switches the library in use.
+pub const BROWSER_LOCK: &str = "pedido-do-navegador.lock";
+
+/// E2 skeleton (tests first): the guard of the use of the libraries.
+#[derive(Debug)]
+pub struct LibraryUseGuard {
+    _browser: Option<std::fs::File>,
+}
+
+/// E2 skeleton (tests first): the share of one request of the browser.
+#[derive(Debug)]
+pub struct BrowserRequestGuard {
+    _file: Option<std::fs::File>,
+}
+
+/// How long a switch waits for a request of the browser in flight.
+pub const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a request of the browser waits for a switch in progress.
+pub const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub fn hold_browser_request(home: &Path) -> std::result::Result<BrowserRequestGuard, String> {
+    hold_browser_request_within(home, REQUEST_WAIT)
+}
+
+pub fn hold_browser_request_within(
+    _home: &Path,
+    _wait: std::time::Duration,
+) -> std::result::Result<BrowserRequestGuard, String> {
+    Ok(BrowserRequestGuard { _file: None })
+}
+
+/// The test hook between the last check and the write of the pointer.
+#[cfg(test)]
+pub(crate) type PointerHook = Box<dyn FnOnce()>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_POINTER_WRITE: std::cell::RefCell<Option<PointerHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn ensure_nobody_else_uses(
+    home: &Path,
+    target: &Path,
+    own: Option<&Path>,
+) -> Result<LibraryUseGuard> {
+    ensure_nobody_else_uses_within(home, target, own, SWITCH_WAIT)
+}
+
 /// Refuses while another process of the Ponte uses a library of this
 /// computer: another window (on any library of `home`, the main one or a
 /// restored one), or a main computer without window (`--serve`) on any of
 /// them. `own` is the folder of the window asking (its own lock is its own).
-fn ensure_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
+pub fn ensure_nobody_else_uses_within(
+    home: &Path,
+    target: &Path,
+    own: Option<&Path>,
+    _wait: std::time::Duration,
+) -> Result<LibraryUseGuard> {
+    check_nobody_else_uses(home, target, own)?;
+    Ok(LibraryUseGuard { _browser: None })
+}
+
+fn check_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
     let mut folders: Vec<PathBuf> = libraries(home).into_iter().map(|l| l.folder).collect();
     for extra in [Some(target), own].into_iter().flatten() {
         if !folders.iter().any(|f| paths::same_folder(f, extra)) {
@@ -1004,12 +1067,16 @@ fn ensure_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Re
 /// window asking.
 pub fn adopt(home: &Path, folder: &Path, own: Option<&Path>) -> Result<()> {
     check_adoption(home, folder, own)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_POINTER_WRITE.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
     paths::write_pointer(home, folder)
 }
 
 /// Whether [`adopt`] would be allowed now (nothing is written).
 pub fn check_adoption(home: &Path, folder: &Path, own: Option<&Path>) -> Result<()> {
-    ensure_nobody_else_uses(home, folder, own)?;
+    check_nobody_else_uses(home, folder, own)?;
     ensure!(
         paths::db_path_in(folder).is_file() && paths::ensure_openable(folder).is_ok(),
         "Não há acervo pronto em {}; nada foi trocado.",

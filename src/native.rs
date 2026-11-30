@@ -743,7 +743,26 @@ pub fn serve_checked<R: Read, W: Write, F: FnMut(i64) -> bool>(
     reader: &mut R,
     writer: &mut W,
     store: &mut Store,
+    open_document: F,
+    still_selected: impl FnMut() -> Option<String>,
+) -> Result<()> {
+    serve_guarded(
+        reader,
+        writer,
+        store,
+        open_document,
+        || Ok(()),
+        still_selected,
+    )
+}
+
+/// E2 skeleton (tests first): [`serve_checked`] with the guard of each request.
+pub fn serve_guarded<R: Read, W: Write, F: FnMut(i64) -> bool, G>(
+    reader: &mut R,
+    writer: &mut W,
+    store: &mut Store,
     mut open_document: F,
+    _admit: impl FnMut() -> std::result::Result<G, String>,
     mut still_selected: impl FnMut() -> Option<String>,
 ) -> Result<()> {
     while let Some(bytes) = read_frame(reader)? {

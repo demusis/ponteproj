@@ -100,6 +100,10 @@ pub mod work_templates;
 pub mod workload;
 
 /// F1 of Frente F: characterization tests of row ids (tests only).
+/// E2 of the 0.54: the lock on the use of the libraries and the check of the
+/// copies by the type of the content (tests only).
+#[cfg(test)]
+mod e2_tests;
 #[cfg(test)]
 mod f1_inventory;
 #[cfg(test)]
