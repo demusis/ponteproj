@@ -266,6 +266,15 @@ fn resolve_ref(site: &Ref, frame: &dyn IdentFrame, frame_holds: bool) -> Result<
 /// identity: no level-2 build ever wrote `Frame` for them. Fixed: the
 /// families mapped later keep accepting the `Frame` of a build that did not
 /// map them yet.
+///
+/// What each release addresses decides which builds write `Frame` for a kind
+/// (a row of it without identity): 0.52.0 the six kinds here; 0.53.0 those
+/// and the tasks (F3.2); the files and attachments (F3.3) and the
+/// atendimentos, lots and examples (F3.4) come after. A kind not in this
+/// list was numbered as the copy by every build older than the one that
+/// maps it, and by the first release that maps it nothing writes `Frame`
+/// for it, so a `Frame` of it can only come from such an older build, whose
+/// numbers are the copy's in the frame it names. The list never grows.
 pub(crate) const FIRST_ADDRESSED: &[&str] =
     &["document", "capture", "note", "draft", "analysis", "link"];
 

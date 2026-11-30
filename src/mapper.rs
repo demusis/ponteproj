@@ -262,6 +262,12 @@ pub(crate) fn visit_references(s: &mut CabinetSnapshot, visit: &mut dyn FnMut(&'
     for p in &mut s.page_texts {
         visit("file", One(&mut p.file_id));
     }
+    // The text read from the file of an example is kept by the number of
+    // its attachment.
+    for t in &mut s.templates.attachment_texts {
+        visit("attachment", One(&mut t.attachment_id));
+        visit("attachment", One(&mut t.value.attachment_id));
+    }
     for l in &mut s.document_links {
         visit("document", One(&mut l.source_id));
         visit("document", One(&mut l.target_id));
@@ -407,6 +413,13 @@ pub(crate) fn apply(snapshot: &CabinetSnapshot, m: &Mapping) -> CabinetSnapshot 
         }
         Site::One(_) => {}
     });
+    // The text of a file the copy lacks goes with it: it is kept by no
+    // number (review F3.3).
+    if m.0.contains_key("attachment") {
+        s.templates
+            .attachment_texts
+            .retain(|t| t.attachment_id > 0 && t.value.attachment_id > 0);
+    }
     // A list names only the tasks the copy has: a number of a task the copy
     // lost leaves the list, never stays as 0 (review F3.2, F3).
     if m.0.contains_key("task") {

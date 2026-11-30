@@ -167,7 +167,10 @@ fn f33_bytes_already_here_are_never_fetched_again() {
         fetched.borrow()
     );
     assert_eq!(outcome(&a).attachments, outcome(&b).attachments);
-    assert_eq!(outcome(&a).pages.keys().collect::<Vec<_>>(), ["PDF A", "PDF B"]);
+    assert_eq!(
+        outcome(&a).pages.keys().collect::<Vec<_>>(),
+        ["PDF A", "PDF B"]
+    );
 }
 
 // ------------------------------------------- the texts of example files --
@@ -279,10 +282,7 @@ fn folder_cell(a_kinds: Option<&[&'static str]>, b_kinds: Option<&[&'static str]
     });
     both(&mut a, &mut b);
     both(&mut a, &mut b);
-    (
-        with(a_kinds, || outcome(&a)),
-        with(b_kinds, || outcome(&b)),
-    )
+    (with(a_kinds, || outcome(&a)), with(b_kinds, || outcome(&b)))
 }
 
 /// The same builds, every pair in both roles, give the same outcome on both
@@ -349,7 +349,9 @@ fn team_cell(client: Option<&[&'static str]>, host: Option<&[&'static str]>) -> 
             .add_attachment(Owner::Document(doc), "c1.txt", "", b"Anexo C")
             .unwrap();
         let (file, ..) = import_pdf(&mut t.client, "PDF C");
-        t.client.save_page_text(file, 0, &ocr("Página de C")).unwrap();
+        t.client
+            .save_page_text(file, 0, &ocr("Página de C"))
+            .unwrap();
         let id = attachment(&t.client, "h1.txt");
         t.client
             .update_attachment_description(id, "do cliente")
@@ -366,11 +368,16 @@ fn team_cell(client: Option<&[&'static str]>, host: Option<&[&'static str]>) -> 
     });
     with(host, || {
         let id = attachment(&t.host, "c1.txt");
-        t.host.update_attachment_description(id, "do principal").unwrap();
+        t.host
+            .update_attachment_description(id, "do principal")
+            .unwrap();
     });
     sync(&mut t);
     sync(&mut t);
-    let out = (with(host, || outcome(&t.host)), with(client, || outcome(&t.client)));
+    let out = (
+        with(host, || outcome(&t.host)),
+        with(client, || outcome(&t.client)),
+    );
     out
 }
 
@@ -395,13 +402,15 @@ fn f33_prefix_matrix_team() {
             let cell = team_cell(client, host);
             let name = |k: Option<&[&str]>| k.map_or("esta".to_owned(), |k| k.len().to_string());
             assert_eq!(
-                cell.0, reference.0,
+                cell.0,
+                reference.0,
                 "host in cell ({}, {})",
                 name(client),
                 name(host)
             );
             assert_eq!(
-                cell.1, reference.1,
+                cell.1,
+                reference.1,
                 "client in cell ({}, {})",
                 name(client),
                 name(host)
@@ -438,13 +447,20 @@ fn f33_a_frame_proof_of_an_older_build_holds_in_its_frame() {
             .unwrap();
         t.offline();
         with(Some(older), || {
-            t.client.update_attachment_description(id, "conferido").unwrap()
+            t.client
+                .update_attachment_description(id, "conferido")
+                .unwrap()
         });
         let queued = t.client.list_offline_outbox().unwrap().pop().unwrap();
         assert_eq!(queued.refs.unwrap().mutation[0].proof, Proof::Frame);
         t.online();
         with(Some(older), || t.client.sync_from_host(false).unwrap());
-        assert_eq!(t.cards(), 0, "no card for the proof of {} kinds", older.len());
+        assert_eq!(
+            t.cards(),
+            0,
+            "no card for the proof of {} kinds",
+            older.len()
+        );
         assert_eq!(outcome(&t.host).attachments["h.txt"].0, "conferido");
     }
     // This build proves the same row by no number.
@@ -463,7 +479,9 @@ fn f33_a_frame_proof_of_an_older_build_holds_in_its_frame() {
         )
         .unwrap();
     t.offline();
-    t.client.update_attachment_description(id, "conferido").unwrap();
+    t.client
+        .update_attachment_description(id, "conferido")
+        .unwrap();
     let queued = t.client.list_offline_outbox().unwrap().pop().unwrap();
     assert_eq!(queued.refs.unwrap().mutation[0].proof, Proof::Unprovable);
 }

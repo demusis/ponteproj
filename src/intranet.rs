@@ -674,6 +674,28 @@ pub(crate) const SETTINGS_SCHEMA: i64 = 20;
 /// The first library schema that stores the projects.
 pub(crate) const PROJECTS_SCHEMA: i64 = 21;
 
+/// The sealed bytes of row `copy_id` of a copy that this library already
+/// holds, from the rows here (`held`: number here → hash and bytes): those
+/// of the row here that has its identity (`by_identity`: copy number →
+/// number here; `None` when this library numbers the kind as the copy does,
+/// so the number is the same), or of any row here with the same content.
+/// The hash decides: bytes that do not match it are never reused.
+fn reusable_blob(
+    held: &BTreeMap<i64, (String, Vec<u8>)>,
+    by_identity: Option<&std::collections::HashMap<i64, i64>>,
+    copy_id: i64,
+    sha256: &str,
+) -> Option<Vec<u8>> {
+    let here = match by_identity {
+        Some(rows) => rows.get(&copy_id).copied(),
+        None => Some(copy_id),
+    };
+    here.and_then(|id| held.get(&id))
+        .filter(|(sha, _)| sha == sha256)
+        .or_else(|| held.values().find(|(sha, _)| sha == sha256))
+        .map(|(_, blob)| blob.clone())
+}
+
 fn is_zero_level(level: &u32) -> bool {
     *level == 0
 }
@@ -3512,6 +3534,48 @@ impl Store {
         )
     }
 
+    /// For each row of `kind` of `snapshot` (its number in the copy), the
+    /// number here of the row that holds its identity, when this library
+    /// numbers `kind` on its own (it is mapped and adopts the rows of the
+    /// kind by identity: [`crate::mapper::plan`]); `None` when it numbers the
+    /// kind as the copy does, so the copy's number is the number here. The
+    /// bytes of a PDF or an attachment already here are found through it
+    /// before the mapping exists (review F3.3, `revisao-f3-0b-ii.md` #4).
+    fn rows_by_identity(
+        &self,
+        snapshot: &CabinetSnapshot,
+        kind: &str,
+        notices: bool,
+    ) -> Result<Option<std::collections::HashMap<i64, i64>>> {
+        if !notices || !crate::mapper::addressed(kind) || !crate::idents::is_mapped(&self.conn)? {
+            return Ok(None);
+        }
+        let mut found = std::collections::HashMap::new();
+        let epoch = crate::idents::origin(&self.conn)?.2;
+        if snapshot.ident_epoch.is_empty() || epoch.as_deref() != Some(&*snapshot.ident_epoch) {
+            // Another epoch: no row here is a row of the copy by number.
+            return Ok(Some(found));
+        }
+        let own: std::collections::HashMap<String, i64> = self
+            .conn
+            .prepare("SELECT ident,row_id FROM item_ident WHERE kind=?1")?
+            .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let bound: std::collections::HashMap<String, i64> =
+            crate::idents::bound_rows(&self.conn, kind)?
+                .into_iter()
+                .collect();
+        for crate::idents::IdentRow(k, row, ident) in &snapshot.idents {
+            if k != kind {
+                continue;
+            }
+            if let Some(here) = own.get(ident).or_else(|| bound.get(ident)) {
+                found.insert(*row, *here);
+            }
+        }
+        Ok(Some(found))
+    }
+
     /// [`Store::apply_snapshot`] plus `finish`, run in the same transaction
     /// after the copy is in place: whatever must change together with the
     /// library (the queue that was sent, its conflicts) does. For the library
@@ -3605,13 +3669,17 @@ impl Store {
                 }
             }
         }
+        let attachment_rows = self.rows_by_identity(snapshot, "attachment", notices)?;
         let mut prepared_attachment_blobs = BTreeMap::<i64, Vec<u8>>::new();
         for row in &snapshot.attachments {
-            if let Some((sha, blob)) = attachment_blobs.get(&row.id) {
-                if *sha == row.meta.sha256 {
-                    prepared_attachment_blobs.insert(row.id, blob.clone());
-                    continue;
-                }
+            if let Some(blob) = reusable_blob(
+                &attachment_blobs,
+                attachment_rows.as_ref(),
+                row.id,
+                &row.meta.sha256,
+            ) {
+                prepared_attachment_blobs.insert(row.id, blob);
+                continue;
             }
             let bytes = fetch_attachment(row.id)?;
             ensure!(
@@ -3643,13 +3711,17 @@ impl Store {
                 }
             }
         }
+        let file_rows = self.rows_by_identity(snapshot, "file", notices)?;
         let mut prepared_file_blobs = BTreeMap::<i64, Vec<u8>>::new();
         for meta in &snapshot.files_meta {
-            if let Some((sha, blob)) = file_blobs.get(&meta.id) {
-                if *sha == meta.summary.sha256 {
-                    prepared_file_blobs.insert(meta.id, blob.clone());
-                    continue;
-                }
+            if let Some(blob) = reusable_blob(
+                &file_blobs,
+                file_rows.as_ref(),
+                meta.id,
+                &meta.summary.sha256,
+            ) {
+                prepared_file_blobs.insert(meta.id, blob);
+                continue;
             }
             let bytes = fetch_pdf(meta.id, meta.capture_id)?;
             ensure!(
