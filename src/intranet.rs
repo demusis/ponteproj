@@ -1497,7 +1497,7 @@ fn not_a_refusal(error: anyhow::Error) -> anyhow::Error {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredDraftPayload {
+pub(crate) struct StoredDraftPayload {
     #[serde(default)]
     materials: Vec<Source>,
     kind: String,
@@ -1824,7 +1824,7 @@ fn backup_checks_out(path: &std::path::Path) -> bool {
 /// What the main computer keeps of an applied change: the answer it gave and
 /// what the change created, with its own numbers at that moment.
 #[derive(Serialize, Deserialize)]
-struct StoredReceipt {
+pub(crate) struct StoredReceipt {
     reply: MutationReply,
     #[serde(default)]
     created: Option<Vec<crate::idmap::CreatedId>>,

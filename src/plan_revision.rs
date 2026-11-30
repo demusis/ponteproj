@@ -1269,7 +1269,7 @@ pub(crate) const USED_BY_REVISION: &str = "request_id: este identificador já fo
 
 /// What a run did, step by step (sealed in the receipt).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Progress {
+pub(crate) struct Progress {
     steps: Vec<StepMark>,
     /// The number of the record the new tasks were sent to, kept before
     /// their import starts (a resume after a renumbering uses the same).

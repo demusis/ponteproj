@@ -30,7 +30,9 @@
 //! is one atomic write of the pointer (`paths::write_pointer`); the previous
 //! library stays whole in its folder and can be chosen again.
 mod content;
-pub use content::{ContentEntry, CONTENT_TYPES};
+pub use content::{
+    content_type, judge, BytesProof, ContentEntry, ContentType, Verdict, CONTENT_TYPES,
+};
 
 use crate::paths;
 use crate::storage::Store;
@@ -578,6 +580,7 @@ pub fn verify_sealed(conn: &Connection) -> Result<usize> {
                         table: table.clone(),
                         rowid,
                         opened,
+                        format: None,
                     }));
                 }
                 opened += 1;
@@ -587,17 +590,29 @@ pub fn verify_sealed(conn: &Connection) -> Result<usize> {
     Ok(opened)
 }
 
-/// One stored value that should open with this Windows account and does not.
+/// One stored value that should be what its column holds and is not: it does
+/// not open with this Windows account, or it opens and is not in the format
+/// its column is made to hold (see [`CONTENT_TYPES`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealProblem {
     pub table: String,
     pub rowid: i64,
     /// Sealed values opened before this one.
     pub opened: usize,
+    /// Why the content is not the one expected (it opened with this
+    /// account); `None` when it did not open.
+    pub format: Option<String>,
 }
 
 impl std::fmt::Display for SealProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.format.is_some() {
+            return write!(
+                f,
+                "o item da tabela {} (registro nº {}) não está no formato esperado",
+                self.table, self.rowid
+            );
+        }
         write!(
             f,
             "{} (tabela {}, registro nº {}) não podem ser abertos nesta conta do Windows",
@@ -608,8 +623,14 @@ impl std::fmt::Display for SealProblem {
     }
 }
 
-/// The refusal of a copy with a value that does not open here.
+/// The refusal of a copy with a value that does not open here, or that opens
+/// and is not what its column holds.
 pub fn foreign_message(problem: &SealProblem) -> String {
+    if problem.format.is_some() {
+        return format!(
+            "A cópia abre com a sua conta, mas {problem}; ela não conta como cópia boa. Nada foi criado."
+        );
+    }
     format!(
         "Esta cópia foi feita em outra conta do Windows, ou está danificada: {problem} ({} itens protegidos abertos antes deste). Uma cópia deste computador só abre na mesma conta do Windows em que foi feita. Nada foi criado. Se você tem uma cópia portátil (.pontecopia), use «Importar cópia portátil…».",
         problem.opened
@@ -617,42 +638,71 @@ pub fn foreign_message(problem: &SealProblem) -> String {
 }
 
 /// The schema-aware check, on a library of the current schema: every value of
-/// every column that this schema keeps sealed (every BLOB column, except the
-/// `…_hash` ones, which hold digests) must carry the mark of a sealed payload
-/// AND open with this Windows account. Damage that changed the mark itself
-/// is caught too. The first value that fails is answered.
+/// every BLOB column must be what [`CONTENT_TYPES`] says its column holds.
+/// A sealed value must carry the mark of a sealed payload AND open with this
+/// Windows account, and then be the type of content its column is made for:
+/// a JSON that decodes into the type the program writes there, the free
+/// bytes of a file with the SHA-256 its metadata names, a text, or a digest
+/// of the right size. Damage that changed the mark itself is caught too. A
+/// column that is not registered is checked for the seal only (a test keeps
+/// the registry complete); a `…_hash` column that is not registered is a
+/// digest and is not looked at. The first value that fails is answered.
+///
+/// This is the check of a copy that is to count as good: of a copy just
+/// restored (`build_in_new_folder`), of an automatic copy (`auto_backup`),
+/// and, in E4, of the library mounted from a portable copy in streaming,
+/// before it is made visible.
 pub fn verify_sealed_strict(conn: &Connection) -> Result<std::result::Result<usize, SealProblem>> {
     let mut opened = 0usize;
     for table in tables(conn)? {
         for (column, kind) in columns_of(conn, &table)? {
-            if kind != "BLOB" || column.ends_with("_hash") {
+            if kind != "BLOB" {
                 continue;
             }
+            let entry = content_type(&table, &column);
+            if entry.is_none() && column.ends_with("_hash") {
+                continue;
+            }
+            // The column that proves the file of this one, in the same row.
+            let proof = entry.and_then(|entry| match entry.kind {
+                ContentType::Bytes(Some(proof)) => Some(proof.metadata_column),
+                _ => None,
+            });
             let sql = format!(
-                "SELECT {r}, {c} FROM {t} WHERE {c} IS NOT NULL",
+                "SELECT {r}, {c}{m} FROM {t} WHERE {c} IS NOT NULL",
                 r = row_label(conn, &table)?,
                 c = quoted(&column),
+                m = proof.map_or(String::new(), |m| format!(", {}", quoted(m))),
                 t = quoted(&table)
             );
             let mut statement = conn.prepare(&sql)?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let rowid: i64 = row.get(0)?;
-                let good = match row.get_ref(1)? {
-                    rusqlite::types::ValueRef::Blob(bytes) => {
-                        crate::protection::looks_sealed(bytes)
-                            && crate::protection::unseal(bytes).is_ok()
-                    }
-                    _ => false,
+                let metadata = if proof.is_some() {
+                    Some(row.get_ref(2)?)
+                } else {
+                    None
                 };
-                if !good {
-                    return Ok(Err(SealProblem {
-                        table,
-                        rowid,
-                        opened,
-                    }));
+                match judge(entry, row.get_ref(1)?, metadata) {
+                    Verdict::Good => opened += 1,
+                    Verdict::NotSealed => {
+                        return Ok(Err(SealProblem {
+                            table,
+                            rowid,
+                            opened,
+                            format: None,
+                        }))
+                    }
+                    Verdict::WrongContent(reason) => {
+                        return Ok(Err(SealProblem {
+                            table,
+                            rowid,
+                            opened,
+                            format: Some(reason),
+                        }))
+                    }
                 }
-                opened += 1;
             }
         }
     }
@@ -964,37 +1014,128 @@ pub fn hold_server_lock(dir: &Path) -> Result<std::fs::File> {
     }
 }
 
-/// Held by the browser's host (`ponteproj --native-host`) for the length of
-/// each request, shared, in the main folder (the one with the pointer); taken
-/// without sharing by whoever switches the library in use.
+// ---------------------------------------------------------------------------
+// The lock on the use of the libraries of this computer (RF12, contract C7)
+//
+// Two kinds of holder, one file (`pedido-do-navegador.lock`, in the main
+// folder, the one that holds the pointer):
+// - the host of the browser (`ponteproj --native-host`) holds it SHARED for
+//   the whole of each request: from before it re-reads the pointer until the
+//   answer is written (see [`hold_browser_request`]);
+// - whoever changes which library is in use, or removes one, holds it
+//   EXCLUSIVE from the first check until the change is finished: the pointer
+//   written (`adopt`), or the folder moved to the Windows recycle bin (E3)
+//   (see [`ensure_nobody_else_uses`], which answers the guard).
+//
+// So no request of the browser reads the old pointer while a switch writes
+// the new one, and no switch starts with a request in flight. A lock that
+// cannot be taken for another reason than being held (a folder that cannot
+// be written) refuses the switch, and lets the request of the browser go on
+// as the versions without this lock did (a folder that cannot be written
+// cannot have its pointer written either).
+// ---------------------------------------------------------------------------
+
+/// Held by the host of the browser (`ponteproj --native-host`) for the length
+/// of each request, shared, in the main folder (the one with the pointer);
+/// taken without sharing by whoever switches the library in use.
 pub const BROWSER_LOCK: &str = "pedido-do-navegador.lock";
 
-/// E2 skeleton (tests first): the guard of the use of the libraries.
-#[derive(Debug)]
-pub struct LibraryUseGuard {
-    _browser: Option<std::fs::File>,
+/// How long a switch waits for a request of the browser in flight.
+pub const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a check that only asks "would a switch be allowed now" (it runs
+/// on the screen) waits for a request of the browser in flight.
+const CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long a request of the browser waits for a switch in progress.
+pub const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often a lock found taken is tried again while waiting.
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
+
+/// Why a lock was not taken.
+enum LockFailure {
+    /// Another process holds it, and still did when the wait ended.
+    Held,
+    /// The file could not be used (permissions, a folder that does not exist).
+    Unusable(std::io::Error),
 }
 
-/// E2 skeleton (tests first): the share of one request of the browser.
+/// Opens the lock file of `home` with the given sharing (0: nobody else may
+/// have it open; read and write: the other holders of the same kind may),
+/// trying again every [`LOCK_PAUSE`] for as long as it is held, up to `wait`.
+fn take_lock(
+    home: &Path,
+    share: u32,
+    wait: std::time::Duration,
+) -> std::result::Result<std::fs::File, LockFailure> {
+    let path = home.join(BROWSER_LOCK);
+    let started = std::time::Instant::now();
+    loop {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(share);
+        }
+        #[cfg(not(windows))]
+        let _ = share;
+        match options.open(&path) {
+            Ok(file) => return Ok(file),
+            // ERROR_SHARING_VIOLATION: open in another process in a way that
+            // excludes this opening.
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
+                if started.elapsed() >= wait {
+                    return Err(LockFailure::Held);
+                }
+                std::thread::sleep(LOCK_PAUSE);
+            }
+            Err(error) => return Err(LockFailure::Unusable(error)),
+        }
+    }
+}
+
+/// The right to switch or remove a library of this computer: nobody else
+/// uses any of them, and no request of the browser is in flight. Holds
+/// `pedido-do-navegador.lock` without sharing for as long as it lives, so
+/// the operation that asked for it keeps it until it is FINISHED (the
+/// pointer written; the folder moved to the recycle bin) and then drops it.
+/// Letting go before that reopens the window the lock exists to close.
+#[derive(Debug)]
+pub struct LibraryUseGuard {
+    _browser: std::fs::File,
+}
+
+/// The share of one request of the browser: held by the host from before it
+/// re-reads the pointer until the answer is written. Many hosts (one per tab
+/// of the browser) hold it together; a [`LibraryUseGuard`] excludes them all.
 #[derive(Debug)]
 pub struct BrowserRequestGuard {
     _file: Option<std::fs::File>,
 }
 
-/// How long a switch waits for a request of the browser in flight.
-pub const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-/// How long a request of the browser waits for a switch in progress.
-pub const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
+/// The host of the browser, at the start of a request: takes the lock shared
+/// (waiting up to [`REQUEST_WAIT`] for a switch in progress) and answers the
+/// guard to keep until the answer is written. The `Err` is the sentence to
+/// give the page, and nothing is to be done for the request.
 pub fn hold_browser_request(home: &Path) -> std::result::Result<BrowserRequestGuard, String> {
     hold_browser_request_within(home, REQUEST_WAIT)
 }
 
+/// [`hold_browser_request`] with the wait given.
 pub fn hold_browser_request_within(
-    _home: &Path,
-    _wait: std::time::Duration,
+    home: &Path,
+    wait: std::time::Duration,
 ) -> std::result::Result<BrowserRequestGuard, String> {
-    Ok(BrowserRequestGuard { _file: None })
+    match take_lock(home, FILE_SHARE_READ | FILE_SHARE_WRITE, wait) {
+        Ok(file) => Ok(BrowserRequestGuard { _file: Some(file) }),
+        Err(LockFailure::Held) => Err(
+            "O acervo deste computador está sendo trocado agora, e nada foi importado. Clique em Repetir em alguns segundos.".to_owned(),
+        ),
+        // See the heading: the request goes on, as before this lock.
+        Err(LockFailure::Unusable(_)) => Ok(BrowserRequestGuard { _file: None }),
+    }
 }
 
 /// The test hook between the last check and the write of the pointer.
@@ -1006,6 +1147,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Takes the lock on the use of the libraries of this computer (waiting up
+/// to [`SWITCH_WAIT`] for a request of the browser in flight), then refuses
+/// while another process of the Ponte uses one (see
+/// [`ensure_nobody_else_uses_within`]). KEEP the guard until the switch or the
+/// removal is finished; steps that move or remove a library (E3) and that
+/// check a restored one (E4) take it here.
 pub fn ensure_nobody_else_uses(
     home: &Path,
     target: &Path,
@@ -1016,16 +1163,29 @@ pub fn ensure_nobody_else_uses(
 
 /// Refuses while another process of the Ponte uses a library of this
 /// computer: another window (on any library of `home`, the main one or a
-/// restored one), or a main computer without window (`--serve`) on any of
-/// them. `own` is the folder of the window asking (its own lock is its own).
+/// restored one), a main computer without window (`--serve`) on any of
+/// them, or a request of the browser in flight. `own` is the folder of the
+/// window asking (its own lock is its own). The refusal lets go of the lock.
 pub fn ensure_nobody_else_uses_within(
     home: &Path,
     target: &Path,
     own: Option<&Path>,
-    _wait: std::time::Duration,
+    wait: std::time::Duration,
 ) -> Result<LibraryUseGuard> {
+    // The main folder exists: its pointer is what the lock protects.
+    let _ = std::fs::create_dir_all(home);
+    let browser = match take_lock(home, 0, wait) {
+        Ok(file) => file,
+        Err(LockFailure::Held) => bail!(
+            "O navegador está gravando no acervo agora; tente de novo em alguns segundos. Nada foi trocado."
+        ),
+        Err(LockFailure::Unusable(error)) => bail!(
+            "Não foi possível usar a trava do navegador em {} ({error}). Nada foi trocado.",
+            home.display()
+        ),
+    };
     check_nobody_else_uses(home, target, own)?;
-    Ok(LibraryUseGuard { _browser: None })
+    Ok(LibraryUseGuard { _browser: browser })
 }
 
 fn check_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
@@ -1063,20 +1223,35 @@ fn check_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Res
 /// "Usar este acervo neste computador": the pointer of `home` names `folder`
 /// (the main library or one of its recovery libraries). Nothing else changes.
 /// Refused while another process of the Ponte is using a library of this
-/// computer (see [`ensure_nobody_else_uses`]); `own` is the folder of the
-/// window asking.
+/// computer or a request of the browser is in flight (see
+/// [`ensure_nobody_else_uses`]); `own` is the folder of the window asking.
+/// The lock is held from the first check until the pointer is written.
 pub fn adopt(home: &Path, folder: &Path, own: Option<&Path>) -> Result<()> {
-    check_adoption(home, folder, own)?;
+    let guard = check_adoption_within(home, folder, own, SWITCH_WAIT)?;
     #[cfg(test)]
     if let Some(hook) = BEFORE_POINTER_WRITE.with(|h| h.borrow_mut().take()) {
         hook();
     }
-    paths::write_pointer(home, folder)
+    let written = paths::write_pointer(home, folder);
+    // Only now: a request of the browser that waited reads the new pointer.
+    drop(guard);
+    written
 }
 
-/// Whether [`adopt`] would be allowed now (nothing is written).
+/// Whether [`adopt`] would be allowed now (nothing is written, nothing is
+/// kept: it waits only a moment for a request of the browser, so it may be
+/// asked from the screen).
 pub fn check_adoption(home: &Path, folder: &Path, own: Option<&Path>) -> Result<()> {
-    check_nobody_else_uses(home, folder, own)?;
+    check_adoption_within(home, folder, own, CHECK_WAIT).map(drop)
+}
+
+fn check_adoption_within(
+    home: &Path,
+    folder: &Path,
+    own: Option<&Path>,
+    wait: std::time::Duration,
+) -> Result<LibraryUseGuard> {
+    let guard = ensure_nobody_else_uses_within(home, folder, own, wait)?;
     ensure!(
         paths::db_path_in(folder).is_file() && paths::ensure_openable(folder).is_ok(),
         "Não há acervo pronto em {}; nada foi trocado.",
@@ -1090,7 +1265,7 @@ pub fn check_adoption(home: &Path, folder: &Path, own: Option<&Path>) -> Result<
         "{} não é um acervo deste computador.",
         folder.display()
     );
-    Ok(())
+    Ok(guard)
 }
 
 /// Opens a window of the Ponte on the recovery library in `folder`, apart

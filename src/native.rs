@@ -756,16 +756,31 @@ pub fn serve_checked<R: Read, W: Write, F: FnMut(i64) -> bool>(
     )
 }
 
-/// E2 skeleton (tests first): [`serve_checked`] with the guard of each request.
+/// [`serve_checked`] with the lock of the use of the library (RF12): every
+/// request first calls `admit`, which answers what the host keeps until the
+/// answer is written (the share of `pedido-do-navegador.lock`, see
+/// [`crate::recovery::hold_browser_request`]) or the sentence that refuses the
+/// request with `library_unavailable` (a switch of library is in progress).
+/// `still_selected` is asked WITH the lock held, so a switch can never write
+/// the pointer between that look and the end of the request.
 pub fn serve_guarded<R: Read, W: Write, F: FnMut(i64) -> bool, G>(
     reader: &mut R,
     writer: &mut W,
     store: &mut Store,
     mut open_document: F,
-    _admit: impl FnMut() -> std::result::Result<G, String>,
+    mut admit: impl FnMut() -> std::result::Result<G, String>,
     mut still_selected: impl FnMut() -> Option<String>,
 ) -> Result<()> {
     while let Some(bytes) = read_frame(reader)? {
+        // Kept until the end of this turn: the answer is written before it
+        // is dropped.
+        let _request = match admit() {
+            Ok(held) => held,
+            Err(reason) => {
+                write_frame(writer, &error("library_unavailable", &reason))?;
+                continue;
+            }
+        };
         if let Some(reason) = still_selected() {
             write_frame(writer, &error("library_unavailable", &reason))?;
             continue;
@@ -807,6 +822,9 @@ pub fn run_host() -> Result<()> {
         return refuse_on_stdio("library_unavailable", &message);
     }
     let library = resolution.data_dir.clone();
+    // The main folder holds the pointer and the lock of the use of the library
+    // (none when `PONTEPROJ_DATA_DIR` decided: the pointer is not used then).
+    let home = resolution.home.clone();
     // A library that cannot be opened is reported to the page, in words.
     let mut store = match crate::paths::db_path().and_then(|path| Store::open(&path)) {
         Ok(store) => store,
@@ -819,7 +837,7 @@ pub fn run_host() -> Result<()> {
             )
         }
     };
-    serve_checked(
+    serve_guarded(
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
         &mut store,
@@ -840,6 +858,12 @@ pub fn run_host() -> Result<()> {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             command.spawn().is_ok()
+        },
+        // The share of the lock of the use of the library, from before the
+        // pointer is read again until the answer is written (RF12).
+        || match &home {
+            Some(home) => crate::recovery::hold_browser_request(home).map(Some),
+            None => Ok(None),
         },
         || stale_selection(&library, crate::paths::fresh_resolution()),
     )
