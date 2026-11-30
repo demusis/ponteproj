@@ -554,3 +554,92 @@ fn f34_uid_kinds_follow_their_uid_through_a_renumbering_exchange() {
         assert!(store.list_sync_conflicts().unwrap().is_empty());
     }
 }
+
+/// What the wire says of a kind addressed by uid: its changes name no row
+/// (the walk finds no site, so no proof and nothing to resolve by number)
+/// and its answers carry no number. A use of a resource names only the
+/// items it links to, which are sites of their own kinds. Guard: it holds on
+/// the draft too, and it pins the contract (the example's own number in a
+/// `SaveExample` is never read by the executor, so it is no site: a site
+/// there would make an older receiver refuse the change as damaged).
+#[test]
+fn f34_uid_kinds_never_travel_by_row() {
+    use crate::categories::Category;
+    use crate::idmap::IdKind;
+    use crate::idrefs::{reply_sites, sites};
+    use crate::intranet::{IntranetMutation as M, MutationReply};
+    use crate::projects::Project;
+    use crate::resources::{Resource, ResourceUse};
+    let uid = "a".repeat(32);
+    let example = Example {
+        id: 7,
+        uid: uid.clone(),
+        template_uid: uid.clone(),
+        ..Default::default()
+    };
+    let changes = [
+        M::SaveProject {
+            project: Project::default(),
+            expected_version: None,
+        },
+        M::DeleteProject {
+            uid: uid.clone(),
+            expected_version: None,
+        },
+        M::SaveCategory {
+            category: Category::default(),
+            expected_version: None,
+        },
+        M::DeleteCategory {
+            uid: uid.clone(),
+            expected_version: None,
+        },
+        M::SaveResource {
+            resource: Resource::default(),
+            expected_version: None,
+        },
+        M::DeleteResource {
+            uid: uid.clone(),
+            expected_version: None,
+        },
+        M::DeleteResourceUse {
+            uid: uid.clone(),
+            expected_version: None,
+        },
+        M::SaveResourceUse {
+            item: ResourceUse::default(),
+            expected_version: None,
+        },
+        M::SaveExample {
+            example: example.clone(),
+            expected_version: None,
+        },
+        M::DeleteExample { uid: uid.clone() },
+        M::DeleteTemplate { uid: uid.clone() },
+        M::DeleteBlock { uid },
+    ];
+    for change in &changes {
+        assert!(sites(change).is_empty(), "{change:?} names a row");
+        assert!(reply_sites(change, &MutationReply::Unit).is_empty());
+    }
+    // The answer to a saved example is its number there: a site of its own
+    // kind, translated through its proof (never given as it came).
+    assert_eq!(
+        reply_sites(&changes[8], &MutationReply::Id(9)),
+        vec![(IdKind::Example, 9)]
+    );
+    // A use names its links, and only them.
+    let linked = M::SaveResourceUse {
+        item: ResourceUse {
+            document_id: Some(1),
+            saiop_id: Some(2),
+            task_id: Some(3),
+            ..ResourceUse::default()
+        },
+        expected_version: None,
+    };
+    assert_eq!(
+        sites(&linked),
+        vec![(IdKind::Document, 1), (IdKind::Saiop, 2), (IdKind::Task, 3)]
+    );
+}

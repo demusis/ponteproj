@@ -20,7 +20,8 @@
 //! - what a replay in this very exchange made of it (the slots `created` of
 //!   the replayed change: an import's triage task and atendimento, a new
 //!   record, task or atendimento);
-//! - a task, by its identity (F3.2);
+//! - a task or an atendimento, by its identity (F3.2, F3.4): the same
+//!   identity is the same item on every device, whatever its number;
 //! - in the same numbering only (a copy whose changes the result all has,
 //!   or this library while it numbers that kind as the copies do): an
 //!   atendimento by number and creation time, a task without uid (from a
@@ -153,7 +154,11 @@ fn task_keys(item: &mut Item, title: &str, action: &str, requests: &[String]) {
 /// the same numbering.
 fn attendance_keys(item: &mut Item, created_at: &str) {
     let key = format!("atendimento#{}|{}", item.id, created_at.trim());
-    if created_at.trim().is_empty() {
+    // This library, once it numbers the atendimentos on its own (F3.4), has
+    // numbers the result does not share: its atendimento is found by its
+    // identity, never by a number and a moment (`dropped` leaves a key of
+    // the same numbering aside for it).
+    if created_at.trim().is_empty() || (item.here && crate::mapper::addressed("saiop")) {
         item.frame_keys.push(key);
     } else {
         item.keys.push(key);
