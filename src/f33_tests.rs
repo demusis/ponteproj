@@ -38,7 +38,7 @@ fn an_attachment_held_across_sync_still_names_the_same_bytes() {
     }
 }
 
-fn import_pdf(store: &mut Store, marker: &str) -> (i64, i64, Vec<u8>) {
+pub(crate) fn import_pdf(store: &mut Store, marker: &str) -> (i64, i64, Vec<u8>) {
     let mut capture = sample_capture();
     capture.request_id = uuid::Uuid::new_v4().to_string();
     capture.text.push_str(marker);
@@ -63,7 +63,7 @@ fn import_pdf(store: &mut Store, marker: &str) -> (i64, i64, Vec<u8>) {
     (file, receipt.capture_id, bytes)
 }
 
-fn ocr(text: &str) -> PageText {
+pub(crate) fn ocr(text: &str) -> PageText {
     PageText {
         text: text.into(),
         language: "pt-BR".into(),
