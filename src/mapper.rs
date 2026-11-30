@@ -5,7 +5,8 @@
 //! the same for every F3 build (copy numbers plus proofs), and only the
 //! mapper reads the list (v2 §2.4). A family enters it once every place
 //! that names its items is rewritten ([`visit_references`]): the records
-//! (F3.1a), tasks (F3.2), and files and attachments (F3.3).
+//! (F3.1a), tasks (F3.2), files and attachments (F3.3), and the attendance,
+//! batch and example rows (F3.4).
 
 use crate::idents::{IdentRow, KINDS};
 use crate::intranet::CabinetSnapshot;
@@ -13,8 +14,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap};
 
-/// The ident kinds the mapper maps on this device: the records (F3.1a) and
-/// tasks (F3.2), and files and attachments (F3.3).
+/// The ident kinds whose rows are assigned local numbers during adoption.
 pub(crate) const ADDRESSED: &[&str] = &[
     "document",
     "capture",
@@ -25,6 +25,9 @@ pub(crate) const ADDRESSED: &[&str] = &[
     "task",
     "file",
     "attachment",
+    "saiop",
+    "saiop_batch",
+    "example",
 ];
 
 /// Whether `kind` (an ident kind) is mapped on this device.

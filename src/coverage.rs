@@ -98,11 +98,12 @@ fn with_idents(items: &mut [Item], here: bool, ident_of: impl Fn(&str, i64) -> O
         if item.id > 0 {
             item.ident = ident_of(item.kind, item.id);
         }
-        // A task is found by its identity whatever the numbering (F3.2):
-        // the same identity is the same task on every device.
-        if item.kind == "task" {
+        // A task or an atendimento is found by its identity whatever the
+        // numbering (F3.2, F3.4): the same identity is the same item on every
+        // device.
+        if matches!(item.kind, "task" | "saiop") {
             if let Some(ident) = &item.ident {
-                item.keys.push(format!("identidade-tarefa:{ident}"));
+                item.keys.push(format!("identidade:{}:{ident}", item.kind));
             }
         }
         item.parent_ident = match &item.parent {
