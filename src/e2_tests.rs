@@ -483,6 +483,114 @@ fn e2_copy_with_renumber_notice_is_good() {
         .expect("a notice of renumbering is not a damaged value");
 }
 
+/// What the program's own reader of a column skips (a value of another
+/// shape) cannot refuse a copy: the check accepts what the reader accepts.
+fn assert_good_copy_after(db: &Path, local: &Path, change: impl FnOnce(&Connection)) {
+    let copy = copy_of(db, local);
+    let conn = recovery::open_raw(&copy).unwrap();
+    change(&conn);
+    recovery::verify_sealed_strict(&conn)
+        .unwrap()
+        .expect("a row the program's reader skips is not a damaged copy");
+}
+
+#[test]
+fn e2_notice_of_another_shape_is_still_a_good_copy() {
+    let local = tempfile::tempdir().unwrap();
+    let (_, db) = main_library(local.path());
+    Store::open(&db).unwrap().ensure_renumber_notices().unwrap();
+    assert_good_copy_after(&db, local.path(), |conn| {
+        conn.execute(
+            "INSERT INTO renumber_notices(dedup,dismissed,payload) VALUES(?1,0,?2)",
+            rusqlite::params![
+                Sha256::digest(b"aviso-estranho").to_vec(),
+                sealed(b"[1,2,3]")
+            ],
+        )
+        .unwrap();
+        // The reader skips it and opens the rest.
+        let store_rows: i64 = conn
+            .query_row("SELECT count(*) FROM renumber_notices", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(store_rows, 1);
+    });
+}
+
+#[test]
+fn e2_conference_of_another_shape_is_still_a_good_copy() {
+    let local = tempfile::tempdir().unwrap();
+    let (_, db) = main_library(local.path());
+    let mut store = Store::open(&db).unwrap();
+    store.ensure_draft_conferences().unwrap();
+    drop(store);
+    assert_good_copy_after(&db, local.path(), |conn| {
+        conn.execute(
+            "INSERT INTO draft_conferences(text_sha256,document_identity,payload,at) VALUES('a','b',?1,'2026-11-22T10:00:00Z')",
+            [sealed(b"{\"forma\":\"de outra versao\"}")],
+        )
+        .unwrap();
+    });
+}
+
+/// A task in the trash that does not decode is skipped by the program (a
+/// warning); one outside the trash is an error there, and stays one here.
+#[test]
+fn e2_trashed_task_of_another_shape_is_a_good_copy_but_a_live_one_is_not() {
+    let local = tempfile::tempdir().unwrap();
+    let (_, db) = main_library(local.path());
+    let mut store = Store::open(&db).unwrap();
+    let doc = document_id(&store.conn);
+    let mut task = crate::tasks::Task::new(doc);
+    task.title = "Responder".into();
+    store.save_task(&task).unwrap();
+    let id: i64 = store
+        .conn
+        .query_row("SELECT id FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    drop(store);
+    let trashed = copy_of(&db, local.path());
+    let conn = recovery::open_raw(&trashed).unwrap();
+    conn.execute(
+        "UPDATE tasks SET payload=?1 WHERE id=?2",
+        rusqlite::params![sealed(b"[1,2]"), id],
+    )
+    .unwrap();
+    assert!(
+        recovery::verify_sealed_strict(&conn).unwrap().is_err(),
+        "outside the trash the program fails on it"
+    );
+    conn.execute(
+        "INSERT INTO trash(kind,item_id,document_id,deleted_at) VALUES('task',?1,?2,'2026-11-22T10:00:00Z')",
+        rusqlite::params![id, doc],
+    )
+    .unwrap();
+    recovery::verify_sealed_strict(&conn)
+        .unwrap()
+        .expect("in the trash the program skips it");
+}
+
+/// A2/A3: the person reads the name of the table as they know it, and the
+/// reason of the refusal.
+#[test]
+fn e2_format_refusal_names_the_table_and_gives_the_reason() {
+    let local = tempfile::tempdir().unwrap();
+    let (home, db) = main_library(local.path());
+    let copy = copy_of(&db, local.path());
+    recovery::open_raw(&copy)
+        .unwrap()
+        .execute("UPDATE captures SET payload=?1", [sealed(b"[1,2,3]")])
+        .unwrap();
+    let error = restore_error(local.path(), &home, &copy);
+    assert!(error.contains("o conteúdo dos documentos"), "{error}");
+    assert!(error.contains("Detalhe técnico"), "{error}");
+    let conn = recovery::open_raw(&copy).unwrap();
+    let problem = recovery::verify_sealed_strict(&conn)
+        .unwrap()
+        .expect_err("not a capture");
+    let reason = problem.format.clone().expect("the reason");
+    assert!(error.contains(&reason), "{error}");
+}
+
 /// A digest of the wrong size is a damaged value.
 #[test]
 fn e2_digest_of_the_wrong_size_is_not_good() {
@@ -577,6 +685,17 @@ fn e2_every_blob_column_has_a_content_type() {
     let mut store = Store::open(&db).unwrap();
     // The tables that are made when their feature is first used.
     store.ensure_renumber_notices().unwrap();
+    // The receipts of the command line, so a BLOB column added to them is
+    // seen (only the desktop has them).
+    #[cfg(feature = "desktop")]
+    store
+        .conn
+        .execute_batch(&format!(
+            "{};{}",
+            crate::plan_import::PLAN_TABLE,
+            crate::plan_revision::REVISION_TABLE
+        ))
+        .unwrap();
     let mut found: Vec<(String, String)> = Vec::new();
     let tables: Vec<String> = store
         .conn
@@ -617,12 +736,9 @@ fn e2_every_blob_column_has_a_content_type() {
         missing.is_empty(),
         "colunas BLOB sem tipo de conteúdo em recovery::CONTENT_TYPES: {missing:?}"
     );
-    // A column of the registry that exists nowhere is a typo (the tables
-    // that only exist once their feature ran are listed here).
-    const WHEN_USED: &[&str] = &["plan_import_log", "plan_revision_log"];
+    // A column of the registry that exists nowhere is a typo.
     let unknown: Vec<String> = recovery::CONTENT_TYPES
         .iter()
-        .filter(|e| !WHEN_USED.contains(&e.table))
         .filter(|e| !found.iter().any(|(t, c)| t == e.table && c == e.column))
         .map(|e| format!("{}.{}", e.table, e.column))
         .collect();
@@ -630,4 +746,63 @@ fn e2_every_blob_column_has_a_content_type() {
         unknown.is_empty(),
         "tipos de conteúdo de colunas que não existem: {unknown:?}"
     );
+}
+
+/// A4: the host takes the lock BEFORE it reads the pointer and opens the
+/// library; while a switch holds it, the reader does not even run.
+#[cfg(windows)]
+#[test]
+fn e2_host_reads_the_pointer_only_after_taking_the_lock() {
+    let local = tempfile::tempdir().unwrap();
+    let (home, _) = main_library(local.path());
+    let switching = hold(&home, "pedido-do-navegador.lock");
+    let mut ran = false;
+    let refused =
+        crate::native::read_under_request_lock(Some(&home), Duration::from_millis(300), || {
+            ran = true
+        });
+    assert!(refused.is_err());
+    assert!(!ran, "the pointer was read without the lock");
+    drop(switching);
+    let mut guard_held_while_reading = false;
+    let (guard, ()) =
+        crate::native::read_under_request_lock(Some(&home), Duration::from_secs(5), || {
+            // A switch cannot take the lock while the host reads.
+            guard_held_while_reading = recovery::ensure_nobody_else_uses_within(
+                &home,
+                &home,
+                None,
+                Duration::from_millis(200),
+            )
+            .is_err();
+        })
+        .unwrap();
+    assert!(guard.is_some());
+    assert!(guard_held_while_reading);
+}
+
+/// A7: the refusals name the operation.
+#[cfg(windows)]
+#[test]
+fn e2_refusals_name_the_operation() {
+    let local = tempfile::tempdir().unwrap();
+    let (home, _) = main_library(local.path());
+    let _window = hold(&home, "janela.lock");
+    let error = recovery::ensure_nobody_else_uses_for(
+        recovery::LibraryOperation::Delete,
+        &home,
+        &home,
+        None,
+        Duration::from_millis(300),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("para apagar o acervo"), "{error}");
+    assert!(error.contains("Nada foi apagado."), "{error}");
+    let error =
+        recovery::ensure_nobody_else_uses_within(&home, &home, None, Duration::from_millis(300))
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("para trocar de acervo"), "{error}");
+    assert!(error.contains("Nada foi trocado."), "{error}");
 }

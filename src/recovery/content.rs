@@ -6,6 +6,10 @@
 //!
 //! - [`ContentType::Json`]: sealed JSON that decodes into the Rust type the
 //!   program writes there (a type with variants is its own enum);
+//! - [`ContentType::Lenient`] and [`ContentType::JsonUnlessTrashed`]: the
+//!   columns the program itself reads with tolerance. The check accepts
+//!   exactly what the reader accepts, no more and no less: a copy is never
+//!   refused for content the program would open and use;
 //! - [`ContentType::Text`]: sealed text (the library settings);
 //! - [`ContentType::Bytes`]: sealed free bytes, the file of an attachment or
 //!   of a PDF. They are NOT JSON. When the metadata of the row says the
@@ -42,6 +46,14 @@ pub struct BytesProof {
 pub enum ContentType {
     /// Sealed JSON of a Rust type.
     Json(JsonCheck),
+    /// Sealed JSON of a Rust type, in a table whose own readers SKIP a row
+    /// that does not decode into it (they keep working on the rest): the
+    /// copy is only held to the seal, as the program is.
+    Lenient,
+    /// Sealed JSON of a Rust type that the program skips only while the row
+    /// is in the Recycle Bin (a warning); outside it, it is an error there
+    /// and here.
+    JsonUnlessTrashed(JsonCheck),
     /// Sealed UTF-8 text.
     Text,
     /// Sealed free bytes, proved by the metadata of the row when there is one.
@@ -136,7 +148,7 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
     entry(
         "tasks",
         "payload",
-        ContentType::Json(json::<crate::tasks::Task>),
+        ContentType::JsonUnlessTrashed(json::<crate::tasks::Task>),
     ),
     entry(
         "files",
@@ -275,11 +287,7 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
         "payload",
         ContentType::Json(json::<crate::ai::AiConfig>),
     ),
-    entry(
-        "draft_conferences",
-        "payload",
-        ContentType::Json(json::<crate::ai::DraftConference>),
-    ),
+    entry("draft_conferences", "payload", ContentType::Lenient),
     entry(
         "mail_accounts",
         "payload",
@@ -317,11 +325,7 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
         ContentType::Json(json::<Vec<crate::idmap::CreatedId>>),
     ),
     entry("renumber_notices", "dedup", ContentType::Digest(SHA256)),
-    entry(
-        "renumber_notices",
-        "payload",
-        ContentType::Json(json::<crate::renumber::RenumberNotice>),
-    ),
+    entry("renumber_notices", "payload", ContentType::Lenient),
     // The receipts of the command line (tables made when first used). The
     // command line is the desktop's: the phone's library never has them.
     #[cfg(feature = "desktop")]
@@ -397,10 +401,13 @@ pub fn judge(
     match entry.map(|entry| entry.kind) {
         // Not registered: the seal is all that can be said.
         None => Verdict::Good,
-        Some(ContentType::Json(check)) => match check(&plain) {
-            Ok(()) => Verdict::Good,
-            Err(reason) => wrong(reason),
-        },
+        Some(ContentType::Lenient) => Verdict::Good,
+        Some(ContentType::Json(check) | ContentType::JsonUnlessTrashed(check)) => {
+            match check(&plain) {
+                Ok(()) => Verdict::Good,
+                Err(reason) => wrong(reason),
+            }
+        }
         Some(ContentType::Text) => match std::str::from_utf8(&plain) {
             Ok(_) => Verdict::Good,
             Err(error) => wrong(format!("o texto não é UTF-8: {error}")),

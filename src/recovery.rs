@@ -514,6 +514,23 @@ fn table_label(table: &str) -> &'static str {
         "analyses" => "as análises",
         "tasks" => "as tarefas",
         "trash" => "a lixeira",
+        "documents" => "os documentos",
+        "page_text" => "o texto dos PDFs",
+        "work_context" => "o contexto de trabalho",
+        "document_links" => "os vínculos entre documentos",
+        "saiop_batches" | "saiop_attendances" | "saiop_auto_failures" => "os atendimentos",
+        "categories" => "as categorias",
+        "library_settings" => "os ajustes do acervo",
+        "personal_templates" => "os modelos pessoais",
+        "draft_conferences" => "as conferências das minutas",
+        "offline_outbox"
+        | "offline_conflicts"
+        | "offline_frame_journal"
+        | "mutation_receipts"
+        | "item_versions"
+        | "team_events" => "o registro da sincronização",
+        "renumber_notices" => "os avisos de renumeração",
+        "plan_import_log" | "plan_revision_log" => "os recibos da linha de comando",
         "mail_accounts" => "as contas de e-mail",
         "intranet_config" => "a configuração de sincronização",
         "ai_config" => "a configuração da IA",
@@ -609,8 +626,10 @@ impl std::fmt::Display for SealProblem {
         if self.format.is_some() {
             return write!(
                 f,
-                "o item da tabela {} (registro nº {}) não está no formato esperado",
-                self.table, self.rowid
+                "o item da tabela {} (registro nº {}), que guarda {}, não está no formato esperado",
+                self.table,
+                self.rowid,
+                table_label(&self.table)
             );
         }
         write!(
@@ -626,9 +645,9 @@ impl std::fmt::Display for SealProblem {
 /// The refusal of a copy with a value that does not open here, or that opens
 /// and is not what its column holds.
 pub fn foreign_message(problem: &SealProblem) -> String {
-    if problem.format.is_some() {
+    if let Some(reason) = &problem.format {
         return format!(
-            "A cópia abre com a sua conta, mas {problem}; ela não conta como cópia boa. Nada foi criado."
+            "A cópia abre com a sua conta, mas {problem}; ela não conta como cópia boa. Detalhe técnico: {reason}. Nada foi criado."
         );
     }
     format!(
@@ -694,13 +713,25 @@ pub fn verify_sealed_strict(conn: &Connection) -> Result<std::result::Result<usi
                             format: None,
                         }))
                     }
+                    Verdict::WrongContent(_)
+                        if matches!(
+                            entry.map(|e| e.kind),
+                            Some(ContentType::JsonUnlessTrashed(_))
+                        ) && crate::tasks::task_is_trashed(conn, rowid).unwrap_or(false) =>
+                    {
+                        // The program skips it too (a warning).
+                        opened += 1;
+                    }
                     Verdict::WrongContent(reason) => {
+                        eprintln!(
+                            "Aviso: valor fora do formato esperado na tabela {table}, registro {rowid}: {reason}"
+                        );
                         return Ok(Err(SealProblem {
                             table,
                             rowid,
                             opened,
                             format: Some(reason),
-                        }))
+                        }));
                     }
                 }
             }
@@ -1145,6 +1176,10 @@ enum LockFailure {
     Unusable(std::io::Error),
 }
 
+/// Outside Windows the sharing mode is ignored: the two guards never exclude
+/// each other there (nothing on the phone takes them today; whoever brings
+/// the switch of library to it needs another way to exclude).
+///
 /// Opens the lock file of `home` with the given sharing (0: nobody else may
 /// have it open; read and write: the other holders of the same kind may),
 /// trying again every [`LOCK_PAUSE`] for as long as it is held, up to `wait`.
@@ -1186,6 +1221,7 @@ fn take_lock(
 /// the operation that asked for it keeps it until it is FINISHED (the
 /// pointer written; the folder moved to the recycle bin) and then drops it.
 /// Letting go before that reopens the window the lock exists to close.
+#[must_use = "a guarda solta a trava ao ser descartada: guarde-a até a operação terminar"]
 #[derive(Debug)]
 pub struct LibraryUseGuard {
     _browser: std::fs::File,
@@ -1194,6 +1230,7 @@ pub struct LibraryUseGuard {
 /// The share of one request of the browser: held by the host from before it
 /// re-reads the pointer until the answer is written. Many hosts (one per tab
 /// of the browser) hold it together; a [`LibraryUseGuard`] excludes them all.
+#[must_use = "a guarda solta a trava ao ser descartada: guarde-a até a resposta ser escrita"]
 #[derive(Debug)]
 pub struct BrowserRequestGuard {
     _file: Option<std::fs::File>,
@@ -1212,13 +1249,42 @@ pub fn hold_browser_request_within(
     home: &Path,
     wait: std::time::Duration,
 ) -> std::result::Result<BrowserRequestGuard, String> {
-    match take_lock(home, FILE_SHARE_READ | FILE_SHARE_WRITE, wait) {
+    let taken = retry_unusable(UNUSABLE_TRIES, UNUSABLE_PAUSE, || {
+        take_lock(home, FILE_SHARE_READ | FILE_SHARE_WRITE, wait)
+    });
+    match taken {
         Ok(file) => Ok(BrowserRequestGuard { _file: Some(file) }),
         Err(LockFailure::Held) => Err(
             "O acervo deste computador está sendo trocado agora, e nada foi importado. Clique em Repetir em alguns segundos.".to_owned(),
         ),
         // See the heading: the request goes on, as before this lock.
         Err(LockFailure::Unusable(_)) => Ok(BrowserRequestGuard { _file: None }),
+    }
+}
+
+/// How many times an error that is not "held by another" (a momentary
+/// "access denied", an antivirus with the file open) is tried again before
+/// the host goes on without the lock, and the pause between them.
+const UNUSABLE_TRIES: u32 = 8;
+const UNUSABLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs `take` again while it fails with a cause that may pass
+/// (`Unusable`), up to `tries` times with `pause` between them. `Held`
+/// is not retried here: [`take_lock`] already waits for it.
+fn retry_unusable<T>(
+    tries: u32,
+    pause: std::time::Duration,
+    mut take: impl FnMut() -> std::result::Result<T, LockFailure>,
+) -> std::result::Result<T, LockFailure> {
+    let mut attempt = 1;
+    loop {
+        match take() {
+            Err(LockFailure::Unusable(_)) if attempt < tries => {
+                attempt += 1;
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
     }
 }
 
@@ -1256,23 +1322,68 @@ pub fn ensure_nobody_else_uses_within(
     own: Option<&Path>,
     wait: std::time::Duration,
 ) -> Result<LibraryUseGuard> {
+    ensure_nobody_else_uses_for(LibraryOperation::Switch, home, target, own, wait)
+}
+
+/// What the person is about to do with a library, for the words of the
+/// refusals (the lock is the same for all of them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryOperation {
+    /// "Usar este acervo neste computador".
+    Switch,
+    /// Delete an old library.
+    Delete,
+}
+
+impl LibraryOperation {
+    fn infinitive(self) -> &'static str {
+        match self {
+            Self::Switch => "trocar de acervo",
+            Self::Delete => "apagar o acervo",
+        }
+    }
+
+    fn nothing_done(self) -> &'static str {
+        match self {
+            Self::Switch => "Nada foi trocado.",
+            Self::Delete => "Nada foi apagado.",
+        }
+    }
+}
+
+/// [`ensure_nobody_else_uses_within`] for the operation given: only the
+/// words of the refusals change.
+pub fn ensure_nobody_else_uses_for(
+    operation: LibraryOperation,
+    home: &Path,
+    target: &Path,
+    own: Option<&Path>,
+    wait: std::time::Duration,
+) -> Result<LibraryUseGuard> {
     // The main folder exists: its pointer is what the lock protects.
     let _ = std::fs::create_dir_all(home);
     let browser = match take_lock(home, 0, wait) {
         Ok(file) => file,
         Err(LockFailure::Held) => bail!(
-            "O navegador está gravando no acervo agora; tente de novo em alguns segundos. Nada foi trocado."
+            "O navegador está gravando no acervo agora; tente de novo em alguns segundos. {}",
+            operation.nothing_done()
         ),
         Err(LockFailure::Unusable(error)) => bail!(
-            "Não foi possível usar a trava do navegador em {} ({error}). Nada foi trocado.",
-            home.display()
+            "Não foi possível usar a trava de uso do acervo em {} ({error}). {}",
+            home.display(),
+            operation.nothing_done()
         ),
     };
-    check_nobody_else_uses(home, target, own)?;
+    check_nobody_else_uses(operation, home, target, own)?;
     Ok(LibraryUseGuard { _browser: browser })
 }
 
-fn check_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
+fn check_nobody_else_uses(
+    operation: LibraryOperation,
+    home: &Path,
+    target: &Path,
+    own: Option<&Path>,
+) -> Result<()> {
     let mut folders: Vec<PathBuf> = libraries(home).into_iter().map(|l| l.folder).collect();
     for extra in [Some(target), own].into_iter().flatten() {
         if !folders.iter().any(|f| paths::same_folder(f, extra)) {
@@ -1283,21 +1394,27 @@ fn check_nobody_else_uses(home: &Path, target: &Path, own: Option<&Path>) -> Res
         let mine = own.is_some_and(|own| paths::same_folder(own, folder));
         if !mine && held_by_another(folder, WINDOW_LOCK) {
             bail!(
-                "Feche a outra janela do Ponte para trocar de acervo (ela está aberta no acervo em {}). Nada foi trocado.",
-                folder.display()
+                "Feche a outra janela do Ponte para {} (ela está aberta no acervo em {}). {}",
+                operation.infinitive(),
+                folder.display(),
+                operation.nothing_done()
             );
         }
         // A window that runs without `janela.lock`, or `ponteproj --sync`.
         if !mine && held_by_another(folder, PRESENCE_LOCK) {
             bail!(
-                "Feche a outra janela do Ponte, ou espere terminar a sincronização por linha de comando (ponteproj --sync), para trocar de acervo (ela usa o acervo em {}). Nada foi trocado.",
-                folder.display()
+                "Feche a outra janela do Ponte, ou espere terminar a sincronização por linha de comando (ponteproj --sync), para {} (ela usa o acervo em {}). {}",
+                operation.infinitive(),
+                folder.display(),
+                operation.nothing_done()
             );
         }
         if held_by_another(folder, SERVER_LOCK) {
             bail!(
-                "Feche o Ponte que está servindo como computador principal sem janela (ponteproj --serve, no acervo em {}) para trocar de acervo. Nada foi trocado.",
-                folder.display()
+                "Feche o Ponte que está servindo como computador principal sem janela (ponteproj --serve, no acervo em {}) para {}. {}",
+                folder.display(),
+                operation.infinitive(),
+                operation.nothing_done()
             );
         }
     }
@@ -2863,5 +2980,37 @@ mod tests {
             "SEFAZ-PRO-2026/00007"
         );
         server.stop();
+    }
+}
+
+#[cfg(test)]
+mod lock_retry_tests {
+    use super::*;
+
+    /// A6: a momentary failure to open the lock file is tried again.
+    #[test]
+    fn a_passing_error_is_tried_again_and_a_lasting_one_gives_up() {
+        let mut calls = 0;
+        let got = retry_unusable(5, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            if calls < 3 {
+                Err(LockFailure::Unusable(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert!(matches!(got, Ok(3)));
+        let mut calls = 0;
+        let got: std::result::Result<(), _> =
+            retry_unusable(4, std::time::Duration::from_millis(1), || {
+                calls += 1;
+                Err(LockFailure::Unusable(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            });
+        assert!(matches!(got, Err(LockFailure::Unusable(_))));
+        assert_eq!(calls, 4);
     }
 }

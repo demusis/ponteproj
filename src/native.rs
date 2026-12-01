@@ -804,10 +804,37 @@ pub fn refusal_for(resolution: &crate::paths::Resolution) -> Option<String> {
     })
 }
 
+/// Takes the share of the lock of the use of the libraries of `home` (none
+/// when there is no main folder) BEFORE `read` runs, and answers the guard
+/// with what `read` found: a switch of library that ends in between cannot
+/// leave the host with a library it read from the old pointer. The `Err` is
+/// the sentence to give the page.
+pub fn read_under_request_lock<T>(
+    home: Option<&std::path::Path>,
+    wait: std::time::Duration,
+    read: impl FnOnce() -> T,
+) -> std::result::Result<(Option<crate::recovery::BrowserRequestGuard>, T), String> {
+    let guard = match home {
+        Some(home) => Some(crate::recovery::hold_browser_request_within(home, wait)?),
+        None => None,
+    };
+    Ok((guard, read()))
+}
+
 pub fn run_host() -> Result<()> {
+    // The lock first, then the pointer and the library: the host never
+    // opens a library that a switch is about to leave behind.
+    let (first_request, resolution) = match read_under_request_lock(
+        crate::paths::main_folder().as_deref(),
+        crate::recovery::REQUEST_WAIT,
+        crate::paths::resolution,
+    ) {
+        Ok(found) => found,
+        Err(message) => return refuse_on_stdio("library_unavailable", &message),
+    };
     // Unattended: the library in use or nothing. A selection that cannot be
     // followed is told to the page instead of falling back to another library.
-    let resolution = match crate::paths::resolution() {
+    let resolution = match resolution {
         Ok(resolution) => resolution,
         Err(error) => {
             return refuse_on_stdio(
@@ -861,9 +888,16 @@ pub fn run_host() -> Result<()> {
         },
         // The share of the lock of the use of the library, from before the
         // pointer is read again until the answer is written (RF12).
-        || match &home {
-            Some(home) => crate::recovery::hold_browser_request(home).map(Some),
-            None => Ok(None),
+        // The first request keeps the share taken before the pointer was read.
+        {
+            let mut first = first_request;
+            move || match first.take() {
+                Some(held) => Ok(Some(held)),
+                None => match &home {
+                    Some(home) => crate::recovery::hold_browser_request(home).map(Some),
+                    None => Ok(None),
+                },
+            }
         },
         || stale_selection(&library, crate::paths::fresh_resolution()),
     )

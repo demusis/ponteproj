@@ -1202,7 +1202,7 @@ pub struct RevisionResult {
 // The receipt
 // ---------------------------------------------------------------------------
 
-const REVISION_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_revision_log(
+pub(crate) const REVISION_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_revision_log(
                 request_id TEXT PRIMARY KEY,
                 digest TEXT NOT NULL,
                 finished INTEGER NOT NULL DEFAULT 0,
