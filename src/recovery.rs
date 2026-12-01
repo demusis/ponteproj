@@ -763,11 +763,24 @@ pub(crate) fn finish_recovery_library(
     source: Source<'_>,
     now: NaiveDateTime,
 ) -> Result<Marker> {
+    finish_recovery_library_with(folder, db, place, source, now, &|_| {})
+}
+
+/// [`finish_recovery_library`] telling the steps that are its own.
+pub(crate) fn finish_recovery_library_with(
+    folder: &Path,
+    db: &Path,
+    place: &Place,
+    source: Source<'_>,
+    now: NaiveDateTime,
+    progress: &dyn Fn(AssemblyStep),
+) -> Result<Marker> {
     #[cfg(test)]
     if KILL_BEFORE_DETACH.with(|k| k.get()) {
         KILLED.with(|k| k.set(true));
         bail!("montagem interrompida (teste)");
     }
+    progress(AssemblyStep::Detaching);
     let (member, cleared) = {
         let conn = open_raw(db)?;
         verify_sealed(&conn)?;
@@ -778,6 +791,7 @@ pub(crate) fn finish_recovery_library(
             .context("Não foi possível concluir o desligamento da sincronização.")?;
         (member, cleared)
     };
+    progress(AssemblyStep::Checking);
     let documents = {
         let mut store = Store::open(db)
             .context("O acervo de recuperação não pôde ser aberto depois de montado.")?;
@@ -907,8 +921,9 @@ pub fn restore_local_copy_with(
     source: &Path,
     place: &Place,
     now: NaiveDateTime,
-    _progress: &dyn Fn(AssemblyStep),
+    progress: &dyn Fn(AssemblyStep),
 ) -> Result<Built> {
+    progress(AssemblyStep::Reading);
     match sniff(source)? {
         FileKind::Database => {}
         FileKind::Portable => bail!(PORTABLE_HINT),
@@ -928,11 +943,13 @@ pub fn restore_local_copy_with(
     build_in_new_folder(place, now, |folder| {
         let db = paths::db_path_in(folder);
         let partial = folder.join("acervo-em-montagem.sqlite3");
+        progress(AssemblyStep::Copying);
         crate::upgrade_backup::copy_from(&reader, &partial)?;
+        progress(AssemblyStep::Verifying);
         crate::upgrade_backup::verify(&partial)?;
         crate::atomic_file::move_no_replace(&partial, &db)
             .context("Não foi possível dar o nome final ao acervo de recuperação.")?;
-        finish_recovery_library(
+        let marker = finish_recovery_library_with(
             folder,
             &db,
             place,
@@ -943,7 +960,11 @@ pub fn restore_local_copy_with(
                 esquema: schema,
             },
             now,
-        )
+            progress,
+        )?;
+        // The folder gets its recovery name right after this.
+        progress(AssemblyStep::Publishing);
+        Ok(marker)
     })
 }
 
@@ -1325,8 +1346,37 @@ pub const NO_RECYCLE_BIN: &str =
 /// What the person is told when the library went to the recycle bin.
 pub const LIBRARY_RECYCLED: &str = "O acervo foi para a Lixeira do Windows; de lá você pode recuperá-lo enquanto ela não for esvaziada.";
 
-/// Why `target` may not be deleted by the person, or `Ok`.
-pub fn deletable(_home: &Path, _target: &Path, _own: Option<&Path>) -> Result<()> {
+/// Why `target` may not be deleted by the person, or `Ok`. Only a recovery
+/// library of this computer that is not in use and not open in the window
+/// asking can go: never the main library (the folder that holds the pointer,
+/// the locks and the safety copies), never the one in use.
+pub fn deletable(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
+    let found = libraries(home)
+        .into_iter()
+        .find(|l| paths::same_folder(&l.folder, target));
+    let Some(library) = found else {
+        bail!(
+            "{} não é um acervo deste computador. Nada foi apagado.",
+            target.display()
+        );
+    };
+    ensure!(
+        !own.is_some_and(|own| paths::same_folder(own, target)),
+        "Este acervo está aberto nesta janela; não dá para apagá-lo daqui. Nada foi apagado."
+    );
+    ensure!(
+        !library.main,
+        "O acervo principal não pode ser apagado por aqui: nele ficam a escolha do acervo em uso e as cópias de segurança. Nada foi apagado."
+    );
+    ensure!(
+        !library.in_use,
+        "Este acervo é o que está em uso neste computador; escolha outro acervo antes de apagá-lo. Nada foi apagado."
+    );
+    ensure!(
+        library.marker.is_some(),
+        "{} não é um acervo de recuperação deste computador. Nada foi apagado.",
+        target.display()
+    );
     Ok(())
 }
 
@@ -1341,15 +1391,51 @@ pub fn delete_library(
     delete_library_within(home, target, own, recycler, SWITCH_WAIT)
 }
 
-/// [`delete_library`] with the wait for a request of the browser given.
+fn refusal_of_recycle(error: crate::recycle::RecycleError) -> anyhow::Error {
+    match error {
+        crate::recycle::RecycleError::NoBin => anyhow::anyhow!(NO_RECYCLE_BIN),
+        crate::recycle::RecycleError::Failed(reason) => anyhow::anyhow!(
+            "O acervo não foi movido para a Lixeira do Windows ({reason}). Nada foi apagado."
+        ),
+    }
+}
+
+/// [`delete_library`] with the wait for a request of the browser given. The
+/// folder goes to the Windows recycle bin, never deleted for good: a disk
+/// that cannot take it there refuses (nothing is touched). The lock on the use
+/// of the libraries (E2) is taken before the last check and held until the
+/// folder is in the recycle bin, and only then let go: a request of the
+/// browser that arrives meanwhile waits (critique S7).
 pub fn delete_library_within(
-    _home: &Path,
-    _target: &Path,
-    _own: Option<&Path>,
-    _recycler: &dyn crate::recycle::Recycler,
-    _wait: std::time::Duration,
+    home: &Path,
+    target: &Path,
+    own: Option<&Path>,
+    recycler: &dyn crate::recycle::Recycler,
+    wait: std::time::Duration,
 ) -> Result<&'static str> {
-    Ok(LIBRARY_RECYCLED)
+    deletable(home, target, own)?;
+    recycler.check(target).map_err(refusal_of_recycle)?;
+    let guard = ensure_nobody_else_uses_within(home, target, own, wait)?;
+    // Again, now that nobody can change the pointer under us.
+    deletable(home, target, own)?;
+    let moved = recycler.recycle(target);
+    let gone = !target.exists();
+    let outcome = match moved {
+        Ok(()) if gone => Ok(LIBRARY_RECYCLED),
+        Ok(()) => Err(anyhow::anyhow!(
+            "O acervo continua em {}: o Windows não o levou para a Lixeira. Nada foi apagado.",
+            target.display()
+        )),
+        // The system failed but the folder left its place: it is not known
+        // whether it is in the bin, and it is not said to be.
+        Err(crate::recycle::RecycleError::Failed(reason)) if gone => Err(anyhow::anyhow!(
+            "O acervo saiu da pasta, mas o Windows não confirmou o movimento para a Lixeira ({reason}). Procure por ele na Lixeira do Windows."
+        )),
+        Err(error) => Err(refusal_of_recycle(error)),
+    };
+    // Only now: the folder is in the recycle bin (or the attempt is over).
+    drop(guard);
+    outcome
 }
 
 /// Opens a window of the Ponte on the recovery library in `folder`, apart
@@ -1386,10 +1472,21 @@ pub fn open_library_in_use(notice: Option<String>) -> Result<()> {
 /// opening the library in use (it works when that library no longer opens).
 /// Answers its folder; `main` then opens the window on it.
 pub fn run_command(source: &Path) -> Result<PathBuf> {
+    run_command_with(source, &|_| {})
+}
+
+/// [`run_command`] telling each step when it starts (the small window of the
+/// command shows them).
+pub fn run_command_with(source: &Path, progress: &dyn Fn(AssemblyStep)) -> Result<PathBuf> {
     // Read now, not kept: the window that follows is opened on the new folder.
     let resolution = paths::fresh_resolution()?;
     let place = Place::new(resolution.home.as_deref(), &resolution.data_dir);
-    let built = restore_local_copy(source, &place, chrono::Local::now().naive_local())?;
+    let built = restore_local_copy_with(
+        source,
+        &place,
+        chrono::Local::now().naive_local(),
+        progress,
+    )?;
     println!(
         "Acervo de recuperação montado em {} ({} documentos), desligado de qualquer sincronização. O acervo em uso não foi alterado.",
         built.folder.display(),

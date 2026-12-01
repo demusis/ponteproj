@@ -1,16 +1,24 @@
 //! The reminder to make a portable copy (E3): a card in "Hoje" when the last
 //! portable copy of this computer is older than [`REMIND_AFTER_DAYS`] days, or
 //! was never made. The date is a local preference (a small file in the folder
-//! of the library in use): nothing of it travels with the library.
+//! of the library in use, like the other preferences of this computer):
+//! nothing of it travels with the library or goes into a copy.
 
-use anyhow::Result;
-use chrono::NaiveDate;
+use anyhow::{Context, Result};
+use chrono::{Duration, NaiveDate};
 use std::path::Path;
 
 /// The last portable copy is "old" after this many days.
 pub const REMIND_AFTER_DAYS: i64 = 30;
 /// "Lembrar depois" stays quiet for this many days.
 pub const LATER_DAYS: i64 = 7;
+/// A day further than this in the future is a clock that was corrected, not
+/// a reason to stay quiet or to believe the date.
+const FUTURE_TOLERANCE_DAYS: i64 = 2;
+
+/// The small local file (nothing from the library is in it).
+const FILE_NAME: &str = "copia-portatil.txt";
+const DAY_FORMAT: &str = "%Y-%m-%d";
 
 /// What is kept: the day of the last portable copy and the day until which
 /// the card stays quiet.
@@ -20,27 +28,101 @@ pub struct State {
     pub quiet_until: Option<NaiveDate>,
 }
 
-pub fn load(_data_dir: &Path) -> State {
-    State::default()
+impl State {
+    fn to_text(&self) -> String {
+        let line = |key: &str, day: Option<NaiveDate>| {
+            day.map(|d| format!("{key}={}\n", d.format(DAY_FORMAT)))
+                .unwrap_or_default()
+        };
+        format!(
+            "{}{}",
+            line("ultima", self.last_copy),
+            line("lembrar_depois_ate", self.quiet_until)
+        )
+    }
+
+    fn from_text(text: &str) -> Self {
+        let mut state = Self::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let day = NaiveDate::parse_from_str(value.trim(), DAY_FORMAT).ok();
+            match key.trim() {
+                "ultima" => state.last_copy = day,
+                "lembrar_depois_ate" => state.quiet_until = day,
+                _ => {}
+            }
+        }
+        state
+    }
+}
+
+/// The state kept in `data_dir`; a file that is missing or cannot be read is
+/// "never made".
+pub fn load(data_dir: &Path) -> State {
+    std::fs::read_to_string(data_dir.join(FILE_NAME))
+        .map(|text| State::from_text(&text))
+        .unwrap_or_default()
+}
+
+fn save(data_dir: &Path, state: &State) -> Result<()> {
+    crate::atomic_file::write_atomic(&data_dir.join(FILE_NAME), state.to_text().as_bytes())
+        .context("Não foi possível gravar a data da última cópia portátil.")
 }
 
 /// A portable copy was made on `today`.
-pub fn record_made(_data_dir: &Path, _today: NaiveDate) -> Result<()> {
-    Ok(())
+pub fn record_made(data_dir: &Path, today: NaiveDate) -> Result<()> {
+    save(
+        data_dir,
+        &State {
+            last_copy: Some(today),
+            quiet_until: None,
+        },
+    )
 }
 
-/// "Lembrar depois" on `today`.
-pub fn remind_later(_data_dir: &Path, _today: NaiveDate) -> Result<()> {
-    Ok(())
+/// "Lembrar depois" on `today`: quiet for [`LATER_DAYS`] days. The date of the
+/// last copy is kept.
+pub fn remind_later(data_dir: &Path, today: NaiveDate) -> Result<()> {
+    let mut state = load(data_dir);
+    state.quiet_until = Some(today + Duration::days(LATER_DAYS));
+    save(data_dir, &state)
+}
+
+/// How many days ago the last copy was, when the date can be believed.
+fn days_since(state: &State, today: NaiveDate) -> Option<i64> {
+    let last = state.last_copy?;
+    (last <= today + Duration::days(FUTURE_TOLERANCE_DAYS)).then(|| (today - last).num_days())
 }
 
 /// Whether the card shows on `today`. `has_content`: the library has
-/// something worth a copy.
-pub fn due(_state: &State, _today: NaiveDate, _has_content: bool) -> bool {
-    false
+/// something worth a copy (a new, empty library is not reminded).
+pub fn due(state: &State, today: NaiveDate, has_content: bool) -> bool {
+    if !has_content {
+        return false;
+    }
+    let quiet = state
+        .quiet_until
+        .is_some_and(|until| today < until && until <= today + Duration::days(LATER_DAYS));
+    if quiet {
+        return false;
+    }
+    match state.last_copy {
+        None => true,
+        // A date that cannot be believed is not a reason to stay quiet.
+        Some(_) => days_since(state, today).is_none_or(|days| days > REMIND_AFTER_DAYS),
+    }
 }
 
 /// The sentence of the card.
-pub fn card_text(_state: &State, _today: NaiveDate) -> String {
-    String::new()
+pub fn card_text(state: &State, today: NaiveDate) -> String {
+    const WHY: &str = "Ela abre em qualquer computador, com a senha que você escolhe, e protege contra a perda deste computador ou desta conta do Windows.";
+    match (state.last_copy, days_since(state, today)) {
+        (Some(last), Some(days)) => format!(
+            "A última cópia portátil foi feita há {days} dias ({}). {WHY}",
+            last.format("%d/%m/%Y")
+        ),
+        _ => format!("Você ainda não fez uma cópia portátil deste acervo. {WHY}"),
+    }
 }

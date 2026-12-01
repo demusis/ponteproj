@@ -213,7 +213,16 @@ fn run() -> Result<()> {
         // window on it.
         Some("--restaurar-copia") => {
             let file = file_argument(&args, "--restaurar-copia ARQUIVO.sqlite3")?;
-            let folder = ponteproj::recovery::run_command(std::path::Path::new(file))?;
+            // The command has no window yet: a small one tells the steps.
+            let window =
+                ponteproj::progress_window::ProgressWindow::open("Restaurando a cópia do acervo");
+            let total = ponteproj::recovery::AssemblyStep::ALL.len() as u32;
+            let folder = ponteproj::recovery::run_command_with(
+                std::path::Path::new(file),
+                &|step| window.step(&step.text(), step.number() as u32 - 1, total),
+            )?;
+            window.step("Pronto. Abrindo o acervo montado…", total, total);
+            drop(window);
             // Before anything reads where the library is: this process is the
             // window of the recovery library.
             std::env::set_var(paths::OVERRIDE_ENV, &folder);

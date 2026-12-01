@@ -281,6 +281,10 @@ pub mod projects;
 #[cfg(feature = "desktop")]
 pub mod windows_ui;
 
+/// The small progress window of `--restaurar-copia`.
+#[cfg(feature = "desktop")]
+pub mod progress_window;
+
 #[cfg(feature = "desktop")]
 pub mod reminders;
 
