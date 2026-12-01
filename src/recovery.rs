@@ -219,7 +219,7 @@ impl Place {
         self.home.as_deref().unwrap_or(&self.current)
     }
 
-    fn parent(&self) -> PathBuf {
+    pub(crate) fn parent(&self) -> PathBuf {
         match self.anchor().parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),

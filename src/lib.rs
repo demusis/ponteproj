@@ -109,9 +109,6 @@ mod e2_tests;
 /// E4 of the 0.54: the portable copy in streaming, format 2 (tests only).
 #[cfg(test)]
 mod e4_tests;
-/// Tests only: the live heap bytes of the thread (a global allocator that counts).
-#[cfg(test)]
-mod mem_probe;
 #[cfg(test)]
 mod f1_inventory;
 #[cfg(test)]
@@ -211,6 +208,9 @@ pub mod idrefs;
 mod lixeira_tests;
 /// The adoption mapping of a mapped library (F3.0b).
 pub mod mapper;
+/// Tests only: the live heap bytes of the thread (a global allocator that counts).
+#[cfg(test)]
+mod mem_probe;
 /// Pacote F2 + F3 (0.52.0): the features of 0.51.0 that create or edit
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]

@@ -193,6 +193,12 @@ fn e4_round_trip_300mb_bounded_memory() {
     result.unwrap();
     let (built, import_peak) = peak_of(|| s.import(&s.file));
     let built = built.unwrap();
+    eprintln!(
+        "e4 memória: arquivo {library_bytes}, exportar {export_peak}, importar {import_peak}"
+    );
+    // The probe sees what it should: a buffer of 5 MB is 5 MB.
+    let (_, probe) = peak_of(|| std::hint::black_box(vec![1u8; 5 * 1024 * 1024]).len());
+    assert!(probe >= 5 * 1024 * 1024, "{probe}");
     let limit = 16 * 1024 * 1024;
     assert!(
         export_peak < limit,
@@ -206,7 +212,10 @@ fn e4_round_trip_300mb_bounded_memory() {
     // And nothing was lost.
     let before = Store::open(&s.db).unwrap();
     let after = Store::open(&crate::paths::db_path_in(&built.folder)).unwrap();
-    let (a, b) = (before.export_snapshot().unwrap(), after.export_snapshot().unwrap());
+    let (a, b) = (
+        before.export_snapshot().unwrap(),
+        after.export_snapshot().unwrap(),
+    );
     assert_eq!(
         serde_json::to_value(&a.attachments).unwrap(),
         serde_json::to_value(&b.attachments).unwrap()
@@ -301,7 +310,7 @@ fn e4_truncated_reordered_swapped_or_trailing_refused_before_anything_visible() 
     let mut one_byte = bytes.clone();
     one_byte.push(0);
     let mut whole_block = bytes.clone();
-    whole_block.extend(std::iter::repeat(0u8).take(raw));
+    whole_block.extend(std::iter::repeat_n(0u8, raw));
     let mut repeated = bytes.clone();
     repeated.extend_from_slice(&bytes[start..start + raw]);
     let mut repeated_last = bytes.clone();
@@ -413,7 +422,10 @@ fn e4_reads_format_1() {
     let built = s.import(&old).unwrap();
     let before = Store::open(&s.db).unwrap();
     let after = Store::open(&crate::paths::db_path_in(&built.folder)).unwrap();
-    let (a, b) = (before.export_snapshot().unwrap(), after.export_snapshot().unwrap());
+    let (a, b) = (
+        before.export_snapshot().unwrap(),
+        after.export_snapshot().unwrap(),
+    );
     assert_eq!(a.attachments.len(), 2);
     assert_eq!(
         serde_json::to_value(&a.attachments).unwrap(),
@@ -512,9 +524,18 @@ fn e4_a_header_with_odd_parameters_is_refused() {
         ("bloco", serde_json::json!(0)),
         ("bloco", serde_json::json!(16)),
         ("bloco", serde_json::json!(1u64 << 31)),
-        ("kdf", serde_json::json!({"nome":"PBKDF2-SHA256","iteracoes":4_000_000_000u64})),
-        ("kdf", serde_json::json!({"nome":"PBKDF2-SHA256","iteracoes":1})),
-        ("kdf", serde_json::json!({"nome":"scrypt","iteracoes":600_000})),
+        (
+            "kdf",
+            serde_json::json!({"nome":"PBKDF2-SHA256","iteracoes":4_000_000_000u64}),
+        ),
+        (
+            "kdf",
+            serde_json::json!({"nome":"PBKDF2-SHA256","iteracoes":1}),
+        ),
+        (
+            "kdf",
+            serde_json::json!({"nome":"scrypt","iteracoes":600_000}),
+        ),
         ("nonce", serde_json::json!("AAAA")),
         ("sal", serde_json::json!("AAAA")),
         ("formato", serde_json::json!(3)),
@@ -527,7 +548,10 @@ fn e4_a_header_with_odd_parameters_is_refused() {
         edited[key] = value;
         let parsed: crate::portable_stream::Header2 =
             serde_json::from_value(edited.clone()).unwrap();
-        assert!(parsed.check().is_err(), "{key}: o cabeçalho passou na conferência");
+        assert!(
+            parsed.check().is_err(),
+            "{key}: o cabeçalho passou na conferência"
+        );
         let mut file = PORTABLE_MAGIC.to_vec();
         file.extend_from_slice(&serde_json::to_vec(&edited).unwrap());
         file.push(b'\n');
@@ -635,9 +659,16 @@ fn e4_stream_block_boundaries() {
     const BLOCK: usize = 1024;
     for size in [1, BLOCK - 1, BLOCK, BLOCK + 1, 3 * BLOCK, 3 * BLOCK + 7] {
         let plain: Vec<u8> = (0..size).map(|n| (n * 7 + 3) as u8).collect();
-        let mut writer =
-            Writer::create(Cursor::new(Vec::new()), PASSWORD, 21, "2026-12-01T00:00:00Z", "t", 1, BLOCK)
-                .unwrap();
+        let mut writer = Writer::create(
+            Cursor::new(Vec::new()),
+            PASSWORD,
+            21,
+            "2026-12-01T00:00:00Z",
+            "t",
+            1,
+            BLOCK,
+        )
+        .unwrap();
         for piece in plain.chunks(333) {
             writer.put(piece).unwrap();
         }
@@ -666,9 +697,38 @@ fn e4_stream_block_boundaries() {
         let blocks = (file.len() - start).div_ceil(raw);
         let last_len = file.len() - (start + (blocks - 1) * raw);
         let missing = file[..file.len() - last_len].to_vec();
-        match Reader::open(Cursor::new(missing), PASSWORD) {
-            Ok(mut reader) => assert!(reader.verify_all().is_err(), "{size}: sem o último"),
-            Err(_) => {}
+        if let Ok(mut reader) = Reader::open(Cursor::new(missing), PASSWORD) {
+            assert!(reader.verify_all().is_err(), "{size}: sem o último");
         }
     }
+}
+
+/// The library mounted from the stream goes through the strict check of E2
+/// before it is given its name: with the bytes of an attachment replaced by
+/// others (after the apply, which checks them by hash, and before the check),
+/// the import is refused and nothing is left.
+#[test]
+fn e4_the_mounted_library_goes_through_the_strict_check_before_it_is_visible() {
+    let s = setup(2, 3000, 4096);
+    let before = s.siblings();
+    portable_copy::AFTER_APPLY.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|folder| {
+            let conn = crate::recovery::open_raw(&crate::paths::db_path_in(folder))?;
+            let changed = conn.execute(
+                "UPDATE attachments SET payload=?1",
+                [crate::protection::seal(b"outros bytes, de outro tamanho")?],
+            )?;
+            assert_eq!(changed, 2);
+            Ok(())
+        }));
+    });
+    let outcome = s.import(&s.file);
+    portable_copy::AFTER_APPLY.with(|hook| *hook.borrow_mut() = None);
+    let error = outcome.err().unwrap().to_string();
+    assert!(error.contains("não conta como cópia boa"), "{error}");
+    assert_eq!(s.siblings(), before);
+    // Without the interference it is a good copy and gets its name.
+    let built = s.import(&s.file).unwrap();
+    assert!(built.folder.is_dir());
+    assert!(!built.folder.to_string_lossy().ends_with(".montando"));
 }

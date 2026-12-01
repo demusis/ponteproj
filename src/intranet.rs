@@ -3509,6 +3509,38 @@ impl Store {
             |_| Ok(()),
             |_| Ok(()),
             false,
+            false,
+        )
+    }
+
+    /// [`Store::apply_snapshot_and`] for a library that has just been created
+    /// and is empty (the one mounted from a portable copy in streaming, E4):
+    /// the PDFs and attachments are not gathered before the transaction. Each
+    /// one is fetched, checked by its hash and sealed at the moment its row
+    /// is written, so only one is in memory at a time (the closures are
+    /// called in the order the rows are written: the PDFs by id, then the
+    /// attachments by id). A failure leaves nothing to keep: the caller
+    /// throws the whole library away.
+    pub(crate) fn apply_snapshot_streamed<F, G, H>(
+        &mut self,
+        snapshot: &CabinetSnapshot,
+        fetch_pdf: F,
+        fetch_attachment: G,
+        finish: H,
+    ) -> Result<()>
+    where
+        F: Fn(i64, i64) -> Result<Vec<u8>>,
+        G: Fn(i64) -> Result<Vec<u8>>,
+        H: FnOnce(&rusqlite::Transaction) -> Result<()>,
+    {
+        self.apply_snapshot_core(
+            snapshot,
+            fetch_pdf,
+            fetch_attachment,
+            |_| Ok(()),
+            finish,
+            true,
+            true,
         )
     }
 
@@ -3551,12 +3583,23 @@ impl Store {
         S: FnOnce(&Store) -> Result<()>,
         H: FnOnce(&rusqlite::Transaction) -> Result<()>,
     {
-        self.apply_snapshot_core(snapshot, fetch_pdf, fetch_attachment, staged, finish, true)
+        self.apply_snapshot_core(
+            snapshot,
+            fetch_pdf,
+            fetch_attachment,
+            staged,
+            finish,
+            true,
+            false,
+        )
     }
 
     /// The adoption of a snapshot. `notices`: whether this is the library
     /// the person works in (and so tells them about a renumbered record), not
-    /// a scratch one.
+    /// a scratch one. `lazy`: the PDFs and attachments are fetched as their
+    /// rows are written, not gathered first (see
+    /// [`Store::apply_snapshot_streamed`]).
+    #[allow(clippy::too_many_arguments)]
     fn apply_snapshot_core<F, G, S, H>(
         &mut self,
         snapshot: &CabinetSnapshot,
@@ -3565,6 +3608,7 @@ impl Store {
         staged: S,
         finish: H,
         notices: bool,
+        lazy: bool,
     ) -> Result<()>
     where
         F: Fn(i64, i64) -> Result<Vec<u8>>,
@@ -3606,23 +3650,15 @@ impl Store {
             }
         }
         let mut prepared_attachment_blobs = BTreeMap::<i64, Vec<u8>>::new();
-        for row in &snapshot.attachments {
+        for row in snapshot.attachments.iter().filter(|_| !lazy) {
             if let Some((sha, blob)) = attachment_blobs.get(&row.id) {
                 if *sha == row.meta.sha256 {
                     prepared_attachment_blobs.insert(row.id, blob.clone());
                     continue;
                 }
             }
-            let bytes = fetch_attachment(row.id)?;
-            ensure!(
-                !bytes.is_empty() && bytes.len() <= crate::attachments::MAX_ATTACHMENT_BYTES,
-                "O anexo recebido do computador principal está danificado ou é grande demais."
-            );
-            ensure!(
-                format!("{:x}", Sha256::digest(&bytes)) == row.meta.sha256,
-                "O anexo recebido do computador principal está danificado. Sincronize de novo."
-            );
-            prepared_attachment_blobs.insert(row.id, seal(&bytes)?);
+            prepared_attachment_blobs
+                .insert(row.id, sealed_attachment(row, &fetch_attachment(row.id)?)?);
         }
         let existing_files = self
             .conn
@@ -3644,24 +3680,17 @@ impl Store {
             }
         }
         let mut prepared_file_blobs = BTreeMap::<i64, Vec<u8>>::new();
-        for meta in &snapshot.files_meta {
+        for meta in snapshot.files_meta.iter().filter(|_| !lazy) {
             if let Some((sha, blob)) = file_blobs.get(&meta.id) {
                 if *sha == meta.summary.sha256 {
                     prepared_file_blobs.insert(meta.id, blob.clone());
                     continue;
                 }
             }
-            let bytes = fetch_pdf(meta.id, meta.capture_id)?;
-            ensure!(
-                bytes.starts_with(b"%PDF-") && bytes.len() <= crate::files::MAX_FILE_BYTES,
-                "O PDF recebido do computador principal está danificado ou é grande demais."
+            prepared_file_blobs.insert(
+                meta.id,
+                sealed_pdf(meta, &fetch_pdf(meta.id, meta.capture_id)?)?,
             );
-            let actual_sha = format!("{:x}", Sha256::digest(&bytes));
-            ensure!(
-                actual_sha == meta.summary.sha256,
-                "O PDF recebido do computador principal está danificado. Sincronize de novo."
-            );
-            prepared_file_blobs.insert(meta.id, seal(&bytes)?);
         }
 
         // An unreadable archived row cannot be represented in a snapshot. Refuse
@@ -3710,6 +3739,12 @@ impl Store {
         } else {
             Default::default()
         };
+        // The streamed adoption fetches by the copy's own numbers, so it
+        // never renumbers (a library just created has nothing to map to).
+        ensure!(
+            !lazy || mapping.is_empty(),
+            "O acervo novo não podia receber os números do retrato como estão. Nada foi criado."
+        );
         let mapped;
         let snapshot = if mapping.is_empty() {
             snapshot
@@ -3904,9 +3939,15 @@ impl Store {
             )?;
         }
         for meta in &snapshot.files_meta {
-            let payload_blob = prepared_file_blobs
-                .get(&meta.id)
-                .context("O PDF não veio completo na sincronização. Sincronize de novo.")?;
+            let streamed;
+            let payload_blob = if lazy {
+                streamed = sealed_pdf(meta, &fetch_pdf(meta.id, meta.capture_id)?)?;
+                &streamed
+            } else {
+                prepared_file_blobs
+                    .get(&meta.id)
+                    .context("O PDF não veio completo na sincronização. Sincronize de novo.")?
+            };
             tx.execute(
                 "INSERT INTO files(id,capture_id,metadata,payload) VALUES(?1,?2,?3,?4)",
                 params![
@@ -4002,9 +4043,15 @@ impl Store {
             )?;
         }
         for row in &snapshot.attachments {
-            let payload_blob = prepared_attachment_blobs
-                .get(&row.id)
-                .context("O anexo não veio completo na sincronização. Sincronize de novo.")?;
+            let streamed;
+            let payload_blob = if lazy {
+                streamed = sealed_attachment(row, &fetch_attachment(row.id)?)?;
+                &streamed
+            } else {
+                prepared_attachment_blobs
+                    .get(&row.id)
+                    .context("O anexo não veio completo na sincronização. Sincronize de novo.")?
+            };
             tx.execute(
                 "INSERT INTO attachments(id,owner_kind,owner_id,document_id,metadata,payload) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
@@ -12649,6 +12696,33 @@ impl FolderSyncReport {
 
 /// PDF and attachment bytes referenced by a snapshot, from the store that
 /// holds them.
+/// The bytes of an attachment that came from outside, checked against what
+/// its row says, sealed as they are stored.
+fn sealed_attachment(row: &AttachmentRow, bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= crate::attachments::MAX_ATTACHMENT_BYTES,
+        "O anexo recebido do computador principal está danificado ou é grande demais."
+    );
+    ensure!(
+        format!("{:x}", Sha256::digest(bytes)) == row.meta.sha256,
+        "O anexo recebido do computador principal está danificado. Sincronize de novo."
+    );
+    seal(bytes)
+}
+
+/// The same for a PDF.
+fn sealed_pdf(meta: &FileMetaRow, bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        bytes.starts_with(b"%PDF-") && bytes.len() <= crate::files::MAX_FILE_BYTES,
+        "O PDF recebido do computador principal está danificado ou é grande demais."
+    );
+    ensure!(
+        format!("{:x}", Sha256::digest(bytes)) == meta.summary.sha256,
+        "O PDF recebido do computador principal está danificado. Sincronize de novo."
+    );
+    seal(bytes)
+}
+
 pub(crate) fn collect_blobs(
     store: &Store,
     snapshot: &CabinetSnapshot,
