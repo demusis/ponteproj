@@ -247,6 +247,16 @@ fn local_profile() -> Result<PathBuf> {
         .to_path_buf())
 }
 
+/// The main folder, where the pointer and the lock of the use of the
+/// libraries live, without reading the pointer; `None` when
+/// `PONTEPROJ_DATA_DIR` decides (the pointer is then not used).
+pub fn main_folder() -> Option<PathBuf> {
+    if std::env::var_os(OVERRIDE_ENV).is_some() {
+        return None;
+    }
+    local_profile().ok().map(|dir| dir.join("PonteProj"))
+}
+
 /// Where the library is as the disk says now (the pointer read again).
 pub fn fresh_resolution() -> Result<Resolution> {
     resolve(std::env::var_os(OVERRIDE_ENV), local_profile)

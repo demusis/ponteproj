@@ -323,6 +323,10 @@ pub(crate) fn backfill_task_uids(conn: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+/// Whether the task is in the Recycle Bin, itself or with its document.
+pub(crate) fn task_is_trashed(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks t JOIN trash x ON (x.kind='task' AND x.item_id=t.id) OR (x.kind='document' AND x.item_id=t.document_id) WHERE t.id=?1)", [id], |r| r.get(0))?)
+}
 pub(crate) fn decode_task_or_skip_trashed(
     conn: &Connection,
     id: i64,
@@ -333,8 +337,7 @@ pub(crate) fn decode_task_or_skip_trashed(
     match decoded {
         Ok(task) => Ok(Some(task)),
         Err(error) => {
-            let trashed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks t JOIN trash x ON (x.kind='task' AND x.item_id=t.id) OR (x.kind='document' AND x.item_id=t.document_id) WHERE t.id=?1)", [id], |r| r.get(0))?;
-            if !trashed {
+            if !task_is_trashed(conn, id)? {
                 return Err(error);
             }
             eprintln!("Aviso: tarefa {id} na lixeira não pôde ser lida: {error}");

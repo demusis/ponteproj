@@ -542,12 +542,19 @@ fn e2_trashed_task_of_another_shape_is_a_good_copy_but_a_live_one_is_not() {
     let doc = document_id(&store.conn);
     let mut task = crate::tasks::Task::new(doc);
     task.title = "Responder".into();
-    let id = store.save_task(&task).unwrap();
+    store.save_task(&task).unwrap();
+    let id: i64 = store
+        .conn
+        .query_row("SELECT id FROM tasks", [], |r| r.get(0))
+        .unwrap();
     drop(store);
     let trashed = copy_of(&db, local.path());
     let conn = recovery::open_raw(&trashed).unwrap();
-    conn.execute("UPDATE tasks SET payload=?1", [sealed(b"[1,2]")])
-        .unwrap();
+    conn.execute(
+        "UPDATE tasks SET payload=?1 WHERE id=?2",
+        rusqlite::params![sealed(b"[1,2]"), id],
+    )
+    .unwrap();
     assert!(
         recovery::verify_sealed_strict(&conn).unwrap().is_err(),
         "outside the trash the program fails on it"
@@ -739,4 +746,63 @@ fn e2_every_blob_column_has_a_content_type() {
         unknown.is_empty(),
         "tipos de conteúdo de colunas que não existem: {unknown:?}"
     );
+}
+
+/// A4: the host takes the lock BEFORE it reads the pointer and opens the
+/// library; while a switch holds it, the reader does not even run.
+#[cfg(windows)]
+#[test]
+fn e2_host_reads_the_pointer_only_after_taking_the_lock() {
+    let local = tempfile::tempdir().unwrap();
+    let (home, _) = main_library(local.path());
+    let switching = hold(&home, "pedido-do-navegador.lock");
+    let mut ran = false;
+    let refused =
+        crate::native::read_under_request_lock(Some(&home), Duration::from_millis(300), || {
+            ran = true
+        });
+    assert!(refused.is_err());
+    assert!(!ran, "the pointer was read without the lock");
+    drop(switching);
+    let mut guard_held_while_reading = false;
+    let (guard, ()) =
+        crate::native::read_under_request_lock(Some(&home), Duration::from_secs(5), || {
+            // A switch cannot take the lock while the host reads.
+            guard_held_while_reading = recovery::ensure_nobody_else_uses_within(
+                &home,
+                &home,
+                None,
+                Duration::from_millis(200),
+            )
+            .is_err();
+        })
+        .unwrap();
+    assert!(guard.is_some());
+    assert!(guard_held_while_reading);
+}
+
+/// A7: the refusals name the operation.
+#[cfg(windows)]
+#[test]
+fn e2_refusals_name_the_operation() {
+    let local = tempfile::tempdir().unwrap();
+    let (home, _) = main_library(local.path());
+    let _window = hold(&home, "janela.lock");
+    let error = recovery::ensure_nobody_else_uses_for(
+        recovery::LibraryOperation::Delete,
+        &home,
+        &home,
+        None,
+        Duration::from_millis(300),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("para apagar o acervo"), "{error}");
+    assert!(error.contains("Nada foi apagado."), "{error}");
+    let error =
+        recovery::ensure_nobody_else_uses_within(&home, &home, None, Duration::from_millis(300))
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("para trocar de acervo"), "{error}");
+    assert!(error.contains("Nada foi trocado."), "{error}");
 }
