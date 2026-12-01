@@ -1376,7 +1376,7 @@ fn manual_steps(plan: &Plan, run: Option<&PlanRun>, elsewhere: bool) -> Vec<Stri
 }
 
 const CHANGED_PLAN: &str = "request_id: este identificador já foi usado por um plano diferente (o conteúdo do arquivo mudou desde a primeira execução). Para repetir o plano use o arquivo original; para um plano novo use um request_id novo.";
-const PLAN_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_import_log(
+pub(crate) const PLAN_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_import_log(
                 request_id TEXT PRIMARY KEY,
                 digest TEXT NOT NULL,
                 doc_created INTEGER NOT NULL DEFAULT 0,
