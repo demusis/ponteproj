@@ -2230,8 +2230,10 @@ pub fn normalise_criteria(criteria: &[String]) -> Vec<String> {
 /// conference sends the draft text, so the consent for it must cover them all
 /// (`Store::ai_consents_missing`). Sorted, each once.
 pub fn conference_documents(materials: &[crate::evidence::Source], document_id: i64) -> Vec<i64> {
-    let mut ids: std::collections::BTreeSet<i64> =
-        materials.iter().map(|s| s.document_id).collect();
+    let mut ids: std::collections::BTreeSet<i64> = materials
+        .iter()
+        .filter_map(|s| s.origin().map(|(d, _)| d))
+        .collect();
     ids.insert(document_id);
     ids.into_iter().collect()
 }

@@ -8435,14 +8435,24 @@ impl Store {
         // and the main computer recognizes it. So are the proofs of the
         // items it names, in this library's frame, before it is sent.
         let uid = uuid::Uuid::new_v4().simple().to_string();
-        // The sources are settled and the proofs taken in one transaction,
-        // so that nothing can be purged in between (review R3).
-        let (mutation, refs) = self.in_one_transaction(|store| {
-            let mutation = store.settle_sources(mutation)?;
-            let refs = crate::idrefs::Refs::capture(&store.conn, &mutation, None)?
+        // The sources are settled ONCE, here, and the proofs taken in the
+        // same transaction, so that nothing can be purged in between (review
+        // R3); the fallback below queues this very mutation (review R7). A
+        // change that carries no sources takes no write lock: it reads, as
+        // it always did, and reaches the main computer while another
+        // connection writes (review R8).
+        let (mutation, refs) = if Store::carries_sources(&mutation) {
+            self.in_one_transaction(|store| {
+                let mutation = store.settle_sources(mutation)?;
+                let refs = crate::idrefs::Refs::capture(&store.conn, &mutation, None)?
+                    .map(|refs| with_target(refs, &mutation, target));
+                Ok((mutation, refs))
+            })?
+        } else {
+            let refs = crate::idrefs::Refs::capture(&self.conn, &mutation, None)?
                 .map(|refs| with_target(refs, &mutation, target));
-            Ok((mutation, refs))
-        })?;
+            (mutation, refs)
+        };
         let mut reached = false;
         let attempt = if self.host_known_unreachable() {
             Err(RpcError::Unreachable(
@@ -8738,8 +8748,14 @@ impl Store {
         identity: Option<(String, bool)>,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<(MutationReply, Result<()>)> {
-        // Inside the transaction that takes the proofs (review R3).
-        let mutation = self.settle_sources(mutation)?;
+        // Inside the transaction that takes the proofs (review R3). One
+        // already sent under its identity (the fallback of a lost reply) was
+        // settled before that send, and is queued as it went (review R7).
+        let mutation = if identity.is_none() {
+            self.settle_sources(mutation)?
+        } else {
+            mutation
+        };
         let queued_mutation = self.prepare_mutation_for_outbox(mutation.clone());
         let base = self.snapshot_for_mutation(&queued_mutation);
         // The proofs of what the change and its base name, before it runs.
@@ -9109,13 +9125,25 @@ impl Store {
             .map(|m| m.version)
     }
 
+    /// Whether a change carries sources (a draft, an analysis, a record of a
+    /// generation): the only ones [`Store::settle_sources`] looks at.
+    pub(crate) fn carries_sources(mutation: &IntranetMutation) -> bool {
+        matches!(
+            mutation,
+            IntranetMutation::SaveDraft { .. }
+                | IntranetMutation::SaveAnalysis { .. }
+                | IntranetMutation::RecordGeneration { .. }
+        )
+    }
+
     /// The sources of a change that carries them, settled where its proofs
     /// are taken, in the transaction that takes them (so that nothing can be
     /// purged in between: review R3): one whose attachment this library no
-    /// longer has becomes its retired key (frozen rule 16), and one already
-    /// retired with the number 0, stored by an earlier build, takes the
-    /// document and capture of the record (review R1). The change then has
-    /// no site for a dead attachment, and nothing to prove.
+    /// longer has becomes its retired key (frozen rule 16), and every retired
+    /// source, whichever build stored it, takes the one inert shape (frozen
+    /// rule 16a: the filler of the record, no file). The change then has no
+    /// site for a dead attachment, and none that can fail apart from the
+    /// record's own.
     pub(crate) fn settle_sources(
         &self,
         mut mutation: IntranetMutation,
@@ -9127,22 +9155,20 @@ impl Store {
                 materials,
                 ..
             } => {
-                crate::evidence::repair_retired_numbers(materials, *document_id, *capture_id);
-                crate::evidence::retire_dead_sources(&self.conn, materials)?;
+                crate::evidence::retire_dead_sources(
+                    &self.conn,
+                    materials,
+                    *document_id,
+                    *capture_id,
+                )?;
             }
             IntranetMutation::SaveAnalysis {
                 document_id,
                 analysis,
             } => {
-                crate::evidence::repair_retired_numbers(
-                    &mut analysis.materials,
-                    *document_id,
-                    analysis.capture_id,
-                );
-                crate::evidence::retire_dead_in_analysis(&self.conn, analysis)?;
+                crate::evidence::retire_dead_in_analysis(&self.conn, analysis, *document_id)?;
             }
             IntranetMutation::RecordGeneration { record } => {
-                crate::work_templates::repair_used_sources(record);
                 crate::work_templates::retire_dead_used_sources(&self.conn, record)?;
             }
             _ => {}

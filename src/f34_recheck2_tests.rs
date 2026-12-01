@@ -191,13 +191,21 @@ fn r1_a_stored_retired_source_with_number_zero_is_repaired_on_save() {
         |_| Ok(()),
     )
     .unwrap();
+    // The adoption gives the inert shape to what it stores (frozen rule 16a).
     let held = stored(&b);
+    let b_cap = capture(&b, doc);
     assert_eq!(
         held["Minuta v1"],
-        vec![(crate::mapper::retired_key(&dead.id), 0, 0)],
-        "a biblioteca guarda a forma com número 0"
+        vec![(crate::mapper::retired_key(&dead.id), doc, b_cap)],
+        "a adoção normaliza a fonte retirada"
     );
-    let materials = b.load_document(doc).unwrap().drafts[0].materials.clone();
+    // What the editor sends from a draft stored by an earlier build with the
+    // number 0: the save repairs it.
+    let mut materials = b.load_document(doc).unwrap().drafts[0].materials.clone();
+    for source in &mut materials {
+        source.document_id = 0;
+        source.capture_id = 0;
+    }
     b.save_draft_with_sources(doc, cap, "resposta", "Minuta v2", &materials)
         .unwrap_or_else(|e| panic!("a minuta é salva: {e}"));
     let v2 = &stored(&b)["Minuta v2"];

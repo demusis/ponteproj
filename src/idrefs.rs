@@ -285,7 +285,10 @@ pub type Visit<'a> = dyn FnMut(IdKind, &mut i64) -> Result<(), String> + 'a;
 /// One source of a draft, an analysis or a generation: its numbers, then
 /// its name, which follows them (`C{c}`, `C{c}F{f}P{p}[OCR]` or
 /// `A{a}H{hash}`, whose attachment is a site of its own). The name it had
-/// and the one it got, when it changed.
+/// and the one it got, when it changed. The walk counts the document and the
+/// capture of EVERY source, a retired one (`R…`, never resolved) too, as
+/// 0.52.0 does: those two numbers are the filler of its record (adendo §12,
+/// rule 16a), proved by the proofs of the record's own sites.
 pub(crate) fn visit_source(
     name: &mut String,
     document_id: &mut i64,

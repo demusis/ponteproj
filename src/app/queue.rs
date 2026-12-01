@@ -332,7 +332,10 @@ impl PonteApp {
             PendingSend::Conference(slot) => {
                 crate::ai::conference_documents(&self.slot_materials(slot), id)
             }
-            _ => sources.iter().map(|s| s.document_id).collect(),
+            _ => sources
+                .iter()
+                .filter_map(|s| s.origin().map(|(d, _)| d))
+                .collect(),
         };
         let ids = consent_scope(id, &source_documents);
         let (_, destination) = self.ai_destination_text();
@@ -377,7 +380,10 @@ impl PonteApp {
         if !crate::ai::leaves_this_computer(settings) {
             return None;
         }
-        let documents: Vec<i64> = sources.iter().map(|s| s.document_id).collect();
+        let documents: Vec<i64> = sources
+            .iter()
+            .filter_map(|s| s.origin().map(|(d, _)| d))
+            .collect();
         let (_, destination) = self.ai_destination_text();
         Some((consent_scope(document_id, &documents), destination))
     }

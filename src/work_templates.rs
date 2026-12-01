@@ -782,23 +782,21 @@ pub(crate) fn validate_provenance(provenance: &crate::model::DraftProvenance) ->
     Ok(())
 }
 
-/// A source of the record already retired with the number 0 (stored by an
-/// earlier build) takes the document and capture of the record: the one
-/// shape of a retired source has live numbers (review R1).
-pub(crate) fn repair_used_sources(record: &mut GenerationRecord) {
+/// Every retired source of the record, inert (frozen rule 16a): the filler of
+/// the record, no file. Stored by any build, they all take the one shape.
+pub(crate) fn inert_used_sources(record: &mut GenerationRecord) {
     let (document_id, capture_id) = (record.document_id, record.capture_id);
     for source in &mut record.sources {
-        if crate::mapper::is_retired_key(&source.id)
-            && (source.document_id <= 0 || source.capture_id <= 0)
-        {
+        if crate::mapper::is_retired_key(&source.id) {
             source.document_id = document_id;
             source.capture_id = capture_id;
+            source.file_id = None;
         }
     }
 }
 
 /// The sources of the record whose attachment the library on `conn` no
-/// longer has, named by their retired key (review F3.3/F3.4, F1).
+/// longer has, named by their retired key and inert (review F3.3/F3.4, F1).
 pub(crate) fn retire_dead_used_sources(
     conn: &rusqlite::Connection,
     record: &mut GenerationRecord,
@@ -810,9 +808,9 @@ pub(crate) fn retire_dead_used_sources(
             source.id.clone_from(new);
         }
     }
+    inert_used_sources(record);
     Ok(())
 }
-
 pub(crate) fn validate_record(record: &GenerationRecord) -> Result<()> {
     ensure_uid(&record.uid)?;
     ensure!(
@@ -2306,10 +2304,10 @@ impl Store {
     /// twice (a replay) updates the first.
     pub fn record_generation(&mut self, record: &GenerationRecord) -> Result<()> {
         validate_record(record)?;
-        // A source already retired with the number 0 (stored by an earlier
-        // build) takes the numbers of the record (review R1).
+        // A retired source (stored by any build) takes the one inert shape
+        // (frozen rule 16a), before any check.
         let mut numbered = record.clone();
-        repair_used_sources(&mut numbered);
+        inert_used_sources(&mut numbered);
         let record = &numbered;
         if let Some(cfg) = self.client_config()? {
             self.remote_mutate(

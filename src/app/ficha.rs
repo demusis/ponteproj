@@ -1342,12 +1342,20 @@ impl PonteApp {
                                         egui::Label::new(format!("Trecho: {}", citation.quote))
                                             .wrap(),
                                     );
+                                    // A retired source has no origin to show
+                                    // (frozen rule 16a).
                                     widgets::small_muted(
                                         ui,
-                                        format!(
-                                            "Fonte {} • importação nº {} • método {}",
-                                            source.id, source.capture_id, source.method
-                                        ),
+                                        match source.origin() {
+                                            Some((_, capture)) => format!(
+                                                "Fonte {} • importação nº {} • método {}",
+                                                source.id, capture, source.method
+                                            ),
+                                            None => format!(
+                                                "Fonte {} • o item de origem não existe mais",
+                                                source.id
+                                            ),
+                                        },
                                     );
                                     ui.collapsing("Texto da fonte utilizada", |ui| {
                                         let mut text = source.text.as_str();

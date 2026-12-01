@@ -1,6 +1,6 @@
 //! Third re-check of F3.3 and F3.4 (`ponte-onda2/revisao-f3-3-f3-4.md`,
 //! "Reconferência 2"): R5 to R8, under the rule that a retired source is
-//! inert (adendo §12, rule 25). Each test says on which commit it was red.
+//! inert (adendo §12, rule 16a). Each test says on which commit it was red.
 #![allow(clippy::all)]
 
 use crate::attachments::Owner;

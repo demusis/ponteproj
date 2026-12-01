@@ -3931,7 +3931,9 @@ impl PonteApp {
             Kind::Capture => self.editors.values().any(|e| {
                 e.draft_dirty()
                     && (e.capture_id == target.id
-                        || e.materials.iter().any(|s| s.capture_id == target.id))
+                        || e.materials
+                            .iter()
+                            .any(|s| s.origin().is_some_and(|(_, c)| c == target.id)))
             }),
             Kind::Task => self.tasks.task_dirty(target.id),
             Kind::Attachment => false,
