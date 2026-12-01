@@ -60,11 +60,13 @@ fn copy_of(db: &Path, to: &Path) -> PathBuf {
     copy
 }
 
+type Hook = Box<dyn FnOnce(&Path)>;
+
 /// A recycle bin that is a folder of the test.
 struct FakeBin {
     bin: PathBuf,
     calls: Cell<usize>,
-    during: RefCell<Option<Box<dyn FnOnce(&Path)>>>,
+    during: RefCell<Option<Hook>>,
 }
 
 impl FakeBin {
@@ -380,11 +382,18 @@ fn damage_in_place(file: &Path) {
     let before = std::fs::metadata(file).unwrap().modified().unwrap();
     let mut bytes = std::fs::read(file).unwrap();
     let mark = b"PONTE-DPAPI1\0";
-    let position = bytes
+    let positions: Vec<usize> = bytes
         .windows(mark.len())
-        .position(|w| w == mark)
-        .expect("há um valor protegido");
-    bytes[position + mark.len() + 10] ^= 0xFF;
+        .enumerate()
+        .filter(|(_, w)| *w == mark)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!positions.is_empty(), "há um valor protegido");
+    for position in positions {
+        for offset in [10, 40, 70] {
+            bytes[position + mark.len() + offset] ^= 0xFF;
+        }
+    }
     let handle = std::fs::OpenOptions::new().write(true).open(file).unwrap();
     std::io::Write::write_all(&mut &handle, &bytes).unwrap();
     handle.set_modified(before).unwrap();
@@ -426,7 +435,7 @@ fn e3r_a_pinned_copy_that_changed_or_vanished_stays_in_the_list_and_can_be_unpin
     std::fs::write(folder.join(changed), b"outro conteudo").unwrap();
     std::fs::remove_file(folder.join(gone)).unwrap();
     let after = auto_backup::copies(&data);
-    let find = |name: &str| after.iter().find(|r| &r.arquivo == name);
+    let find = |name: &str| after.iter().find(|r| r.arquivo == name);
     let changed_row = find(changed).expect("a fixada alterada sumiu da lista");
     let gone_row = find(gone).expect("a fixada que sumiu não aparece na lista");
     assert!(changed_row.fixada && gone_row.fixada);
@@ -550,7 +559,8 @@ fn e3r_detaching_is_not_told_while_the_seals_are_still_being_opened() {
     );
     // And on a good copy the order is the same as before.
     let seen = RefCell::new(Vec::new());
-    let good = copy_of(&db, local.path());
+    let good = local.path().join("copia-boa.sqlite3");
+    Store::open(&db).unwrap().backup(&good).unwrap();
     recovery::restore_local_copy_with(
         &good,
         &Place::new(Some(&home), &home),

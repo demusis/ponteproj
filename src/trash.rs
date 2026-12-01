@@ -256,6 +256,25 @@ fn all_tasks(conn: &Connection) -> Result<Vec<TaskNode>> {
     }
     Ok(tasks)
 }
+/// Restoring a document makes its tasks active again: one that cannot be read
+/// would break the list of tasks, so the document stays in the Lixeira and the
+/// person is told why.
+fn ensure_tasks_readable(conn: &Connection, document: i64) -> Result<()> {
+    let mut statement = conn.prepare("SELECT id,payload FROM tasks WHERE document_id=?1")?;
+    let rows = statement.query_map([document], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (id, bytes) = row?;
+        let readable = protection::unseal(&bytes)
+            .is_ok_and(|plain| serde_json::from_slice::<Task>(&plain).is_ok());
+        ensure!(
+            readable,
+            "Este documento tem a tarefa nº {id}, que o Ponte não consegue ler; por isso ele continua na Lixeira e nada foi restaurado."
+        );
+    }
+    Ok(())
+}
 fn active_tasks(conn: &Connection) -> Result<Vec<TaskNode>> {
     all_tasks(conn)?
         .into_iter()
@@ -1030,6 +1049,9 @@ impl Store {
             .context("O item não está na lixeira.")?;
         if let (true, Some(document)) = (target.kind != Kind::Document, document) {
             require_active_document(&tx, document)?;
+        }
+        if target.kind == Kind::Document {
+            ensure_tasks_readable(&tx, target.id)?;
         }
         let mut repaired_tasks = Vec::new();
         if !matches!(target.kind, Kind::Capture | Kind::Attachment) {

@@ -767,11 +767,41 @@ pub fn serve_guarded<R: Read, W: Write, F: FnMut(i64) -> bool, G>(
     reader: &mut R,
     writer: &mut W,
     store: &mut Store,
+    open_document: F,
+    admit: impl FnMut() -> std::result::Result<G, String>,
+    still_selected: impl FnMut() -> Option<String>,
+) -> Result<()> {
+    serve_guarded_from(
+        None,
+        reader,
+        writer,
+        store,
+        open_document,
+        admit,
+        still_selected,
+    )
+}
+
+/// [`serve_guarded`] when the first request frame was already read (the host
+/// reads it before it takes the lock and opens the library).
+pub fn serve_guarded_from<R: Read, W: Write, F: FnMut(i64) -> bool, G>(
+    first: Option<Vec<u8>>,
+    reader: &mut R,
+    writer: &mut W,
+    store: &mut Store,
     mut open_document: F,
     mut admit: impl FnMut() -> std::result::Result<G, String>,
     mut still_selected: impl FnMut() -> Option<String>,
 ) -> Result<()> {
-    while let Some(bytes) = read_frame(reader)? {
+    let mut first = first;
+    loop {
+        let bytes = match first.take() {
+            Some(bytes) => bytes,
+            None => match read_frame(reader)? {
+                Some(bytes) => bytes,
+                None => break,
+            },
+        };
         // Kept until the end of this turn: the answer is written before it
         // is dropped.
         let _request = match admit() {
@@ -825,40 +855,72 @@ pub fn read_under_request_lock<T>(
 /// share of the lock taken once it is, and what `read` found with the lock held.
 pub type FirstRequest<T> = (Vec<u8>, Option<crate::recovery::BrowserRequestGuard>, T);
 
-/// The first request of the host: reads the first frame COMPLETE, and only
-/// then takes the lock and runs `read` (E2-2). `Ok(None)`: the browser closed
-/// the pipe without a request.
+/// Why the first request could not be taken.
+#[derive(Debug)]
+pub enum FirstRequestError {
+    /// The frame did not arrive whole (nothing can be answered).
+    Unreadable(String),
+    /// The frame arrived and the lock could not be taken: the sentence to
+    /// answer it with.
+    Refused { frame: Vec<u8>, message: String },
+}
+
+/// The first request of the host (E2-2): reads the first frame COMPLETE, and
+/// only then takes the lock and runs `read` under it. A frame that stops
+/// halfway while the pipe stays open therefore holds nothing: a switch or a
+/// deletion of a library never waits for a request that is not there.
+/// `Ok(None)`: the browser closed the pipe without a request.
 pub fn first_request_under_lock<R: Read, T>(
     reader: &mut R,
     home: Option<&std::path::Path>,
     wait: std::time::Duration,
     read: impl FnOnce() -> T,
-) -> std::result::Result<Option<FirstRequest<T>>, String> {
-    let (guard, found) = read_under_request_lock(home, wait, read)?;
-    match read_frame(reader) {
-        Ok(Some(frame)) => Ok(Some((frame, guard, found))),
-        Ok(None) => Ok(None),
-        Err(error) => Err(format!("{error:#}")),
+) -> std::result::Result<Option<FirstRequest<T>>, FirstRequestError> {
+    let frame = match read_frame(reader) {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(FirstRequestError::Unreadable(format!("{error:#}"))),
+    };
+    match read_under_request_lock(home, wait, read) {
+        Ok((guard, found)) => Ok(Some((frame, guard, found))),
+        Err(message) => Err(FirstRequestError::Refused { frame, message }),
     }
+}
+
+/// [`refuse_on_stdio`] for a first request that was already read: it is
+/// answered too, then every other one.
+fn refuse_first_on_stdio(first: &[u8], code: &str, message: &str) -> Result<()> {
+    let _ = first;
+    let message: String = message.chars().take(900).collect();
+    write_frame(&mut io::stdout().lock(), &error(code, &message))?;
+    refuse_on_stdio(code, &message)
 }
 
 pub fn run_host() -> Result<()> {
     // The lock first, then the pointer and the library: the host never
     // opens a library that a switch is about to leave behind.
-    let (first_request, resolution) = match read_under_request_lock(
+    // The first frame, whole, comes before the lock (E2-2).
+    let first = first_request_under_lock(
+        &mut io::stdin().lock(),
         crate::paths::main_folder().as_deref(),
         crate::recovery::REQUEST_WAIT,
         crate::paths::resolution,
-    ) {
-        Ok(found) => found,
-        Err(message) => return refuse_on_stdio("library_unavailable", &message),
+    );
+    let (first_frame, first_request, resolution) = match first {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(()),
+        Err(FirstRequestError::Unreadable(reason)) => bail!("{reason}"),
+        Err(FirstRequestError::Refused { frame, message }) => {
+            return refuse_first_on_stdio(&frame, "library_unavailable", &message)
+        }
     };
     // Unattended: the library in use or nothing. A selection that cannot be
     // followed is told to the page instead of falling back to another library.
     let resolution = match resolution {
         Ok(resolution) => resolution,
         Err(error) => {
-            return refuse_on_stdio(
+            return refuse_first_on_stdio(
+                &first_frame,
                 "library_unavailable",
                 &format!(
                     "O Ponte não conseguiu localizar o acervo deste computador: {error}. Abra o Ponte pelo menu Iniciar para ver o detalhe e depois clique em Repetir."
@@ -867,7 +929,7 @@ pub fn run_host() -> Result<()> {
         }
     };
     if let Some(message) = refusal_for(&resolution) {
-        return refuse_on_stdio("library_unavailable", &message);
+        return refuse_first_on_stdio(&first_frame, "library_unavailable", &message);
     }
     let library = resolution.data_dir.clone();
     // The main folder holds the pointer and the lock of the use of the library
@@ -877,7 +939,8 @@ pub fn run_host() -> Result<()> {
     let mut store = match crate::paths::db_path().and_then(|path| Store::open(&path)) {
         Ok(store) => store,
         Err(error) => {
-            return refuse_on_stdio(
+            return refuse_first_on_stdio(
+                &first_frame,
                 "library_unavailable",
                 &format!(
                     "O Ponte não conseguiu abrir o acervo deste computador: {error}. Abra o Ponte pelo menu Iniciar para ver o detalhe e depois clique em Repetir."
@@ -885,7 +948,8 @@ pub fn run_host() -> Result<()> {
             )
         }
     };
-    serve_guarded(
+    serve_guarded_from(
+        Some(first_frame),
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
         &mut store,

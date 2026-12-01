@@ -30,6 +30,7 @@
 //! is one atomic write of the pointer (`paths::write_pointer`); the previous
 //! library stays whole in its folder and can be chosen again.
 mod content;
+pub(crate) use content::json_problem;
 pub use content::{
     content_type, judge, BytesProof, ContentEntry, ContentType, Verdict, CONTENT_TYPES,
 };
@@ -716,8 +717,9 @@ pub fn verify_sealed_strict(conn: &Connection) -> Result<std::result::Result<usi
                     Verdict::WrongContent(_)
                         if matches!(
                             entry.map(|e| e.kind),
-                            Some(ContentType::JsonUnlessTrashed(_))
-                        ) && crate::tasks::task_is_trashed(conn, rowid).unwrap_or(false) =>
+                            Some(ContentType::JsonUnlessTrashedWithDocument(_))
+                        ) && crate::tasks::task_is_trashed_with_document(conn, rowid)
+                            .unwrap_or(false) =>
                     {
                         // The program skips it too (a warning).
                         opened += 1;
@@ -811,10 +813,12 @@ pub(crate) fn finish_recovery_library_with(
         KILLED.with(|k| k.set(true));
         bail!("montagem interrompida (teste)");
     }
+    // Opening every seal of the copy can take long on a large library: it is
+    // part of the step the person was told ("conferindo"), not of this one.
+    let conn = open_raw(db)?;
+    verify_sealed(&conn)?;
     progress(AssemblyStep::Detaching);
     let (member, cleared) = {
-        let conn = open_raw(db)?;
-        verify_sealed(&conn)?;
         let member = member_name(&conn);
         let cleared = detach(&conn)?;
         conn.close()
@@ -1024,14 +1028,47 @@ impl Library {
     }
 }
 
+fn counted(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
 impl Library {
     /// What the confirmation of "Apagar este acervo…" says: the name of the
-    /// library and that it goes to the recycle bin, not away for good.
+    /// library, everything that goes with the folder (the documents and the
+    /// automatic copies stored INSIDE it), that it goes to the recycle bin and
+    /// not away for good, and that the space is only freed when the recycle
+    /// bin is emptied.
     pub fn delete_confirmation(&self) -> String {
+        let documents = self.marker.as_ref().map_or(0, |m| m.documentos);
+        let copies = match crate::auto_backup::stored_copies(&self.folder) {
+            Ok(stored) if stored.count == 0 => "nenhuma cópia automática".to_owned(),
+            Ok(stored) => {
+                let pinned = if stored.pinned == 0 {
+                    if stored.count == 1 {
+                        "ela não está fixada".to_owned()
+                    } else {
+                        "nenhuma está fixada".to_owned()
+                    }
+                } else {
+                    format!("{} fixadas", stored.pinned)
+                };
+                format!(
+                    "{} ({pinned}, {} no total)",
+                    counted(stored.count, "cópia automática", "cópias automáticas"),
+                    crate::auto_backup::human_size(stored.bytes)
+                )
+            }
+            Err(_) => "as cópias automáticas guardadas nela".to_owned(),
+        };
         format!(
-            "Mover o «{}» ({}) para a Lixeira do Windows? Ele sai da lista de acervos deste computador, mas fica na Lixeira até ela ser esvaziada; de lá você pode recuperá-lo. Os outros acervos e as cópias de segurança não mudam.",
+            "Mover o «{}» ({}) para a Lixeira do Windows? Vai junto tudo o que está dentro desta pasta: {} e {copies}. Ele sai da lista de acervos deste computador, mas fica na Lixeira até ela ser esvaziada, e de lá você pode recuperá-lo; o espaço que ele ocupa no disco só volta quando a Lixeira for esvaziada. O acervo principal, os outros acervos e as cópias de segurança que estão fora desta pasta não mudam.",
             self.title(),
-            self.folder.display()
+            self.folder.display(),
+            counted(documents, "documento", "documentos"),
         )
     }
 }
@@ -1258,12 +1295,31 @@ pub fn hold_browser_request_within(
     )
 }
 
-/// What the browser hears while a switch or a deletion holds the lock.
-const BUSY_FOR_BROWSER: &str = "O acervo deste computador está sendo trocado agora, e nada foi importado. Clique em Repetir em alguns segundos.";
+/// What the browser hears while a switch or a deletion of a library holds the
+/// lock (it is true of both, and of a long move of a folder).
+const BUSY_FOR_BROWSER: &str = "O acervo deste computador está sendo trocado ou apagado agora, e nada foi importado. Clique em Repetir em alguns segundos.";
+/// What the browser hears when the lock file keeps failing and coming back.
+const UNSTABLE_FOR_BROWSER: &str = "O Ponte não conseguiu usar a trava de uso do acervo agora, e nada foi importado. Clique em Repetir em alguns segundos.";
+
+/// How many rounds of tries the host makes before it gives up on a lock file
+/// that keeps failing in a way that comes and goes.
+const UNUSABLE_ROUNDS: u32 = 3;
 
 /// [`hold_browser_request_within`] with the way of taking the lock given
-/// (`take(share, wait)`), and how many times and how often a cause that
-/// may pass is tried again (the tests stand in for the file system).
+/// (`take(share, wait)`), and how many times and how often a cause that may
+/// pass is tried again (the tests stand in for the file system).
+///
+/// What the host does when the lock file cannot be used, by cause:
+/// - held by a switch or a deletion (`Held`): the request is refused, to be
+///   asked again;
+/// - a cause that passes (a momentary "access denied", an antivirus with the
+///   file open): tried again, and when the tries run out the host asks whether
+///   the file is usable now (the open the switch itself makes); if it is, it
+///   goes round again, and if the causes keep coming and going it refuses;
+/// - a lasting cause: the switch would fail the same way on the same file, so
+///   no switch can happen and the request goes on, as before the lock.
+///
+/// The main folder is made first: on the first use it does not exist yet.
 pub(crate) fn hold_browser_request_using(
     home: &Path,
     wait: std::time::Duration,
@@ -1274,15 +1330,26 @@ pub(crate) fn hold_browser_request_using(
         std::time::Duration,
     ) -> std::result::Result<std::fs::File, LockFailure>,
 ) -> std::result::Result<BrowserRequestGuard, String> {
-    let _ = home;
-    let taken = retry_unusable(tries, pause, || {
-        take(FILE_SHARE_READ | FILE_SHARE_WRITE, wait)
-    });
-    match taken {
-        Ok(file) => Ok(BrowserRequestGuard { _file: Some(file) }),
-        Err(LockFailure::Held) => Err(BUSY_FOR_BROWSER.to_owned()),
-        Err(LockFailure::Unusable(_)) => Ok(BrowserRequestGuard { _file: None }),
+    let _ = std::fs::create_dir_all(home);
+    for _ in 0..UNUSABLE_ROUNDS {
+        let taken = retry_unusable(tries, pause, || {
+            take(FILE_SHARE_READ | FILE_SHARE_WRITE, wait)
+        });
+        match taken {
+            Ok(file) => return Ok(BrowserRequestGuard { _file: Some(file) }),
+            Err(LockFailure::Held) => return Err(BUSY_FOR_BROWSER.to_owned()),
+            Err(LockFailure::Unusable(_)) => {
+                // Would the switch itself fail on this same file?
+                if let Err(LockFailure::Unusable(_)) = take(0, std::time::Duration::ZERO) {
+                    // Lasting: no switch can happen; the request goes on.
+                    return Ok(BrowserRequestGuard { _file: None });
+                }
+                // Usable now (or in use by other requests, which a file that
+                // does not work could not be): go round again.
+            }
+        }
     }
+    Err(UNSTABLE_FOR_BROWSER.to_owned())
 }
 
 /// How many times an error that is not "held by another" (a momentary
@@ -1501,7 +1568,10 @@ pub const LIBRARY_RECYCLED: &str = "O acervo foi para a Lixeira do Windows; de l
 /// Why `target` may not be deleted by the person, or `Ok`. Only a recovery
 /// library of this computer that is not in use and not open in the window
 /// asking can go: never the main library (the folder that holds the pointer,
-/// the locks and the safety copies), never the one in use.
+/// the locks and the safety copies), never the one in use, nothing that
+/// contains or is contained in one of those (looked at by the real path, links
+/// followed), nothing that has a link inside, nothing that is not exactly a
+/// folder of a library the Ponte made, and nothing that holds a pinned copy.
 pub fn deletable(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
     let found = libraries(home)
         .into_iter()
@@ -1528,6 +1598,192 @@ pub fn deletable(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
         library.marker.is_some(),
         "{} não é um acervo de recuperação deste computador. Nada foi apagado.",
         target.display()
+    );
+    // The folder itself, by what is really there.
+    check_real_folder(home, target, own)?;
+    let stored = crate::auto_backup::stored_copies(target).map_err(|reason| {
+        anyhow::anyhow!(
+            "O registro das cópias automáticas guardadas neste acervo não pôde ser lido ({reason}); por isso não dá para dizer o que iria junto. Nada foi apagado."
+        )
+    })?;
+    ensure!(
+        stored.pinned == 0,
+        "Este acervo guarda {} dentro da própria pasta, e ela iria junto para a Lixeira. Desafixe {} (em Ajustes ▸ Cópia de segurança, com este acervo aberto) antes de apagá-lo. Nada foi apagado.",
+        counted(stored.pinned, "cópia fixada", "cópias fixadas"),
+        if stored.pinned == 1 { "a cópia" } else { "as cópias" }
+    );
+    Ok(())
+}
+
+/// The real path of `path`, links followed, written the same way for every
+/// comparison (no `\\?\`, lower case on Windows).
+fn real_path(path: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let real = paths::readable(&real);
+    if cfg!(windows) {
+        PathBuf::from(real.to_string_lossy().to_lowercase())
+    } else {
+        real
+    }
+}
+
+/// A link (a symbolic link, a junction, any reparse point) is not looked
+/// through: what the shell would follow into.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// `<main>-recuperacao-AAAAMMDD-HHMMSS`, with `-N` when the name was taken:
+/// the name the Ponte gives its recovery folders.
+fn has_recovery_name(home: &Path, folder: &Path) -> bool {
+    let (Some(base), Some(name)) = (home.file_name(), folder.file_name()) else {
+        return false;
+    };
+    let (base, name) = (base.to_string_lossy(), name.to_string_lossy());
+    let prefix = format!("{base}-{FOLDER_WORD}");
+    let Some(rest) = name
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(&prefix))
+        .map(|_| &name[prefix.len()..])
+    else {
+        return false;
+    };
+    let digits = |text: &str, size: Option<usize>| {
+        !text.is_empty()
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && size.is_none_or(|size| text.len() == size)
+    };
+    let parts: Vec<&str> = rest.strip_prefix('-').unwrap_or("!").split('-').collect();
+    match parts.as_slice() {
+        [date, time] => digits(date, Some(8)) && digits(time, Some(6)),
+        [date, time, number] => {
+            digits(date, Some(8)) && digits(time, Some(6)) && digits(number, None)
+        }
+        _ => false,
+    }
+}
+
+/// Folders of the library folder that the Ponte makes; any other is not its.
+const OWN_FOLDERS: &[&str] = &["backups", "temp", "exportados"];
+/// Endings of the files the Ponte keeps beside its library.
+const OWN_FILE_ENDINGS: &[&str] = &[
+    ".sqlite3", "-wal", "-shm", "-journal", ".json", ".txt", ".lock", ".semeado", ".html", ".ico",
+    ".png", ".svg", ".ponte",
+];
+/// The most entries looked at in one library folder.
+const MAX_FOLDER_ENTRIES: usize = 5000;
+
+/// Whether `target` is, by what is really on the disk, a folder of a recovery
+/// library made by the Ponte that can be sent to the recycle bin without
+/// taking anything else with it.
+fn check_real_folder(home: &Path, target: &Path, own: Option<&Path>) -> Result<()> {
+    let nothing = "Nada foi apagado.";
+    // 1. A real folder, with the name the Ponte gives, beside the main one.
+    ensure!(
+        has_recovery_name(home, target),
+        "{} não tem o nome de uma pasta de acervo de recuperação do Ponte. {nothing}",
+        target.display()
+    );
+    let meta = std::fs::symlink_metadata(target)
+        .with_context(|| format!("Não foi possível olhar a pasta {}.", target.display()))?;
+    ensure!(
+        meta.is_dir() && !is_link(&meta),
+        "{} é um atalho ou ligação para outra pasta, não a pasta de um acervo; o Windows a seguiria ao apagar. {nothing}",
+        target.display()
+    );
+    let (real, real_home) = (real_path(target), real_path(home));
+    ensure!(
+        real.parent() == real_home.parent(),
+        "{} não está ao lado do acervo principal. {nothing}",
+        target.display()
+    );
+    // 2. Nothing it contains or is contained in: the main folder, the library
+    //    in use, the window's own.
+    let in_use = paths::follow_pointer(home).data_dir;
+    let protected = [Some(home), Some(in_use.as_path()), own];
+    for folder in protected.into_iter().flatten() {
+        let folder = real_path(folder);
+        ensure!(
+            real != folder && !folder.starts_with(&real) && !real.starts_with(&folder),
+            "Esta pasta contém, ou é, o acervo principal, o acervo em uso ou o aberto nesta janela ({}). {nothing}",
+            folder.display()
+        );
+    }
+    // 3. What is inside: no link, nothing the Ponte did not make.
+    let mut pending = vec![(target.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .with_context(|| format!("Não foi possível olhar dentro de {}.", dir.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = std::fs::symlink_metadata(&path)?;
+            ensure!(
+                !is_link(&meta),
+                "Dentro desta pasta há um atalho ou ligação ({}) para outro lugar; o Windows a seguiria ao apagar. {nothing}",
+                path.display()
+            );
+            seen += 1;
+            ensure!(
+                seen <= MAX_FOLDER_ENTRIES,
+                "Esta pasta tem itens demais para conferir antes de apagar. {nothing}"
+            );
+            if meta.is_dir() {
+                ensure!(
+                    depth > 0 || OWN_FOLDERS.iter().any(|own| name.eq_ignore_ascii_case(own)),
+                    "Dentro desta pasta há a pasta «{name}», que o Ponte não criou; apague este acervo pelo Windows se tiver certeza. {nothing}"
+                );
+                pending.push((path, depth + 1));
+            } else if depth == 0 {
+                let lower = name.to_lowercase();
+                ensure!(
+                    OWN_FILE_ENDINGS.iter().any(|end| lower.ends_with(end)),
+                    "Dentro desta pasta há o arquivo «{name}», que o Ponte não criou; apague este acervo pelo Windows se tiver certeza. {nothing}"
+                );
+            }
+        }
+    }
+    // 4. The marker and the database are what the Ponte writes.
+    let marker = read_marker(target);
+    ensure!(
+        marker.as_ref().is_some_and(|m| {
+            matches!(m.tipo.as_str(), "copia-local" | "copia-portatil")
+                && m.home().is_some_and(|h| paths::same_folder(&h, home))
+        }),
+        "A marca de acervo de recuperação desta pasta não é a que o Ponte escreve. {nothing}"
+    );
+    let db = paths::db_path_in(target);
+    let db_meta = std::fs::symlink_metadata(&db)
+        .with_context(|| format!("Não foi possível olhar {}.", db.display()))?;
+    ensure!(
+        db_meta.is_file() && !is_link(&db_meta),
+        "O arquivo do acervo desta pasta não é um arquivo comum. {nothing}"
+    );
+    let mut head = [0u8; 16];
+    let read = std::fs::File::open(&db).and_then(|mut file| file.read_exact(&mut head));
+    ensure!(
+        read.is_ok() && head == SQLITE_MAGIC,
+        "O arquivo do acervo desta pasta não é um banco de dados do Ponte. {nothing}"
+    );
+    let holds_documents = open_own_copy(&db)
+        .and_then(|conn| Ok(table_exists(&conn, "documents")? && table_exists(&conn, "tasks")?))
+        .unwrap_or(false);
+    ensure!(
+        holds_documents,
+        "O arquivo do acervo desta pasta não tem o conteúdo de um acervo do Ponte. {nothing}"
     );
     Ok(())
 }
@@ -1567,7 +1823,7 @@ pub fn delete_library_within(
 ) -> Result<&'static str> {
     deletable(home, target, own)?;
     recycler.check(target).map_err(refusal_of_recycle)?;
-    let guard = ensure_nobody_else_uses_within(home, target, own, wait)?;
+    let guard = ensure_nobody_else_uses_for(LibraryOperation::Delete, home, target, own, wait)?;
     // Again, now that nobody can change the pointer under us.
     deletable(home, target, own)?;
     let moved = recycler.recycle(target);

@@ -119,6 +119,16 @@ pub fn due(state: &State, today: NaiveDate, has_content: bool) -> bool {
 pub fn card_text(state: &State, today: NaiveDate) -> String {
     const WHY: &str = "Ela abre em qualquer computador, com a senha que você escolhe, e protege contra a perda deste computador ou desta conta do Windows.";
     match (state.last_copy, days_since(state, today)) {
+        // A date a day or two ahead (a clock that was set back): said as a
+        // date, never as a negative number of days.
+        (Some(last), Some(days)) if days <= 0 => format!(
+            "A última cópia portátil foi feita em {}. {WHY}",
+            last.format("%d/%m/%Y")
+        ),
+        (Some(last), Some(1)) => format!(
+            "A última cópia portátil foi feita há 1 dia ({}). {WHY}",
+            last.format("%d/%m/%Y")
+        ),
         (Some(last), Some(days)) => format!(
             "A última cópia portátil foi feita há {days} dias ({}). {WHY}",
             last.format("%d/%m/%Y")
@@ -127,17 +137,24 @@ pub fn card_text(state: &State, today: NaiveDate) -> String {
     }
 }
 
-/// Whether the library holds anything a portable copy would carry.
+/// Whether the library holds anything a portable copy would carry: the same
+/// inventory of what the copy takes (`Store::local_items_summary`: documents,
+/// tasks, projects, resources, attendances, items of the Lixeira, settings…),
+/// not what one screen happens to list.
 pub fn has_content(store: &crate::storage::Store) -> bool {
     store
-        .conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM documents)", [], |r| r.get(0))
-        .unwrap_or(false)
+        .local_items_summary()
+        .map(|held| held.is_some())
+        .unwrap_or(true)
 }
 
 /// After a portable copy was made on `today`: writes the date, and answers
-/// the warning to give the person when it could not be written.
+/// the warning to give the person when it could not be written (the reminder
+/// would go on without a word otherwise).
 pub fn after_export(data_dir: &Path, today: NaiveDate) -> Option<String> {
-    let _ = record_made(data_dir, today);
-    None
+    record_made(data_dir, today).err().map(|error| {
+        format!(
+            "A cópia portátil foi gravada, mas o Ponte não conseguiu guardar a data dela ({error:#}); o lembrete de cópia portátil pode continuar aparecendo."
+        )
+    })
 }

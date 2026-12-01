@@ -327,6 +327,16 @@ pub(crate) fn backfill_task_uids(conn: &mut Connection) -> Result<()> {
 pub(crate) fn task_is_trashed(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks t JOIN trash x ON (x.kind='task' AND x.item_id=t.id) OR (x.kind='document' AND x.item_id=t.document_id) WHERE t.id=?1)", [id], |r| r.get(0))?)
 }
+/// Whether the task is in the Recycle Bin only because its document is, and
+/// not trashed by itself: the one case where the reading of the tasks skips an
+/// unreadable one and nothing else fails on it before the document is restored.
+pub(crate) fn task_is_trashed_with_document(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN trash x ON x.kind='document' AND x.item_id=t.document_id WHERE t.id=?1) AND NOT EXISTS(SELECT 1 FROM trash x WHERE x.kind='task' AND x.item_id=?1)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
 pub(crate) fn decode_task_or_skip_trashed(
     conn: &Connection,
     id: i64,
@@ -340,7 +350,10 @@ pub(crate) fn decode_task_or_skip_trashed(
             if !task_is_trashed(conn, id)? {
                 return Err(error);
             }
-            eprintln!("Aviso: tarefa {id} na lixeira não pôde ser lida: {error}");
+            let reason = error
+                .downcast_ref::<serde_json::Error>()
+                .map_or_else(|| "não abriu".to_owned(), crate::recovery::json_problem);
+            eprintln!("Aviso: tarefa {id} na lixeira não pôde ser lida: {reason}");
             Ok(None)
         }
     }

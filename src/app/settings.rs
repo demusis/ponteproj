@@ -747,7 +747,7 @@ impl PonteApp {
             widgets::small_muted(
                 ui,
                 format!(
-                    "Ficam as {} cópias automáticas boas mais recentes e mais uma de cada uma das últimas {} semanas. Cada cópia é conferida como uma restauração conferiria; uma cópia que não passa fica guardada, mas não conta como boa, e nesse caso nenhuma é apagada. Antes de copiar, o Ponte confere se o disco tem espaço para a cópia e mais uma reserva para o acervo (um quarto do tamanho dele, pelo menos {}). As cópias que você faz com o botão acima e as do instalador nunca são apagadas pelo Ponte, e uma cópia automática que você fixar (na lista abaixo) também não.",
+                    "Ficam as {} cópias automáticas boas mais recentes e mais uma de cada uma das últimas {} semanas. Cada cópia é conferida como uma restauração conferiria; uma cópia que não passa fica guardada, mas não conta como boa, e nesse caso nenhuma é apagada. Antes de copiar, o Ponte confere se o disco tem espaço para a cópia e mais uma reserva para o acervo (um quarto do tamanho dele, pelo menos {}). As cópias que você faz com o botão acima e as do instalador nunca são apagadas pelo Ponte, e uma cópia automática que você fixar (na lista abaixo) também não: as fixadas se acumulam, além das que a limpeza mantém, e a lista mostra quanto espaço elas ocupam.",
                     crate::auto_backup::KEEP_RECENT,
                     crate::auto_backup::ANCHOR_WEEKS,
                     crate::auto_backup::human_size(crate::auto_backup::RESERVE_MIN)
@@ -812,6 +812,13 @@ impl PonteApp {
                             ui,
                             "Fixe a cópia que você quer guardar: a limpeza automática nunca apaga uma cópia fixada, e ela não tira o lugar das outras.",
                         );
+                        widgets::small_muted(
+                            ui,
+                            crate::auto_backup::pinned_notice(
+                                summary.pinned_count,
+                                summary.pinned_bytes,
+                            ),
+                        );
                         for copy in &summary.copies {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(format!(
@@ -822,8 +829,28 @@ impl PonteApp {
                                 if copy.fixada {
                                     pill(ui, "fixada", Tone::Info);
                                 }
+                                let _ = match copy.estado {
+                                    crate::auto_backup::CopyState::Good => None,
+                                    crate::auto_backup::CopyState::Changed => Some(pill(
+                                        ui,
+                                        "o arquivo mudou; não é mais a cópia registrada",
+                                        Tone::Warn,
+                                    )),
+                                    crate::auto_backup::CopyState::Missing => {
+                                        Some(pill(ui, "o arquivo sumiu", Tone::Warn))
+                                    }
+                                    crate::auto_backup::CopyState::NotGood => Some(pill(
+                                        ui,
+                                        "não conta mais como cópia boa",
+                                        Tone::Warn,
+                                    )),
+                                };
+                                // A pinned copy can always be unpinned; only a
+                                // copy that is still good can be pinned.
+                                let can = copy.fixada
+                                    || copy.estado == crate::auto_backup::CopyState::Good;
                                 let label = if copy.fixada { "Desafixar" } else { "Fixar" };
-                                if ui.add(widgets::quiet(label)).clicked() {
+                                if can && ui.add(widgets::quiet(label)).clicked() {
                                     pin_request = Some((copy.arquivo.clone(), !copy.fixada));
                                 }
                             });
@@ -855,7 +882,7 @@ impl PonteApp {
             self.set_auto_copy(automatic);
         }
         if let Some((file, pinned)) = pin_request {
-            self.pin_copy(&file, pinned);
+            self.pin_copy(&file, pinned, ui.ctx());
         }
         if let Some(folder) = open_folder {
             // The folder only exists after the first copy.
@@ -1094,7 +1121,7 @@ impl PonteApp {
         widgets::card(ui, |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new("Trocar de acervo não apaga nem altera nenhum deles: só muda qual o Ponte abre (a janela, o navegador e o instalador). Só o acervo em uso sincroniza; um acervo aberto para olhar nunca sincroniza. Para trocar, feche antes as outras janelas do Ponte. As versões anteriores do Ponte sempre abrem o acervo principal: antes de voltar a uma versão anterior, volte a usar o acervo principal aqui. Para liberar espaço, «Apagar este acervo…» move um acervo restaurado que não está em uso para a Lixeira do Windows (nunca o apaga de vez): de lá você pode recuperá-lo enquanto ela não for esvaziada. O acervo principal e o que está em uso não podem ser apagados por aqui.")
+                    RichText::new("Trocar de acervo não apaga nem altera nenhum deles: só muda qual o Ponte abre (a janela, o navegador e o instalador). Só o acervo em uso sincroniza; um acervo aberto para olhar nunca sincroniza. Para trocar, feche antes as outras janelas do Ponte. As versões anteriores do Ponte sempre abrem o acervo principal: antes de voltar a uma versão anterior, volte a usar o acervo principal aqui. Para liberar espaço, «Apagar este acervo…» move um acervo restaurado que não está em uso para a Lixeira do Windows (nunca o apaga de vez): de lá você pode recuperá-lo enquanto ela não for esvaziada. O acervo principal e o que está em uso não podem ser apagados por aqui, nem um acervo que guarda uma cópia fixada dentro dele (desafixe antes).")
                         .color(theme::c().muted),
                 )
                 .wrap(),
@@ -1121,8 +1148,8 @@ impl PonteApp {
                 let deleting = self
                     .library
                     .confirm_delete
-                    .as_deref()
-                    .is_some_and(|f| crate::paths::same_folder(f, &library.folder));
+                    .as_ref()
+                    .is_some_and(|(f, _)| crate::paths::same_folder(f, &library.folder));
                 if confirming {
                     ui.add(egui::Label::new(super::backup::ADOPTION_TEXT).wrap());
                     ui.horizontal_wrapped(|ui| {
@@ -1172,11 +1199,17 @@ impl PonteApp {
                             .add_enabled(idle, widgets::quiet("Apagar este acervo…"))
                             .clicked()
                     {
-                        ask_delete = Some(library.folder.clone());
+                        ask_delete = Some((library.folder.clone(), library.delete_confirmation()));
                     }
                 });
                 if deleting {
-                    ui.add(egui::Label::new(library.delete_confirmation()).wrap());
+                    let text = self
+                        .library
+                        .confirm_delete
+                        .as_ref()
+                        .map(|(_, text)| text.clone())
+                        .unwrap_or_default();
+                    ui.add(egui::Label::new(text).wrap());
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(idle, widgets::primary("Mover para a Lixeira"))
@@ -1191,9 +1224,19 @@ impl PonteApp {
                 }
             }
         });
-        if let Some(folder) = ask_delete {
-            self.library.confirm_delete = Some(folder);
-            self.library.confirm_switch = None;
+        if let Some((folder, text)) = ask_delete {
+            // Refused here, in words, what could not be deleted anyway (a
+            // pinned copy inside, a link, a folder the Ponte did not make).
+            let refusal = home
+                .as_deref()
+                .map(|home| crate::recovery::deletable(home, &folder, own.as_deref()));
+            match refusal {
+                Some(Err(error)) => self.error(format!("{error:#}")),
+                _ => {
+                    self.library.confirm_delete = Some((folder, text));
+                    self.library.confirm_switch = None;
+                }
+            }
         }
         if cancel_delete {
             self.library.confirm_delete = None;

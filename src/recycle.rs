@@ -4,10 +4,16 @@
 //! The shell deletes for good, without a word, when the disk has no recycle
 //! bin (a network share, a removable drive), when it is set to "Não mover
 //! arquivos para a Lixeira", when a policy turns the bin off, or when the
-//! folder is larger than the bin of that disk. So [`SystemRecycler::check`]
-//! looks at all of that BEFORE anything is touched ([`decide`]), and the move
-//! itself asks the shell to warn before any permanent deletion
-//! (`FOF_WANTNUKEWARNING`) instead of doing it silently.
+//! folder is larger than the bin of that disk. [`SystemRecycler::check`] looks
+//! at what it can BEFORE anything is touched ([`decide`]); but only the shell
+//! knows, at the moment, what it would do. So the move is made with
+//! `IFileOperation` and a progress sink that is asked before the item goes
+//! (`PreDeleteItem`): the shell says in its flags whether the item goes to the
+//! bin ([`TSF_DELETE_RECYCLE_IF_POSSIBLE`]), and the sink aborts the whole
+//! operation when it does not ([`pre_delete_allowed`]). Nothing is asked of
+//! the person (no confirmation, no window), there is no fallback to a
+//! permanent deletion, and the move counts as done only when the shell made
+//! the item in the bin AND the folder is gone from its place.
 
 use std::path::Path;
 
@@ -63,14 +69,14 @@ pub const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
 
 /// Whether the shell may go on with the deletion of an item whose flags
 /// (`PreDeleteItem`) are `flags`.
-pub fn pre_delete_allowed(_flags: u32) -> bool {
-    true
+pub fn pre_delete_allowed(flags: u32) -> bool {
+    flags & TSF_DELETE_RECYCLE_IF_POSSIBLE != 0
 }
 
 /// Whether a finished deletion really put the item in the recycle bin: the
 /// shell answered success and gave the item it made there.
-pub fn post_delete_recycled(_succeeded: bool, _item_in_bin: bool) -> bool {
-    true
+pub fn post_delete_recycled(succeeded: bool, item_in_bin: bool) -> bool {
+    succeeded && item_in_bin
 }
 
 /// `C:\` for a path on a drive letter (also written with the `\\?\` prefix);
@@ -87,19 +93,27 @@ pub fn drive_root(path: &Path) -> Option<String> {
 #[cfg(windows)]
 mod system {
     use super::{decide, drive_root, RecycleError, VolumeFacts};
+    use super::{post_delete_recycled, pre_delete_allowed};
+    use std::cell::Cell;
     use std::path::Path;
     use windows::core::PCWSTR;
+    use windows::core::{implement, Ref, HRESULT, PCWSTR as Pcwstr};
+    use windows::Win32::Foundation::{E_ABORT, RPC_E_CHANGED_MODE};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::System::Registry::{
         RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
     };
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-        FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+        FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+        IShellItem, SHCreateItemFromParsingName, FILEOPERATION_FLAGS, FOF_ALLOWUNDO,
+        FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     };
 
     const DRIVE_FIXED: u32 = 3;
-    /// The shell does not take longer paths (nor the `\\?\` form).
-    const MAX_SHELL_PATH: usize = 259;
+    /// `FOFX_RECYCLEONDELETE`: recycle on delete (Windows 8 and later).
+    const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -206,42 +220,186 @@ mod system {
         decide(&facts_of(&root), folder_bytes(folder))
     }
 
+    /// What the shell told while it worked.
+    #[derive(Default)]
+    struct Told {
+        /// An item that would have been deleted for good: aborted.
+        refused: Cell<bool>,
+        /// An item that was deleted and is not in the bin.
+        not_in_bin: Cell<bool>,
+    }
+
+    #[implement(IFileOperationProgressSink)]
+    struct Watcher<'a>(&'a Told);
+
+    #[allow(non_snake_case)]
+    impl IFileOperationProgressSink_Impl for Watcher_Impl<'_> {
+        fn StartOperations(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &Pcwstr,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostRenameItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &Pcwstr,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PreMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &Pcwstr,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &Pcwstr,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PreCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &Pcwstr,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &Pcwstr,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
+            if pre_delete_allowed(flags) {
+                Ok(())
+            } else {
+                self.0.refused.set(true);
+                Err(E_ABORT.into())
+            }
+        }
+        fn PostDeleteItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            result: HRESULT,
+            in_bin: Ref<IShellItem>,
+        ) -> windows::core::Result<()> {
+            if !post_delete_recycled(result.is_ok(), in_bin.is_some()) {
+                self.0.not_in_bin.set(true);
+            }
+            Ok(())
+        }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &Pcwstr) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostNewItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &Pcwstr,
+            _: &Pcwstr,
+            _: u32,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Sends `folder` to the recycle bin. Never deletes for good and never
+    /// asks: what the shell would delete for good it is told to leave alone.
     pub fn recycle(folder: &Path) -> Result<(), RecycleError> {
         let absolute = std::path::absolute(folder)
             .map_err(|e| RecycleError::Failed(format!("caminho inválido ({e})")))?;
-        drive_root(&absolute).ok_or(RecycleError::NoBin)?;
         let text = absolute.to_string_lossy();
-        let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
-        let text = text.trim_end_matches(['\\', '/']);
-        if text.encode_utf16().count() > MAX_SHELL_PATH {
-            return Err(RecycleError::Failed(
-                "o caminho da pasta é longo demais para a Lixeira do Windows".to_owned(),
-            ));
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        let text = text.trim_end_matches(['\\', '/']).to_owned();
+        let told = Told::default();
+        // COM for this thread: released only when this call started it.
+        // SAFETY: plain COM calls on this thread; every pointer is the one the
+        // call returned and the sink outlives the operation.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let started = initialized.is_ok();
+        if !started && initialized != RPC_E_CHANGED_MODE {
+            return Err(RecycleError::Failed(format!(
+                "o Windows não iniciou o movimento para a Lixeira ({initialized:?})"
+            )));
         }
-        // The shell wants the list of names to end with two NULs.
-        let mut from: Vec<u16> = text.encode_utf16().collect();
-        from.extend([0, 0]);
-        let mut operation = SHFILEOPSTRUCTW {
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(from.as_ptr()),
-            // To the recycle bin, and a warning (not a silent deletion) if the
-            // shell finds it would have to delete for good.
-            fFlags: (FOF_ALLOWUNDO.0
-                | FOF_NOCONFIRMATION.0
-                | FOF_NOERRORUI.0
-                | FOF_SILENT.0
-                | FOF_WANTNUKEWARNING.0) as u16,
-            ..Default::default()
-        };
-        // SAFETY: `operation` is initialized and `from` outlives the call.
-        let code = unsafe { SHFileOperationW(&mut operation) };
-        let aborted = operation.fAnyOperationsAborted.as_bool();
-        if code != 0 || aborted {
-            return Err(RecycleError::Failed(if aborted {
-                "o Windows não concluiu o movimento para a Lixeira".to_owned()
-            } else {
-                format!("o Windows recusou o movimento para a Lixeira (código {code:#x})")
-            }));
+        let performed = (|| -> windows::core::Result<()> {
+            // SAFETY: see above.
+            unsafe {
+                let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                operation.SetOperationFlags(FILEOPERATION_FLAGS(
+                    FOF_ALLOWUNDO.0
+                        | FOF_NOCONFIRMATION.0
+                        | FOF_NOERRORUI.0
+                        | FOF_SILENT.0
+                        | FOFX_RECYCLEONDELETE,
+                ))?;
+                let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                let item: IShellItem = SHCreateItemFromParsingName(Pcwstr(wide.as_ptr()), None)?;
+                let sink: IFileOperationProgressSink = Watcher(&told).into();
+                operation.DeleteItem(&item, &sink)?;
+                operation.PerformOperations()
+            }
+        })();
+        if started {
+            // SAFETY: pairs the successful `CoInitializeEx` above.
+            unsafe { CoUninitialize() };
+        }
+        if told.refused.get() {
+            return Err(RecycleError::NoBin);
+        }
+        if let Err(error) = performed {
+            return Err(RecycleError::Failed(format!(
+                "o Windows não concluiu o movimento para a Lixeira ({error})"
+            )));
+        }
+        if told.not_in_bin.get() {
+            return Err(RecycleError::Failed(
+                "o Windows não confirmou que a pasta foi para a Lixeira".to_owned(),
+            ));
         }
         if folder.exists() {
             return Err(RecycleError::Failed(

@@ -6,7 +6,7 @@
 //!
 //! - [`ContentType::Json`]: sealed JSON that decodes into the Rust type the
 //!   program writes there (a type with variants is its own enum);
-//! - [`ContentType::Lenient`] and [`ContentType::JsonUnlessTrashed`]: the
+//! - [`ContentType::Lenient`] and [`ContentType::JsonUnlessTrashedWithDocument`]: the
 //!   columns the program itself reads with tolerance. The check accepts
 //!   exactly what the reader accepts, no more and no less: a copy is never
 //!   refused for content the program would open and use;
@@ -51,9 +51,11 @@ pub enum ContentType {
     /// copy is only held to the seal, as the program is.
     Lenient,
     /// Sealed JSON of a Rust type that the program skips only while the row
-    /// is in the Recycle Bin (a warning); outside it, it is an error there
-    /// and here.
-    JsonUnlessTrashed(JsonCheck),
+    /// is in the Recycle Bin WITH ITS DOCUMENT (a warning, and restoring the
+    /// document says why it cannot while the task is unreadable). A row
+    /// trashed by itself is listed by the Lixeira, which fails on it, and
+    /// outside the Recycle Bin it is an error there: here too.
+    JsonUnlessTrashedWithDocument(JsonCheck),
     /// Sealed UTF-8 text.
     Text,
     /// Sealed free bytes, proved by the metadata of the row when there is one.
@@ -72,10 +74,28 @@ pub struct ContentEntry {
 /// The size of a SHA-256 digest.
 const SHA256: usize = 32;
 
+/// What is said of a JSON that is not what its column holds: the kind of
+/// problem and where, NEVER the text of the error, which may quote the value
+/// (a name, a number of a document) that was opened with the person's account.
+pub(crate) fn json_problem(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match error.classify() {
+        Category::Io => "não pôde ser lido",
+        Category::Syntax => "não é um JSON válido",
+        Category::Data => "tem um campo ou um tipo diferente do esperado",
+        Category::Eof => "termina antes da hora",
+    };
+    format!(
+        "o conteúdo {kind} (linha {}, coluna {})",
+        error.line(),
+        error.column()
+    )
+}
+
 fn json<T: DeserializeOwned>(plain: &[u8]) -> Result<(), String> {
     serde_json::from_slice::<T>(plain)
         .map(drop)
-        .map_err(|error| error.to_string())
+        .map_err(|error| json_problem(&error))
 }
 
 /// What the main computer keeps of an answered change: the receipt of the
@@ -92,7 +112,7 @@ fn sha256_of_metadata<T: DeserializeOwned>(
     fields: fn(&T) -> (&str, usize),
 ) -> Result<(), String> {
     let metadata: T = serde_json::from_slice(plain_metadata)
-        .map_err(|error| format!("metadados ilegíveis: {error}"))?;
+        .map_err(|error| format!("metadados ilegíveis: {}", json_problem(&error)))?;
     let (expected, size) = fields(&metadata);
     let actual = format!("{:x}", Sha256::digest(bytes));
     if !expected.eq_ignore_ascii_case(&actual) {
@@ -148,7 +168,7 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
     entry(
         "tasks",
         "payload",
-        ContentType::JsonUnlessTrashed(json::<crate::tasks::Task>),
+        ContentType::JsonUnlessTrashedWithDocument(json::<crate::tasks::Task>),
     ),
     entry(
         "files",
@@ -402,7 +422,7 @@ pub fn judge(
         // Not registered: the seal is all that can be said.
         None => Verdict::Good,
         Some(ContentType::Lenient) => Verdict::Good,
-        Some(ContentType::Json(check) | ContentType::JsonUnlessTrashed(check)) => {
+        Some(ContentType::Json(check) | ContentType::JsonUnlessTrashedWithDocument(check)) => {
             match check(&plain) {
                 Ok(()) => Verdict::Good,
                 Err(reason) => wrong(reason),

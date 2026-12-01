@@ -232,7 +232,8 @@ pub(super) struct LibraryPlace {
     pub(super) confirm_switch: Option<PathBuf>,
     /// The library of the list whose deletion (to the recycle bin) is being
     /// confirmed.
-    pub(super) confirm_delete: Option<PathBuf>,
+    /// With the text it was asked with (what goes with the folder is read once).
+    pub(super) confirm_delete: Option<(PathBuf, String)>,
     /// The local preference of the portable copy, read once and after each
     /// change (the card of Hoje asks every frame).
     pub(super) portable_reminder: Option<crate::copy_reminder::State>,
@@ -659,13 +660,38 @@ impl PonteApp {
         }
     }
 
-    /// "Fixar" / "Desafixar" on an automatic copy.
-    pub(super) fn pin_copy(&mut self, file: &str, pinned: bool) {
-        match auto_backup::set_pinned(&self.data_dir(), file, pinned) {
-            Ok(said) => self.message(said),
-            Err(error) => self.error(format!("{error:#}")),
+    /// "Fixar" / "Desafixar" on an automatic copy. Pinning checks the content
+    /// of the copy as a restore would (it reads the whole file): on the worker.
+    pub(super) fn pin_copy(&mut self, file: &str, pinned: bool, ctx: &egui::Context) {
+        let data_dir = self.data_dir();
+        if !pinned {
+            match auto_backup::set_pinned(&data_dir, file, false) {
+                Ok(said) => self.message(said),
+                Err(error) => self.error(format!("{error:#}")),
+            }
+            self.auto_copy.summary = None;
+            return;
         }
+        let file = file.to_owned();
+        self.spawn(
+            "Conferindo a cópia antes de fixá-la…".into(),
+            WorkKind::Backup,
+            move |_| {
+                WorkResult::CopyPinned(
+                    auto_backup::set_pinned(&data_dir, &file, true)
+                        .map_err(|error| format!("{error:#}")),
+                )
+            },
+            ctx,
+        );
+    }
+
+    pub(super) fn accept_copy_pinned(&mut self, result: std::result::Result<&'static str, String>) {
         self.auto_copy.summary = None;
+        match result {
+            Ok(said) => self.message(said),
+            Err(error) => self.error(error),
+        }
     }
 
     /// Whether the card of "Hoje" asks for a portable copy: the last one is
@@ -681,7 +707,13 @@ impl PonteApp {
         if self.library.superseded_by.is_some() || self.library.inspecting {
             return false;
         }
-        let has_content = !self.today.recent.is_empty() || !self.today.planning_tasks.is_empty();
+        // What a portable copy carries, not what one screen lists.
+        let has_content = self
+            .store
+            .cached("portable_copy_has_content", || {
+                Ok(crate::copy_reminder::has_content(&self.store))
+            })
+            .unwrap_or(true);
         let state = self.portable_reminder_state();
         crate::copy_reminder::due(&state, today, has_content)
     }
@@ -782,18 +814,25 @@ impl PonteApp {
     ) {
         match result {
             Ok(done) => {
-                // The day of the last portable copy: a local preference.
-                let _ = crate::copy_reminder::record_made(
-                    &self.data_dir(),
-                    chrono::Local::now().date_naive(),
-                );
-                self.library.portable_reminder = None;
-                self.message(format!(
+                // The day of the last portable copy: a local preference. When it
+                // cannot be written the person is told, and the card stops for
+                // this session anyway.
+                let today = chrono::Local::now().date_naive();
+                let warning = crate::copy_reminder::after_export(&self.data_dir(), today);
+                self.library.portable_reminder = Some(crate::copy_reminder::State {
+                    last_copy: Some(today),
+                    quiet_until: None,
+                });
+                let said = format!(
                     "Cópia portátil gravada em {} ({}, {}). Guarde a senha: sem ela a cópia não abre, e o Ponte não consegue recuperá-la.",
                     done.path.display(),
                     super::plural(done.documents, "documento", "documentos"),
                     auto_backup::human_size(done.bytes)
-                ));
+                );
+                match warning {
+                    Some(warning) => self.error(format!("{said} {warning}")),
+                    None => self.message(said),
+                }
             }
             Err(error) => self.error(format!("A cópia portátil não foi gravada. {error}")),
         }

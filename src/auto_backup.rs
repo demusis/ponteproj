@@ -1187,6 +1187,9 @@ pub enum CopyState {
     Changed,
     /// The file is gone.
     Missing,
+    /// The file is the one recorded, but the record says it is no longer a
+    /// good copy.
+    NotGood,
 }
 
 /// One automatic copy as the list shows it.
@@ -1230,6 +1233,11 @@ pub fn set_pinned(data_dir: &Path, file: &str, pinned: bool) -> Result<&'static 
             counts_as_recorded(&folder, entry),
             "«{file}» não é mais a cópia registrada (o arquivo mudou ou sumiu); ela não foi fixada."
         );
+        // The record says it was good when it was made; what is pinned is what
+        // is in the file now, checked as a restore would check it.
+        if let Some(problem) = owned_file(&folder, entry).and_then(|path| copy_problem(&path)) {
+            bail!("Esta cópia não conta como cópia boa: {problem} Ela não foi fixada.");
+        }
     }
     if entry.fixada != pinned {
         entry.fixada = pinned;
@@ -1242,24 +1250,42 @@ pub fn set_pinned(data_dir: &Path, file: &str, pinned: bool) -> Result<&'static 
     })
 }
 
-/// The good automatic copies recorded and present (still the recorded file),
-/// newest first.
+/// The automatic copies the list shows, newest first: the good ones that are
+/// still the file recorded, and EVERY pinned one, whatever became of it (a
+/// pinned copy that changed, vanished or stopped being good is shown as such,
+/// so the person can unpin it).
 fn good_copies(folder: &Path, manifest: &Manifest) -> Vec<CopyRow> {
     let mut rows: Vec<(u64, CopyRow)> = manifest
         .copias
         .iter()
-        .filter(|e| e.verificada && counts_as_recorded(folder, e))
-        .map(|e| {
-            (
-                e.sequencia,
-                CopyRow {
-                    arquivo: e.arquivo.clone(),
-                    criada_em: e.criada_em.clone(),
-                    bytes: e.bytes,
-                    fixada: e.fixada,
-                    estado: CopyState::Good,
-                },
-            )
+        .filter_map(|e| {
+            let recorded = counts_as_recorded(folder, e);
+            let estado = if !e.verificada {
+                CopyState::NotGood
+            } else if recorded {
+                CopyState::Good
+            } else if owned_file(folder, e).is_some_and(|file| file.is_file()) {
+                CopyState::Changed
+            } else {
+                CopyState::Missing
+            };
+            let shown = if e.fixada {
+                true
+            } else {
+                e.verificada && recorded
+            };
+            shown.then(|| {
+                (
+                    e.sequencia,
+                    CopyRow {
+                        arquivo: e.arquivo.clone(),
+                        criada_em: e.criada_em.clone(),
+                        bytes: e.bytes,
+                        fixada: e.fixada,
+                        estado,
+                    },
+                )
+            })
         })
         .collect();
     rows.sort_by_key(|(sequence, _)| std::cmp::Reverse(*sequence));
@@ -1274,9 +1300,41 @@ pub fn copies(data_dir: &Path) -> Vec<CopyRow> {
         .unwrap_or_default()
 }
 
-/// What the screen says of the pinned copies.
-pub fn pinned_notice(_count: usize, _bytes: u64) -> String {
-    String::new()
+/// What the screen says of the pinned copies: they are never cleaned
+/// automatically, they pile up above the ones the cleaning keeps, and how much
+/// room they take.
+pub fn pinned_notice(count: usize, bytes: u64) -> String {
+    const RULE: &str = "As cópias fixadas nunca são apagadas pela limpeza automática: elas se acumulam, além das que a limpeza mantém, e ocupam espaço no disco até você desafixá-las.";
+    match count {
+        0 => RULE.to_owned(),
+        1 => format!(
+            "Você tem 1 cópia fixada, que ocupa {}. {RULE}",
+            human_size(bytes)
+        ),
+        n => format!(
+            "Você tem {n} cópias fixadas, que ocupam {}. {RULE}",
+            human_size(bytes)
+        ),
+    }
+}
+
+/// What the folder of automatic copies of a library records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredCopies {
+    pub count: usize,
+    pub pinned: usize,
+    pub bytes: u64,
+}
+
+/// The automatic copies the record of `data_dir` lists (`Err`: it exists and
+/// cannot be read, so nothing can be said of what it holds).
+pub fn stored_copies(data_dir: &Path) -> std::result::Result<StoredCopies, String> {
+    let manifest = read_manifest(&folder(data_dir).join(MANIFEST))?;
+    Ok(StoredCopies {
+        count: manifest.copias.len(),
+        pinned: manifest.copias.iter().filter(|e| e.fixada).count(),
+        bytes: manifest.copias.iter().map(|e| e.bytes).sum(),
+    })
 }
 
 /// What the card shows.
@@ -1335,9 +1393,13 @@ pub fn summary(data_dir: &Path) -> Summary {
             .filter(|bad| newest_good.is_none_or(|good| good < bad.sequencia))
             .map(|bad| (bad.criada_em.clone(), bad.problema.clone()));
     }
-    summary.copies = read_manifest(&folder.join(MANIFEST))
-        .map(|manifest| good_copies(&folder, &manifest))
-        .unwrap_or_default();
+    if let Ok(manifest) = read_manifest(&folder.join(MANIFEST)) {
+        summary.copies = good_copies(&folder, &manifest);
+        for entry in manifest.copias.iter().filter(|e| e.fixada) {
+            summary.pinned_count += 1;
+            summary.pinned_bytes += entry.bytes;
+        }
+    }
     summary.folder = folder;
     summary
 }
