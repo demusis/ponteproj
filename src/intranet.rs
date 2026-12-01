@@ -680,7 +680,7 @@ pub(crate) const PROJECTS_SCHEMA: i64 = 21;
 /// number here; `None` when this library numbers the kind as the copy does,
 /// so the number is the same), or of any row here with the same content.
 /// The hash decides: bytes that do not match it are never reused.
-fn reusable_blob(
+pub(crate) fn reusable_blob(
     held: &BTreeMap<i64, (String, Vec<u8>)>,
     by_identity: Option<&std::collections::HashMap<i64, i64>>,
     copy_id: i64,
