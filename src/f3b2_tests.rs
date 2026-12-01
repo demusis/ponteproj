@@ -337,8 +337,15 @@ fn f3_0b_orphan_sources_stay_distinct() {
     }
     let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
     assert_eq!(distinct.len(), 4, "{keys:?}");
-    for s in materials {
-        assert_eq!((s.document_id, s.capture_id), (0, 0), "{s:?}");
+    for (i, s) in materials.iter().enumerate() {
+        // A file that is gone takes every number to 0; an attachment that is
+        // gone leaves the document and the capture alive, with their numbers
+        // here: the one shape of a retired source (review R1).
+        if i < 2 {
+            assert_eq!((s.document_id, s.capture_id), (0, 0), "{s:?}");
+        } else {
+            assert!(s.document_id > 0 && s.capture_id > 0, "{s:?}");
+        }
         assert_eq!(s.file_id.unwrap_or(0), 0, "{s:?}");
         assert!(!crate::evidence::is_attachment_source(s), "{s:?}");
     }
