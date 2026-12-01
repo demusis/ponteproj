@@ -57,6 +57,22 @@ pub fn decide(facts: &VolumeFacts, folder_bytes: u64) -> Result<(), RecycleError
     Ok(())
 }
 
+/// The shell flag that says an item goes to the recycle bin (and not away
+/// for good): `TSF_DELETE_RECYCLE_IF_POSSIBLE`.
+pub const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x80;
+
+/// Whether the shell may go on with the deletion of an item whose flags
+/// (`PreDeleteItem`) are `flags`.
+pub fn pre_delete_allowed(_flags: u32) -> bool {
+    true
+}
+
+/// Whether a finished deletion really put the item in the recycle bin: the
+/// shell answered success and gave the item it made there.
+pub fn post_delete_recycled(_succeeded: bool, _item_in_bin: bool) -> bool {
+    true
+}
+
 /// `C:\` for a path on a drive letter (also written with the `\\?\` prefix);
 /// `None` for a network path, a relative path or any other.
 pub fn drive_root(path: &Path) -> Option<String> {

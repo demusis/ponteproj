@@ -2275,6 +2275,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

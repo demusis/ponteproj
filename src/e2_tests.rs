@@ -559,14 +559,27 @@ fn e2_trashed_task_of_another_shape_is_a_good_copy_but_a_live_one_is_not() {
         recovery::verify_sealed_strict(&conn).unwrap().is_err(),
         "outside the trash the program fails on it"
     );
+    // Trashed itself: the list of the Lixeira fails on it (E2-1), so it is no
+    // good copy either.
     conn.execute(
         "INSERT INTO trash(kind,item_id,document_id,deleted_at) VALUES('task',?1,?2,'2026-11-22T10:00:00Z')",
         rusqlite::params![id, doc],
     )
     .unwrap();
+    assert!(
+        recovery::verify_sealed_strict(&conn).unwrap().is_err(),
+        "the list of the Lixeira fails on a task trashed itself"
+    );
+    // Trashed with its document: the program skips it everywhere.
+    conn.execute("DELETE FROM trash", []).unwrap();
+    conn.execute(
+        "INSERT INTO trash(kind,item_id,document_id,deleted_at) VALUES('document',?1,?1,'2026-11-22T10:00:00Z')",
+        rusqlite::params![doc],
+    )
+    .unwrap();
     recovery::verify_sealed_strict(&conn)
         .unwrap()
-        .expect("in the trash the program skips it");
+        .expect("with its document in the trash the program skips it");
 }
 
 /// A2/A3: the person reads the name of the table as they know it, and the

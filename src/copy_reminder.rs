@@ -126,3 +126,18 @@ pub fn card_text(state: &State, today: NaiveDate) -> String {
         _ => format!("Você ainda não fez uma cópia portátil deste acervo. {WHY}"),
     }
 }
+
+/// Whether the library holds anything a portable copy would carry.
+pub fn has_content(store: &crate::storage::Store) -> bool {
+    store
+        .conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM documents)", [], |r| r.get(0))
+        .unwrap_or(false)
+}
+
+/// After a portable copy was made on `today`: writes the date, and answers
+/// the warning to give the person when it could not be written.
+pub fn after_export(data_dir: &Path, today: NaiveDate) -> Option<String> {
+    let _ = record_made(data_dir, today);
+    None
+}

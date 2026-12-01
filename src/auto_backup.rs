@@ -1178,9 +1178,21 @@ pub const PINNED_MESSAGE: &str = "Cópia fixada: ela não será apagada pela lim
 pub const UNPINNED_MESSAGE: &str =
     "Cópia desafixada: a limpeza automática volta a poder apagá-la quando ela sair das que ficam.";
 
+/// What is known of the file of a copy in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyState {
+    /// Still the file recorded.
+    Good,
+    /// Present, but no longer the file recorded.
+    Changed,
+    /// The file is gone.
+    Missing,
+}
+
 /// One automatic copy as the list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyRow {
+    pub estado: CopyState,
     pub arquivo: String,
     pub criada_em: String,
     pub bytes: u64,
@@ -1245,6 +1257,7 @@ fn good_copies(folder: &Path, manifest: &Manifest) -> Vec<CopyRow> {
                     criada_em: e.criada_em.clone(),
                     bytes: e.bytes,
                     fixada: e.fixada,
+                    estado: CopyState::Good,
                 },
             )
         })
@@ -1259,6 +1272,11 @@ pub fn copies(data_dir: &Path) -> Vec<CopyRow> {
     read_manifest(&folder.join(MANIFEST))
         .map(|manifest| good_copies(&folder, &manifest))
         .unwrap_or_default()
+}
+
+/// What the screen says of the pinned copies.
+pub fn pinned_notice(_count: usize, _bytes: u64) -> String {
+    String::new()
 }
 
 /// What the card shows.
@@ -1276,6 +1294,9 @@ pub struct Summary {
     /// The good copies recorded and present, newest first (E3: the list with
     /// the pins).
     pub copies: Vec<CopyRow>,
+    /// How many pinned copies there are and the space they take.
+    pub pinned_count: usize,
+    pub pinned_bytes: u64,
     pub state: State,
 }
 

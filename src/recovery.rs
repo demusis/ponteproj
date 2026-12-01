@@ -1169,7 +1169,7 @@ const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
 
 /// Why a lock was not taken.
-enum LockFailure {
+pub(crate) enum LockFailure {
     /// Another process holds it, and still did when the wait ended.
     Held,
     /// The file could not be used (permissions, a folder that does not exist).
@@ -1249,15 +1249,38 @@ pub fn hold_browser_request_within(
     home: &Path,
     wait: std::time::Duration,
 ) -> std::result::Result<BrowserRequestGuard, String> {
-    let taken = retry_unusable(UNUSABLE_TRIES, UNUSABLE_PAUSE, || {
-        take_lock(home, FILE_SHARE_READ | FILE_SHARE_WRITE, wait)
+    hold_browser_request_using(
+        home,
+        wait,
+        UNUSABLE_TRIES,
+        UNUSABLE_PAUSE,
+        &mut |share, wait| take_lock(home, share, wait),
+    )
+}
+
+/// What the browser hears while a switch or a deletion holds the lock.
+const BUSY_FOR_BROWSER: &str = "O acervo deste computador está sendo trocado agora, e nada foi importado. Clique em Repetir em alguns segundos.";
+
+/// [`hold_browser_request_within`] with the way of taking the lock given
+/// (`take(share, wait)`), and how many times and how often a cause that
+/// may pass is tried again (the tests stand in for the file system).
+pub(crate) fn hold_browser_request_using(
+    home: &Path,
+    wait: std::time::Duration,
+    tries: u32,
+    pause: std::time::Duration,
+    take: &mut dyn FnMut(
+        u32,
+        std::time::Duration,
+    ) -> std::result::Result<std::fs::File, LockFailure>,
+) -> std::result::Result<BrowserRequestGuard, String> {
+    let _ = home;
+    let taken = retry_unusable(tries, pause, || {
+        take(FILE_SHARE_READ | FILE_SHARE_WRITE, wait)
     });
     match taken {
         Ok(file) => Ok(BrowserRequestGuard { _file: Some(file) }),
-        Err(LockFailure::Held) => Err(
-            "O acervo deste computador está sendo trocado agora, e nada foi importado. Clique em Repetir em alguns segundos.".to_owned(),
-        ),
-        // See the heading: the request goes on, as before this lock.
+        Err(LockFailure::Held) => Err(BUSY_FOR_BROWSER.to_owned()),
         Err(LockFailure::Unusable(_)) => Ok(BrowserRequestGuard { _file: None }),
     }
 }
@@ -1623,6 +1646,106 @@ pub fn run_command_with(source: &Path, progress: &dyn Fn(AssemblyStep)) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- E2-4 / A6: what the host does when the lock file cannot be used ----
+
+    fn unusable() -> LockFailure {
+        LockFailure::Unusable(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+
+    fn no_wait() -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    /// A cause that passes: the same file that was refused is taken after a
+    /// few tries, and the request goes on WITH the lock.
+    #[test]
+    fn e2r_a_passing_cause_ends_with_the_lock_taken() {
+        let calls = std::cell::Cell::new(0u32);
+        let guard =
+            hold_browser_request_using(Path::new("."), no_wait(), 3, no_wait(), &mut |share, _| {
+                calls.set(calls.get() + 1);
+                if share != 0 && calls.get() <= 2 {
+                    Err(unusable())
+                } else {
+                    Ok(tempfile::tempfile().unwrap())
+                }
+            })
+            .unwrap();
+        assert!(guard._file.is_some());
+    }
+
+    /// The tries ran out but the file is usable now (the exclusive probe the
+    /// switch itself makes works): the host does not go on without the lock.
+    #[test]
+    fn e2r_a_cause_that_passed_after_the_last_try_is_not_a_reason_to_go_on_without() {
+        let shared_calls = std::cell::Cell::new(0u32);
+        let guard =
+            hold_browser_request_using(Path::new("."), no_wait(), 2, no_wait(), &mut |share, _| {
+                if share == 0 {
+                    return Ok(tempfile::tempfile().unwrap());
+                }
+                shared_calls.set(shared_calls.get() + 1);
+                if shared_calls.get() <= 2 {
+                    Err(unusable())
+                } else {
+                    Ok(tempfile::tempfile().unwrap())
+                }
+            })
+            .unwrap();
+        assert!(guard._file.is_some(), "seguiu sem a trava");
+    }
+
+    /// The tries ran out and the switch holds the file: refused, to be asked
+    /// again.
+    #[test]
+    fn e2r_a_lock_that_turns_out_busy_refuses_the_request() {
+        let error =
+            hold_browser_request_using(Path::new("."), no_wait(), 2, no_wait(), &mut |share, _| {
+                if share == 0 {
+                    Err(LockFailure::Held)
+                } else {
+                    Err(unusable())
+                }
+            })
+            .unwrap_err();
+        assert!(error.contains("nada foi importado"), "{error}");
+    }
+
+    /// A lasting cause: the switch would fail the same way on the same file,
+    /// so no switch can happen and the request goes on, as before the lock.
+    #[test]
+    fn e2r_a_lasting_cause_lets_the_request_go_on() {
+        let probes = std::cell::Cell::new(0u32);
+        let guard =
+            hold_browser_request_using(Path::new("."), no_wait(), 2, no_wait(), &mut |share, _| {
+                if share == 0 {
+                    probes.set(probes.get() + 1);
+                }
+                Err(unusable())
+            })
+            .unwrap();
+        assert!(guard._file.is_none());
+        assert!(
+            probes.get() >= 1,
+            "o host não perguntou se a troca também falharia"
+        );
+    }
+
+    /// First use: the main folder does not exist yet, and the host makes it so
+    /// the lock can be taken (it did not, and went on without).
+    #[cfg(windows)]
+    #[test]
+    fn e2r_the_host_makes_the_main_folder_to_take_the_lock() {
+        let local = tempfile::tempdir().unwrap();
+        let home = local.path().join("PonteProj");
+        let guard = hold_browser_request_within(&home, std::time::Duration::from_secs(1)).unwrap();
+        assert!(guard._file.is_some());
+        assert!(home.is_dir());
+        // A switch now finds the lock taken.
+        assert!(ensure_nobody_else_uses_within(&home, &home, None, no_wait()).is_err());
+    }
+
     use crate::intranet::{IntranetConfig, IntranetMode};
 
     fn capture(number: &str) -> crate::model::Capture {

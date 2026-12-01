@@ -111,6 +111,9 @@ mod e2_tests;
 /// E3 of the 0.54: pinned copies, deleting an old library, progress of the restore and the reminder (tests only).
 #[cfg(test)]
 mod e3_tests;
+/// Review of E3 and of the fixes of E2 (tests only).
+#[cfg(test)]
+mod e3r_tests;
 #[cfg(test)]
 mod f1_inventory;
 #[cfg(test)]

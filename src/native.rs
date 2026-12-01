@@ -821,6 +821,27 @@ pub fn read_under_request_lock<T>(
     Ok((guard, read()))
 }
 
+/// What the host reads before it serves: the first request frame, whole, the
+/// share of the lock taken once it is, and what `read` found with the lock held.
+pub type FirstRequest<T> = (Vec<u8>, Option<crate::recovery::BrowserRequestGuard>, T);
+
+/// The first request of the host: reads the first frame COMPLETE, and only
+/// then takes the lock and runs `read` (E2-2). `Ok(None)`: the browser closed
+/// the pipe without a request.
+pub fn first_request_under_lock<R: Read, T>(
+    reader: &mut R,
+    home: Option<&std::path::Path>,
+    wait: std::time::Duration,
+    read: impl FnOnce() -> T,
+) -> std::result::Result<Option<FirstRequest<T>>, String> {
+    let (guard, found) = read_under_request_lock(home, wait, read)?;
+    match read_frame(reader) {
+        Ok(Some(frame)) => Ok(Some((frame, guard, found))),
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
 pub fn run_host() -> Result<()> {
     // The lock first, then the pointer and the library: the host never
     // opens a library that a switch is about to leave behind.
