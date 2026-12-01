@@ -158,7 +158,7 @@ fn f2a_11_an_earlier_copy_is_looked_for_before_the_room_is_counted() {
     let opened = Store::open(&path);
     hooks::FREE_SPACE.with(|h| h.borrow_mut().take());
     opened.expect("a abertura segue");
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
     assert_eq!(copies(&path).len(), 1, "{:?}", copies(&path));
 }
 
@@ -187,27 +187,29 @@ fn f2a_11_a_library_opened_by_a_network_path_migrates() {
         return;
     };
     let store = Store::open(&unc).expect("abre pelo caminho de rede");
-    assert_eq!(test_support::user_version(&local).unwrap(), 22);
+    assert_eq!(test_support::user_version(&local).unwrap(), 23);
     assert_eq!(copies(&local).len(), 1, "{:?}", copies(&local));
     drop(store);
 }
 
 /// F2A-07. The free space cannot be measured, at every opening: the library
-/// still opens, as it was (schema 21), with a notice that says why, its
-/// queue intact and usable (a change saved meanwhile is queued too); the
-/// first opening that can measure moves it to 22 with the whole queue.
+/// still opens, only for consulting (N3a: schema 21 as it was, nothing
+/// written), with a notice that says why, its queue intact (a change saved
+/// meanwhile is refused with the phrase of the notice); the first opening
+/// that can measure moves it to 23 with the whole queue.
 #[test]
 fn f2a_07_a_persistent_measure_failure_opens_the_library_at_21() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("acervo.sqlite3");
     library_21_with_queue(&path);
     let mut initial = None;
-    for attempt in 0..3 {
+    for _ in 0..3 {
         hooks::FREE_SPACE
             .with(|h| *h.borrow_mut() = Some(Err(std::io::Error::other("volume indisponível"))));
         let opened = Store::open(&path);
         hooks::FREE_SPACE.with(|h| h.borrow_mut().take());
         let mut store = opened.expect("o acervo abre mesmo sem medir o espaço");
+        assert!(store.consulta().is_some());
         let notice = store.take_upgrade_notice().expect("um aviso diz por quê");
         assert!(
             notice.contains("não foi possível medir o espaço livre"),
@@ -215,26 +217,22 @@ fn f2a_07_a_persistent_measure_failure_opens_the_library_at_21() {
         );
         assert_eq!(test_support::user_version(&path).unwrap(), 21);
         let queued = store.list_offline_outbox().unwrap().len();
-        let initial = *initial.get_or_insert(queued);
-        assert!(initial >= 1);
-        assert_eq!(queued, initial + attempt, "a fila mudou");
-        // A new record each time (never merged with a queued change).
-        store
-            .import_capture(&capture(
-                &format!("SEFAZ-PRO-2026/0060{attempt}"),
-                "Feito com o acervo na versão anterior.",
-            ))
-            .unwrap();
-        assert_eq!(store.list_offline_outbox().unwrap().len(), queued + 1);
+        assert_eq!(queued, *initial.get_or_insert(queued), "a fila mudou");
+        assert!(queued >= 1);
+        let error = store
+            .import_capture(&capture("SEFAZ-PRO-2026/00600", "Feito em consulta."))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("só para consulta"),
+            "{error:#}"
+        );
+        assert_eq!(store.list_offline_outbox().unwrap().len(), queued);
     }
     assert!(copies(&path).is_empty(), "{:?}", copies(&path));
     let mut store = Store::open(&path).unwrap();
     assert_eq!(store.take_upgrade_notice(), None);
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
-    assert_eq!(
-        store.list_offline_outbox().unwrap().len(),
-        initial.unwrap() + 3
-    );
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
+    assert_eq!(store.list_offline_outbox().unwrap().len(), initial.unwrap());
     let problems = test_support::invariant_problems(&store.conn).unwrap();
     assert!(problems.is_empty(), "{problems:?}");
 }

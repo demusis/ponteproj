@@ -6441,11 +6441,11 @@ mod tests {
     }
 
     /// F2a: a phone library of schema 21 (Ponte de bolso 0.27), with a note
-    /// still queued, is moved to schema 22 by the core at opening (every row
+    /// still queued, is moved to schema 23 by the core at opening (every row
     /// gets its identity, the copy is kept beside it) and keeps exchanging
     /// the same format-8 file with a computer.
     #[test]
-    fn a_phone_library_of_schema_21_migrates_to_22_and_keeps_syncing() {
+    fn a_phone_library_of_schema_21_migrates_to_23_and_keeps_syncing() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Dir::new();
         let (mut computer, drive, id) = first_transport(&dir.0);
@@ -6468,13 +6468,13 @@ mod tests {
         let mut phone = Store::open(&path).unwrap();
         let (version, problems, idents) =
             ponteproj::idents::test_support::check_library(&path).unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(idents > 0);
         let copies: Vec<String> = std::fs::read_dir(dir.0.join("backups"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("antes-do-acervo-22-") && n.ends_with(".sqlite3"))
+            .filter(|n| n.starts_with("antes-do-acervo-23-") && n.ends_with(".sqlite3"))
             .collect();
         assert_eq!(copies.len(), 1, "{copies:?}");
 

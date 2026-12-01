@@ -604,7 +604,11 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     // The library opened as it was (its update could not be done now): the
     // person sees why; the next opening tries again.
     if let Some(notice) = app.store.take_upgrade_notice() {
-        app.error(notice);
+        if app.store.consulta().is_some() {
+            app.consult_notice(notice);
+        } else {
+            app.error(notice);
+        }
     }
     app.library = backup::LibraryPlace::detect(&resolution, &data_dir);
     app.requests_dir = window.is_some().then_some(data_dir);
@@ -620,43 +624,47 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     if let Some(notice) = opening_notice {
         app.error(notice);
     }
-    // Personal templates of versions before 0.20 become work templates.
-    match app.store.migrate_personal_templates() {
-        Ok((0, problems)) if problems.is_empty() => {}
-        Ok((count, problems)) => {
-            if problems.is_empty() {
-                app.message(if count == 1 {
-                    "1 modelo pessoal de versões anteriores foi levado para a área Modelos.".to_owned()
+    // Nothing of what writes at the start runs while the library is open
+    // only for consulting.
+    if app.store.consulta().is_none() {
+        // Personal templates of versions before 0.20 become work templates.
+        match app.store.migrate_personal_templates() {
+            Ok((0, problems)) if problems.is_empty() => {}
+            Ok((count, problems)) => {
+                if problems.is_empty() {
+                    app.message(if count == 1 {
+                        "1 modelo pessoal de versões anteriores foi levado para a área Modelos.".to_owned()
+                    } else {
+                        format!("{count} modelos pessoais de versões anteriores foram levados para a área Modelos.")
+                    });
                 } else {
-                    format!("{count} modelos pessoais de versões anteriores foram levados para a área Modelos.")
-                });
-            } else {
-                app.error(format!(
-                    "{}; não foi possível converter os demais: {}",
-                    plural(
-                        count,
-                        "modelo antigo foi convertido",
-                        "modelos antigos foram convertidos"
-                    ),
-                    problems.join("; ")
-                ));
+                    app.error(format!(
+                        "{}; não foi possível converter os demais: {}",
+                        plural(
+                            count,
+                            "modelo antigo foi convertido",
+                            "modelos antigos foram convertidos"
+                        ),
+                        problems.join("; ")
+                    ));
+                }
             }
+            Err(error) => app.error(format!(
+                "Os modelos pessoais antigos não puderam ser convertidos: {error}"
+            )),
         }
-        Err(error) => app.error(format!(
-            "Os modelos pessoais antigos não puderam ser convertidos: {error}"
-        )),
-    }
-    // E-mails imported by 0.22–0.23 (numbered MANUAL-) get their own numbering.
-    match crate::storage::renumber_imported_emails(&mut app.store) {
-        Ok(0) => {}
-        Ok(count) => app.message(if count == 1 {
-            "1 e-mail importado antes desta versão passou a ter número próprio (EMAIL-ano/sequência).".to_owned()
-        } else {
-            format!("{count} e-mails importados antes desta versão passaram a ter número próprio (EMAIL-ano/sequência).")
-        }),
-        Err(error) => app.error(format!(
-            "Os e-mails importados não puderam receber número próprio: {error}"
-        )),
+        // E-mails imported by 0.22–0.23 (numbered MANUAL-) get their own numbering.
+        match crate::storage::renumber_imported_emails(&mut app.store) {
+            Ok(0) => {}
+            Ok(count) => app.message(if count == 1 {
+                "1 e-mail importado antes desta versão passou a ter número próprio (EMAIL-ano/sequência).".to_owned()
+            } else {
+                format!("{count} e-mails importados antes desta versão passaram a ter número próprio (EMAIL-ano/sequência).")
+            }),
+            Err(error) => app.error(format!(
+                "Os e-mails importados não puderam receber número próprio: {error}"
+            )),
+        }
     }
     app.load_ai_config();
     app.refresh();
@@ -1172,6 +1180,9 @@ enum NoticeAction {
     Restore(crate::trash::Target),
     /// Open Ajustes ▸ Lixeira.
     OpenTrash,
+    /// "Tentar de novo": the library is open only for consulting; the
+    /// update is tried again.
+    RetryUpdate,
 }
 
 /// Where the person was before a document was opened for them, so the ficha
@@ -1729,12 +1740,47 @@ impl PonteApp {
     }
 
     fn error(&mut self, text: impl Into<String>) {
+        let mut text = text.into();
+        // A write SQLite refused in a library open only for consulting is
+        // told in the words of the notice, not in SQLite's.
+        if self.store.consulta().is_some() && text.contains("readonly database") {
+            text = crate::storage::CONSULT_PHRASE.to_owned();
+        }
         self.notice = Some(Notice {
-            text: text.into(),
+            text,
             error: true,
             since: Instant::now(),
             action: None,
         });
+    }
+
+    /// The notice of a library that opened only for consulting: it stays
+    /// until the person acts, with the button "Tentar de novo".
+    fn consult_notice(&mut self, text: String) {
+        self.notice = Some(Notice {
+            text,
+            error: true,
+            since: Instant::now(),
+            action: Some(("Tentar de novo".to_owned(), NoticeAction::RetryUpdate)),
+        });
+    }
+
+    /// "Tentar de novo": the update of the library again, in this window.
+    fn retry_library_update(&mut self) {
+        match self.store.retry_update(&self.db_path.clone()) {
+            Ok(()) => {
+                if self.store.consulta().is_some() {
+                    let notice = self.store.take_upgrade_notice().unwrap_or_default();
+                    self.consult_notice(notice);
+                } else {
+                    self.refresh();
+                    self.message("O acervo foi atualizado e já pode ser alterado.");
+                }
+            }
+            Err(error) => self.error(format!(
+                "Não foi possível abrir o acervo de novo: {error:#}"
+            )),
+        }
     }
 
     /// The button of a notice was pressed.
@@ -1747,6 +1793,7 @@ impl PonteApp {
                 }
                 Err(error) => self.error(format!("Não foi possível reabrir a tarefa: {error}")),
             },
+            NoticeAction::RetryUpdate => self.retry_library_update(),
             NoticeAction::OpenTrash => {
                 self.navigate(Leave::Settings);
                 if self.area == Area::Settings {

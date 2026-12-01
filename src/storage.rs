@@ -1116,24 +1116,26 @@ impl Store {
         // started) opens it for consulting, never with an error (RF20).
         let mut consult: Option<Consulta> = None;
         let first = (|| -> Result<()> {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(pause) = crate::idents::hooks::BEFORE_OPEN_TX.with(|h| h.borrow_mut().take()) {
-            pause();
-        }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            version <= LIBRARY_SCHEMA,
-            "Este acervo foi criado por uma versão mais nova do Ponte."
-        );
-        if version == 0 {
-            let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0))?;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(pause) =
+                crate::idents::hooks::BEFORE_OPEN_TX.with(|h| h.borrow_mut().take())
+            {
+                pause();
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             ensure!(
+                version <= LIBRARY_SCHEMA,
+                "Este acervo foi criado por uma versão mais nova do Ponte."
+            );
+            if version == 0 {
+                let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0))?;
+                ensure!(
                 tables == 0,
                 "Este acervo não tem versão e contém dados desconhecidos; ele não será modificado."
             );
-            tx.execute_batch(
-                "CREATE TABLE documents (
+                tx.execute_batch(
+                    "CREATE TABLE documents (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     identity_hash BLOB NOT NULL UNIQUE,
                     latest_capture_id INTEGER,
@@ -1177,10 +1179,10 @@ impl Store {
                 CREATE INDEX drafts_document ON drafts(document_id,id);
                 CREATE INDEX analyses_document ON analyses(document_id,id);
                 PRAGMA user_version=1;",
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
         })();
         match first {
             Ok(()) => {}
@@ -1295,6 +1297,19 @@ impl Store {
         self.conn.pragma_update(None, "query_only", "ON")?;
         self.consulta = Some(consult);
         Ok(self)
+    }
+
+    /// "Tentar de novo": opens the library at `path` once more, which tries
+    /// the update again, and takes the new connection (and the state of the
+    /// opening: consult mode or not, the notice) in place of this one's. The
+    /// settings the application gave this store stay as they are.
+    pub fn retry_update(&mut self, path: &Path) -> Result<()> {
+        let mut fresh = Self::open(path)?;
+        std::mem::swap(&mut self.conn, &mut fresh.conn);
+        self.consulta = fresh.consulta.take();
+        self.upgrade_notice = fresh.upgrade_notice.take();
+        self.read_cache = Default::default();
+        Ok(())
     }
 
     /// Refuses, in the words of the notice, what writes (or sends) while the

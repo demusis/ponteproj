@@ -4041,7 +4041,9 @@ impl Store {
         let idents: BTreeMap<(&str, i64), &str> = snapshot
             .idents
             .iter()
-            .map(|crate::idents::IdentRow(kind, row, ident)| ((kind.as_str(), *row), ident.as_str()))
+            .map(|crate::idents::IdentRow(kind, row, ident)| {
+                ((kind.as_str(), *row), ident.as_str())
+            })
             .collect();
         for t in &snapshot.trash {
             let key = idents
@@ -5327,13 +5329,14 @@ impl Store {
                 // library and the queue exactly as they were.
                 let backup: std::cell::RefCell<Option<PathBuf>> = Default::default();
                 let original_schema = snapshot.schema_version;
-                let snapshot = if pure && snapshot.schema_version < crate::storage::FOLDER_CONTENT_SCHEMA {
-                    let mut whole = snapshot;
-                    whole.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
-                    whole
-                } else {
-                    snapshot
-                };
+                let snapshot =
+                    if pure && snapshot.schema_version < crate::storage::FOLDER_CONTENT_SCHEMA {
+                        let mut whole = snapshot;
+                        whole.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
+                        whole
+                    } else {
+                        snapshot
+                    };
                 let moved: Vec<(i64, String)> = replaced_queue
                     .iter()
                     .map(|entry| (entry.id, entry.uid.clone()))

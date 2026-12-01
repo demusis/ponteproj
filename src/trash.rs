@@ -899,7 +899,13 @@ impl Store {
         );
         tx.execute(
             "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) VALUES(?1,?2,?3,?4,?5)",
-            params![target.kind.key(), target.id, plan.document, moved_at, passage],
+            params![
+                target.kind.key(),
+                target.id,
+                plan.document,
+                moved_at,
+                passage
+            ],
         )?;
         if let Some(replacement) = plan.replacement {
             tx.execute(

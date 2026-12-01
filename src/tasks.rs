@@ -2230,7 +2230,7 @@ mod planning_tests {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(&format!(
                 "DROP TABLE library_settings; DROP TABLE projects; PRAGMA user_version={};",
-                crate::storage::SCHEMA_VERSION - 2
+                crate::storage::PRE_LIBRARY_SCHEMA - 2
             ))
             .unwrap();
         }
@@ -2263,7 +2263,7 @@ mod planning_tests {
                 folder_role: Default::default(),
             };
             partial.ensure_tasks().unwrap();
-            assert!(version(&partial) < crate::storage::SCHEMA_VERSION);
+            assert!(version(&partial) < crate::storage::PRE_LIBRARY_SCHEMA);
         }
         // Opening again finishes the job: table, guards and the number.
         let store = Store::open(&path).unwrap();
@@ -2295,7 +2295,7 @@ mod planning_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, crate::storage::LIBRARY_SCHEMA);
-        assert_eq!(crate::storage::SCHEMA_VERSION, 21);
+        assert_eq!(crate::storage::PRE_LIBRARY_SCHEMA, 21);
         assert!(store.list_projects().unwrap().is_empty());
         let guards: i64 = store
             .conn

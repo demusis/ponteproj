@@ -315,7 +315,7 @@ fn other_writer(path: &Path) -> rusqlite::Connection {
         rusqlite::functions::FunctionFlags::SQLITE_UTF8
             | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
             | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
-        |_| Ok(22i64),
+        |_| Ok(23i64),
     )
     .unwrap();
     crate::idents::register_functions(&conn).unwrap();

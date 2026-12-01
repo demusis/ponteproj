@@ -360,9 +360,16 @@ fn f3_1a_r3_the_oracle_reads_the_current_note_as_the_product() {
 
 /// The rows of `table`, every column, by number.
 fn dump(store: &Store, table: &str) -> Vec<Vec<Value>> {
+    // The Lixeira keeps its four old columns: the passage of legacy it has
+    // since 23 is a function of the identity the update draws again.
+    let columns = if table == "trash" {
+        "kind,item_id,document_id,deleted_at"
+    } else {
+        "*"
+    };
     let mut statement = store
         .conn
-        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .prepare(&format!("SELECT {columns} FROM {table} ORDER BY rowid"))
         .unwrap();
     let columns = statement.column_count();
     statement
@@ -553,7 +560,7 @@ fn f3_1a_r4_the_update_keeps_what_0_51_showed() {
     };
     back_to_21(&path, None);
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
     assert_eq!(dump_all(&store), expected);
     assert_eq!(
         shown(&store, case.skewed),
@@ -716,12 +723,17 @@ fn f3_1a_r4_a_library_left_at_21_shows_what_0_51_showed() {
     let mut store = Store::open(&path).unwrap();
     hooks::FREE_SPACE.with(|h| h.borrow_mut().take());
     assert_eq!(test_support::user_version(&path).unwrap(), 21);
+    // Open only for consulting (N3a): it shows what 0.51 showed, and a note
+    // cannot be saved until the update is done.
+    assert!(store.consulta().is_some());
+    assert_eq!(store.load_document(case.skewed).unwrap().note, "A v2");
+    assert!(store.save_note(case.skewed, "A v3").is_err());
+    assert_eq!(store.load_document(case.skewed).unwrap().note, "A v2");
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
     assert_eq!(store.load_document(case.skewed).unwrap().note, "A v2");
     store.save_note(case.skewed, "A v3").unwrap();
-    assert_eq!(store.load_document(case.skewed).unwrap().note, "A v3");
-    drop(store);
-    let store = Store::open(&path).unwrap();
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
     assert_eq!(store.load_document(case.skewed).unwrap().note, "A v3");
 }
 

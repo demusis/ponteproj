@@ -53,7 +53,7 @@ fn raw(path: &Path) -> Connection {
         rusqlite::functions::FunctionFlags::SQLITE_UTF8
             | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
             | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
-        |_| Ok(22i64),
+        |_| Ok(23i64),
     )
     .unwrap();
     crate::idents::register_functions(&conn).unwrap();
@@ -501,8 +501,8 @@ fn f2a_06_two_libraries_in_one_folder_migrate_at_once() {
         .expect("o segundo abriu durante a cópia");
     first.expect("o primeiro acervo atualiza");
     second.expect("o segundo acervo atualiza");
-    assert_eq!(test_support::user_version(&one).unwrap(), 22);
-    assert_eq!(test_support::user_version(&two).unwrap(), 22);
+    assert_eq!(test_support::user_version(&one).unwrap(), 23);
+    assert_eq!(test_support::user_version(&two).unwrap(), 23);
     let names = copies(&one);
     let finals: Vec<&String> = names.iter().filter(|n| n.ends_with(".sqlite3")).collect();
     assert_eq!(finals.len(), 2, "{names:?}");
@@ -567,6 +567,6 @@ fn f2a_07_updates_that_keep_failing_do_not_pile_up_copies() {
     }
     assert_eq!(copies(&path).len(), 1, "{:?}", copies(&path));
     drop(Store::open(&path).unwrap());
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
     assert_eq!(copies(&path).len(), 1, "{:?}", copies(&path));
 }

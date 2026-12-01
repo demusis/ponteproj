@@ -122,9 +122,7 @@ fn dump_all(path: &Path) -> BTreeMap<String, Vec<String>> {
     let conn = Connection::open(path).unwrap();
     let mut all = BTreeMap::new();
     for table in table_names(path) {
-        let mut statement = conn
-            .prepare(&format!("SELECT * FROM \"{table}\""))
-            .unwrap();
+        let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
         let columns = statement.column_count();
         let mut rows: Vec<String> = statement
             .query_map([], |r| {
@@ -391,7 +389,9 @@ fn n3a_lock_in_opening_transaction_opens_in_consult() {
     assert!(consult.lock, "{consult:?}");
     let notice = store.take_upgrade_notice().unwrap();
     assert!(
-        notice.contains("Outra janela do Ponte está atualizando o acervo; tente de novo em instantes."),
+        notice.contains(
+            "Outra janela do Ponte está atualizando o acervo; tente de novo em instantes."
+        ),
         "{notice}"
     );
     assert_eq!(version(&path), 22);
@@ -511,7 +511,9 @@ fn n3a_export_works_in_consult_mode() {
         },
     )
     .expect("--export-state sai");
-    assert!(answer["documents"].as_array().is_some_and(|d| !d.is_empty()));
+    assert!(answer["documents"]
+        .as_array()
+        .is_some_and(|d| !d.is_empty()));
     let target = dir.path().join("exportacao");
     std::fs::create_dir_all(&target).unwrap();
     let report = crate::open_export::export_open(&reader, &target, &|_| {}, &|| false)
@@ -615,7 +617,15 @@ fn n3a_empty_library_created_at_23() {
         .unwrap();
     assert_eq!(
         columns,
-        ["kind", "item_id", "document_id", "deleted_at", "uid", "passage", "aliases"]
+        [
+            "kind",
+            "item_id",
+            "document_id",
+            "deleted_at",
+            "uid",
+            "passage",
+            "aliases"
+        ]
     );
     let guards: i64 = Connection::open(&path)
         .unwrap()
@@ -692,7 +702,10 @@ fn n3a_guard_refuses_a_22_client() {
     let path = db_in(dir.path());
     library(&path, 22);
     raw_as(&path, 22)
-        .execute("UPDATE documents SET last_seen_at=last_seen_at WHERE id=1", [])
+        .execute(
+            "UPDATE documents SET last_seen_at=last_seen_at WHERE id=1",
+            [],
+        )
         .expect("um cliente 22 grava num acervo 22");
     drop(Store::open(&path).unwrap());
     assert_eq!(version(&path), 23);
@@ -705,7 +718,10 @@ fn n3a_guard_refuses_a_22_client() {
         assert!(error.to_string().contains(GUARD_MESSAGE), "{sql}: {error}");
     }
     raw_as(&path, 23)
-        .execute("UPDATE documents SET last_seen_at=last_seen_at WHERE id=1", [])
+        .execute(
+            "UPDATE documents SET last_seen_at=last_seen_at WHERE id=1",
+            [],
+        )
         .expect("um cliente 23 grava");
 }
 
@@ -814,7 +830,9 @@ fn n3a_folder_and_team_still_9_2_schema_22_21() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        names.iter().all(|n| !n.contains("-g3") && !n.contains("-g4")),
+        names
+            .iter()
+            .all(|n| !n.contains("-g3") && !n.contains("-g4")),
         "{names:?}"
     );
     // The main computer serves the team the content at 21.
@@ -1015,7 +1033,10 @@ fn n3a_every_writing_entry_refuses_in_consult() {
         crate::native::handle_request(&serde_json::to_vec(&request).unwrap(), &mut store);
     assert_eq!(answer["ok"], false, "{answer}");
     assert_eq!(answer["error"]["code"], "library_unavailable", "{answer}");
-    assert!(answer["error"]["message"].as_str().unwrap().contains(CONSULT));
+    assert!(answer["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(CONSULT));
     assert_eq!(opened, None);
     drop(store);
     // The main computer: every request of the protocol V2 gets 503.

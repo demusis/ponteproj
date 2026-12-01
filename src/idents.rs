@@ -975,10 +975,10 @@ pub(crate) fn install_insert_log(conn: &Connection) -> Result<()> {
 const LOG_TRIGGER: &str = "CREATE TEMP TRIGGER IF NOT EXISTS ponte_log_item_ident AFTER INSERT ON main.item_ident \
      BEGIN INSERT INTO temp.ponte_inserted(kind,row_id,ident) VALUES(NEW.kind,NEW.row_id,NEW.ident); END;";
 
-/// Whether this connection keeps the log: only on a library of schema 22
-/// (`install_insert_log` ran). A library left at 21 for this opening (its
-/// update could not be done, see `Store::upgrade_notice`) works as before
-/// F2a: nothing is logged and nothing is carried.
+/// Whether this connection keeps the log: only on a library of schema 22 or
+/// more (`install_insert_log` ran). A library open only for consulting (its
+/// update could not be done, see `Store::consulta`) has no log: nothing is
+/// written there, so nothing is logged and nothing is carried.
 fn log_kept(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='ponte_inserted')",
