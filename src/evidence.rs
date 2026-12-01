@@ -16,6 +16,19 @@ pub struct Source {
     pub method: String,
     pub text: String,
 }
+impl Source {
+    /// The record and the capture the source was read from. `None` for a
+    /// retired source (frozen rule 25): the numbers it carries are only the
+    /// filler of the record that holds it, never an origin, and no reader
+    /// may show them, link them or count them as the source's own.
+    pub fn origin(&self) -> Option<(i64, i64)> {
+        if crate::mapper::is_retired_key(&self.id) {
+            None
+        } else {
+            Some((self.document_id, self.capture_id))
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Citation {

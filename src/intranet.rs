@@ -8699,7 +8699,7 @@ impl Store {
     /// nothing, and the next copy taken from the others took it away from
     /// this library too, without a card. Every write transaction the change
     /// runs nests in this one ([`crate::storage::write_tx`]).
-    fn queue_locally_as(
+    pub(crate) fn queue_locally_as(
         &mut self,
         actor: &str,
         mutation: IntranetMutation,

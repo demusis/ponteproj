@@ -165,6 +165,8 @@ mod f33_tests;
 #[cfg(test)]
 mod f34_recheck2_tests;
 #[cfg(test)]
+mod f34_recheck3_tests;
+#[cfg(test)]
 mod f34_recheck_tests;
 #[cfg(test)]
 mod f34_review_tests;
