@@ -322,17 +322,21 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
         "payload",
         ContentType::Json(json::<crate::renumber::RenumberNotice>),
     ),
-    // The receipts of the command line (tables made when first used).
+    // The receipts of the command line (tables made when first used). The
+    // command line is the desktop's: the phone's library never has them.
+    #[cfg(feature = "desktop")]
     entry(
         "plan_import_log",
         "files",
         ContentType::Json(json::<crate::plan_files::Manifest>),
     ),
+    #[cfg(feature = "desktop")]
     entry(
         "plan_revision_log",
         "progress",
         ContentType::Json(json::<crate::plan_revision::Progress>),
     ),
+    #[cfg(feature = "desktop")]
     entry(
         "plan_revision_log",
         "result",
