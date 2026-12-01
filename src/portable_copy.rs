@@ -407,7 +407,7 @@ pub struct Opened {
     extras: Extras,
 }
 
-const DAMAGED: &str = "A cópia portátil está incompleta ou danificada (o arquivo terminou de ser copiado?). Nada foi criado.";
+pub(crate) const DAMAGED: &str = "A cópia portátil está incompleta ou danificada (o arquivo terminou de ser copiado?). Nada foi criado.";
 
 /// Reads the file once, from one handle, at most [`MAX_FILE_BYTES`], and
 /// opens it with `password`. Refuses what is not a portable copy, saying what
@@ -579,6 +579,50 @@ pub fn import(path: &Path, password: &str, place: &Place, now: NaiveDateTime) ->
         }
         Ok(marker)
     })
+}
+
+/// Tests: [`export`] with the size of the blocks, the free space of a volume
+/// and the step after the measure given. (Stub of the red step.)
+#[cfg(test)]
+pub(crate) fn export_tuned(
+    database: &Path,
+    path: &Path,
+    password: &str,
+    _block: usize,
+    _free_space: &dyn Fn(&Path) -> std::io::Result<u64>,
+    after_measure: &dyn Fn(),
+) -> Result<Exported> {
+    export_limited(database, path, password, MAX_LIBRARY_BYTES, after_measure)
+}
+
+/// Tests: [`import`] with the free space of a volume given. (Stub.)
+#[cfg(test)]
+pub(crate) fn import_tuned(
+    path: &Path,
+    password: &str,
+    place: &Place,
+    now: NaiveDateTime,
+    _free_space: &dyn Fn(&Path) -> std::io::Result<u64>,
+) -> Result<Built> {
+    import(path, password, place, now)
+}
+
+/// Tests: a copy in format 1, as a 0.53 writes it. (Stub: the writer that
+/// exists.)
+#[cfg(test)]
+pub(crate) fn export_v1(database: &Path, path: &Path, password: &str) -> Result<Exported> {
+    export(database, path, password)
+}
+
+#[cfg(test)]
+type AfterApply = Box<dyn Fn(&Path) -> Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a step run on the mounted folder right after the items are in
+    /// it, before the strict check (it may fail the import).
+    pub(crate) static AFTER_APPLY: std::cell::RefCell<Option<AfterApply>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
