@@ -217,10 +217,10 @@ fn run() -> Result<()> {
             let window =
                 ponteproj::progress_window::ProgressWindow::open("Restaurando a cópia do acervo");
             let total = ponteproj::recovery::AssemblyStep::ALL.len() as u32;
-            let folder = ponteproj::recovery::run_command_with(
-                std::path::Path::new(file),
-                &|step| window.step(&step.text(), step.number() as u32 - 1, total),
-            )?;
+            let folder =
+                ponteproj::recovery::run_command_with(std::path::Path::new(file), &|step| {
+                    window.step(&step.text(), step.number() as u32 - 1, total)
+                })?;
             window.step("Pronto. Abrindo o acervo montado…", total, total);
             drop(window);
             // Before anything reads where the library is: this process is the

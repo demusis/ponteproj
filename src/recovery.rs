@@ -993,6 +993,18 @@ impl Library {
     }
 }
 
+impl Library {
+    /// What the confirmation of "Apagar este acervo…" says: the name of the
+    /// library and that it goes to the recycle bin, not away for good.
+    pub fn delete_confirmation(&self) -> String {
+        format!(
+            "Mover o «{}» ({}) para a Lixeira do Windows? Ele sai da lista de acervos deste computador, mas fica na Lixeira até ela ser esvaziada; de lá você pode recuperá-lo. Os outros acervos e as cópias de segurança não mudam.",
+            self.title(),
+            self.folder.display()
+        )
+    }
+}
+
 /// The libraries of the main folder `home`: the main one, the recovery
 /// folders built from it (siblings with a marker that names it), and the one
 /// the pointer names if it is none of these. The one in use is marked.
@@ -1481,12 +1493,8 @@ pub fn run_command_with(source: &Path, progress: &dyn Fn(AssemblyStep)) -> Resul
     // Read now, not kept: the window that follows is opened on the new folder.
     let resolution = paths::fresh_resolution()?;
     let place = Place::new(resolution.home.as_deref(), &resolution.data_dir);
-    let built = restore_local_copy_with(
-        source,
-        &place,
-        chrono::Local::now().naive_local(),
-        progress,
-    )?;
+    let built =
+        restore_local_copy_with(source, &place, chrono::Local::now().naive_local(), progress)?;
     println!(
         "Acervo de recuperação montado em {} ({} documentos), desligado de qualquer sincronização. O acervo em uso não foi alterado.",
         built.folder.display(),

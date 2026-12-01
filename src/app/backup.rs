@@ -230,6 +230,12 @@ pub(super) struct LibraryPlace {
     pub(super) confirm_adopt: bool,
     /// The library of the list whose switch is being confirmed.
     pub(super) confirm_switch: Option<PathBuf>,
+    /// The library of the list whose deletion (to the recycle bin) is being
+    /// confirmed.
+    pub(super) confirm_delete: Option<PathBuf>,
+    /// The local preference of the portable copy, read once and after each
+    /// change (the card of Hoje asks every frame).
+    pub(super) portable_reminder: Option<crate::copy_reminder::State>,
     dismissed: bool,
     /// The library this window is switching to: it is going through its
     /// close; when it has closed, the pointer is written and the Ponte opens
@@ -591,14 +597,103 @@ impl PonteApp {
         self.spawn(
             "Montando o acervo de recuperação (a cópia é conferida inteira)…".into(),
             WorkKind::Recovery,
-            move |_| {
+            // The steps of the assembly, told as the command's small window
+            // tells them.
+            move |reporter| {
                 WorkResult::Recovery(
-                    recovery::restore_local_copy(&source, &place, now)
-                        .map_err(|error| format!("{error:#}")),
+                    recovery::restore_local_copy_with(&source, &place, now, &|step| {
+                        reporter.step(step.text())
+                    })
+                    .map_err(|error| format!("{error:#}")),
                 )
             },
             ctx,
         );
+    }
+
+    /// "Apagar este acervo…", confirmed: the recovery library goes to the
+    /// recycle bin of Windows on the worker (it waits for the lock of the use
+    /// of the libraries, and a large folder takes a while to move).
+    pub(super) fn delete_library(&mut self, folder: &Path, ctx: &egui::Context) {
+        let Some(home) = self.library.home.clone() else {
+            self.error("Este Ponte usa a pasta definida em PONTEPROJ_DATA_DIR: a escolha do acervo não vale aqui.");
+            return;
+        };
+        if self.worker.is_some() || self.auto_copy.running() {
+            self.error("Há um trabalho em andamento nesta janela; espere ele terminar e tente de novo. Nada foi apagado.");
+            return;
+        }
+        // Its own lock is exempt only when this window really holds it.
+        let own = self.requests_dir.as_ref().map(|_| self.data_dir());
+        if let Err(error) = recovery::deletable(&home, folder, own.as_deref()) {
+            self.error(format!("{error:#}"));
+            return;
+        }
+        let folder = folder.to_path_buf();
+        self.spawn(
+            "Movendo o acervo para a Lixeira do Windows…".into(),
+            WorkKind::Backup,
+            move |_| {
+                WorkResult::LibraryDeleted(
+                    recovery::delete_library(
+                        &home,
+                        &folder,
+                        own.as_deref(),
+                        &crate::recycle::SystemRecycler,
+                    )
+                    .map_err(|error| format!("{error:#}")),
+                )
+            },
+            ctx,
+        );
+    }
+
+    pub(super) fn accept_library_deleted(
+        &mut self,
+        result: std::result::Result<&'static str, String>,
+    ) {
+        self.library.libraries = None;
+        match result {
+            Ok(said) => self.message(said),
+            Err(error) => self.error(error),
+        }
+    }
+
+    /// "Fixar" / "Desafixar" on an automatic copy.
+    pub(super) fn pin_copy(&mut self, file: &str, pinned: bool) {
+        match auto_backup::set_pinned(&self.data_dir(), file, pinned) {
+            Ok(said) => self.message(said),
+            Err(error) => self.error(format!("{error:#}")),
+        }
+        self.auto_copy.summary = None;
+    }
+
+    /// Whether the card of "Hoje" asks for a portable copy: the last one is
+    /// old (or none was made) and the library has something to protect.
+    pub(super) fn portable_reminder_state(&mut self) -> crate::copy_reminder::State {
+        if self.library.portable_reminder.is_none() {
+            self.library.portable_reminder = Some(crate::copy_reminder::load(&self.data_dir()));
+        }
+        self.library.portable_reminder.clone().unwrap_or_default()
+    }
+
+    pub(super) fn portable_reminder_due(&mut self, today: chrono::NaiveDate) -> bool {
+        if self.library.superseded_by.is_some() || self.library.inspecting {
+            return false;
+        }
+        let has_content = !self.today.recent.is_empty() || !self.today.planning_tasks.is_empty();
+        let state = self.portable_reminder_state();
+        crate::copy_reminder::due(&state, today, has_content)
+    }
+
+    /// "Lembrar depois" on the card of Hoje.
+    pub(super) fn remind_portable_later(&mut self) {
+        if let Err(error) =
+            crate::copy_reminder::remind_later(&self.data_dir(), chrono::Local::now().date_naive())
+        {
+            self.error(format!("{error:#}"));
+        }
+        self.library.portable_reminder = None;
     }
 
     /// Leaves the password form: the texts are overwritten and the fields'
@@ -686,12 +781,20 @@ impl PonteApp {
         result: std::result::Result<crate::portable_copy::Exported, String>,
     ) {
         match result {
-            Ok(done) => self.message(format!(
-                "Cópia portátil gravada em {} ({}, {}). Guarde a senha: sem ela a cópia não abre, e o Ponte não consegue recuperá-la.",
-                done.path.display(),
-                super::plural(done.documents, "documento", "documentos"),
-                auto_backup::human_size(done.bytes)
-            )),
+            Ok(done) => {
+                // The day of the last portable copy: a local preference.
+                let _ = crate::copy_reminder::record_made(
+                    &self.data_dir(),
+                    chrono::Local::now().date_naive(),
+                );
+                self.library.portable_reminder = None;
+                self.message(format!(
+                    "Cópia portátil gravada em {} ({}, {}). Guarde a senha: sem ela a cópia não abre, e o Ponte não consegue recuperá-la.",
+                    done.path.display(),
+                    super::plural(done.documents, "documento", "documentos"),
+                    auto_backup::human_size(done.bytes)
+                ));
+            }
             Err(error) => self.error(format!("A cópia portátil não foi gravada. {error}")),
         }
     }

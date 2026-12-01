@@ -433,7 +433,7 @@ impl PonteApp {
 
     /// Goes to a section of Ajustes. Leaving the AI section saves it first;
     /// an invalid AI configuration keeps the person there.
-    fn open_settings(&mut self, section: SettingsSection) {
+    pub(super) fn open_settings(&mut self, section: SettingsSection) {
         let leaving_ai = self.area == Area::Settings
             && self.settings_section == SettingsSection::Ai
             && section != SettingsSection::Ai;
@@ -715,6 +715,7 @@ impl PonteApp {
                     .to_string()
             });
         let mut open_folder = None;
+        let mut pin_request: Option<(String, bool)> = None;
         widgets::section(ui, "Cópias deste computador");
         widgets::card(ui, |ui| {
             ui.add(
@@ -746,7 +747,7 @@ impl PonteApp {
             widgets::small_muted(
                 ui,
                 format!(
-                    "Ficam as {} cópias automáticas boas mais recentes e mais uma de cada uma das últimas {} semanas. Cada cópia é conferida como uma restauração conferiria; uma cópia que não passa fica guardada, mas não conta como boa, e nesse caso nenhuma é apagada. Antes de copiar, o Ponte confere se o disco tem espaço para a cópia e mais uma reserva para o acervo (um quarto do tamanho dele, pelo menos {}). As cópias que você faz com o botão acima e as do instalador nunca são apagadas pelo Ponte.",
+                    "Ficam as {} cópias automáticas boas mais recentes e mais uma de cada uma das últimas {} semanas. Cada cópia é conferida como uma restauração conferiria; uma cópia que não passa fica guardada, mas não conta como boa, e nesse caso nenhuma é apagada. Antes de copiar, o Ponte confere se o disco tem espaço para a cópia e mais uma reserva para o acervo (um quarto do tamanho dele, pelo menos {}). As cópias que você faz com o botão acima e as do instalador nunca são apagadas pelo Ponte, e uma cópia automática que você fixar (na lista abaixo) também não.",
                     crate::auto_backup::KEEP_RECENT,
                     crate::auto_backup::ANCHOR_WEEKS,
                     crate::auto_backup::human_size(crate::auto_backup::RESERVE_MIN)
@@ -802,6 +803,33 @@ impl PonteApp {
                     .wrap(),
                 );
             }
+            if !summary.copies.is_empty() {
+                ui.add_space(S2);
+                egui::CollapsingHeader::new("Cópias automáticas guardadas")
+                    .id_salt("copias-automaticas-guardadas")
+                    .show(ui, |ui| {
+                        widgets::small_muted(
+                            ui,
+                            "Fixe a cópia que você quer guardar: a limpeza automática nunca apaga uma cópia fixada, e ela não tira o lugar das outras.",
+                        );
+                        for copy in &summary.copies {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!(
+                                    "{} • {}",
+                                    crate::auto_backup::human_moment(&copy.criada_em),
+                                    crate::auto_backup::human_size(copy.bytes)
+                                ));
+                                if copy.fixada {
+                                    pill(ui, "fixada", Tone::Info);
+                                }
+                                let label = if copy.fixada { "Desafixar" } else { "Fixar" };
+                                if ui.add(widgets::quiet(label)).clicked() {
+                                    pin_request = Some((copy.arquivo.clone(), !copy.fixada));
+                                }
+                            });
+                        }
+                    });
+            }
             ui.add_space(S2);
             widgets::field_label(ui, "Onde ficam as cópias");
             ui.horizontal_wrapped(|ui| {
@@ -825,6 +853,9 @@ impl PonteApp {
         });
         if automatic != summary.state.ativa {
             self.set_auto_copy(automatic);
+        }
+        if let Some((file, pinned)) = pin_request {
+            self.pin_copy(&file, pinned);
         }
         if let Some(folder) = open_folder {
             // The folder only exists after the first copy.
@@ -1053,11 +1084,17 @@ impl PonteApp {
         let mut cancel_switch = false;
         let mut look = None;
         let mut reveal = None;
+        let mut ask_delete = None;
+        let mut cancel_delete = false;
+        let mut delete = None;
+        let own = self.requests_dir.as_ref().map(|_| self.data_dir());
+        let home = self.library.home.clone();
+        let idle = self.worker.is_none() && !self.auto_copy.running();
         widgets::section(ui, "Acervos deste computador");
         widgets::card(ui, |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new("Trocar de acervo não apaga nem altera nenhum deles: só muda qual o Ponte abre (a janela, o navegador e o instalador). Só o acervo em uso sincroniza; um acervo aberto para olhar nunca sincroniza. Para trocar, feche antes as outras janelas do Ponte. As versões anteriores do Ponte sempre abrem o acervo principal: antes de voltar a uma versão anterior, volte a usar o acervo principal aqui. O Ponte não apaga acervos antigos; para liberar espaço, apague a pasta pelo Windows quando tiver certeza.")
+                    RichText::new("Trocar de acervo não apaga nem altera nenhum deles: só muda qual o Ponte abre (a janela, o navegador e o instalador). Só o acervo em uso sincroniza; um acervo aberto para olhar nunca sincroniza. Para trocar, feche antes as outras janelas do Ponte. As versões anteriores do Ponte sempre abrem o acervo principal: antes de voltar a uma versão anterior, volte a usar o acervo principal aqui. Para liberar espaço, «Apagar este acervo…» move um acervo restaurado que não está em uso para a Lixeira do Windows (nunca o apaga de vez): de lá você pode recuperá-lo enquanto ela não for esvaziada. O acervo principal e o que está em uso não podem ser apagados por aqui.")
                         .color(theme::c().muted),
                 )
                 .wrap(),
@@ -1079,6 +1116,11 @@ impl PonteApp {
                 let confirming = self
                     .library
                     .confirm_switch
+                    .as_deref()
+                    .is_some_and(|f| crate::paths::same_folder(f, &library.folder));
+                let deleting = self
+                    .library
+                    .confirm_delete
                     .as_deref()
                     .is_some_and(|f| crate::paths::same_folder(f, &library.folder));
                 if confirming {
@@ -1115,9 +1157,51 @@ impl PonteApp {
                     if ui.add(widgets::quiet("Abrir a pasta")).clicked() {
                         reveal = Some(library.folder.clone());
                     }
+                    // The list is read once: the full check (the lock included) is
+                    // made when the button is used.
+                    let deletable = home.is_some()
+                        && !library.main
+                        && !library.in_use
+                        && library.marker.is_some()
+                        && !own
+                            .as_deref()
+                            .is_some_and(|own| crate::paths::same_folder(own, &library.folder));
+                    if deletable
+                        && !deleting
+                        && ui
+                            .add_enabled(idle, widgets::quiet("Apagar este acervo…"))
+                            .clicked()
+                    {
+                        ask_delete = Some(library.folder.clone());
+                    }
                 });
+                if deleting {
+                    ui.add(egui::Label::new(library.delete_confirmation()).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(idle, widgets::primary("Mover para a Lixeira"))
+                            .clicked()
+                        {
+                            delete = Some(library.folder.clone());
+                        }
+                        if ui.add(widgets::quiet("Cancelar")).clicked() {
+                            cancel_delete = true;
+                        }
+                    });
+                }
             }
         });
+        if let Some(folder) = ask_delete {
+            self.library.confirm_delete = Some(folder);
+            self.library.confirm_switch = None;
+        }
+        if cancel_delete {
+            self.library.confirm_delete = None;
+        }
+        if let Some(folder) = delete {
+            self.library.confirm_delete = None;
+            self.delete_library(&folder, ui.ctx());
+        }
         if let Some(folder) = ask_switch {
             self.library.confirm_switch = Some(folder);
         }

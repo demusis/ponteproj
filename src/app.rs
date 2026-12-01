@@ -1060,6 +1060,8 @@ enum WorkResult {
         document_id: i64,
         result: std::result::Result<crate::ai::DraftConference, String>,
     },
+    /// "Apagar este acervo…": what to tell, or why nothing was deleted.
+    LibraryDeleted(std::result::Result<&'static str, String>),
     /// "Fazer cópia agora": the copy, and what makes it not a good one.
     Backup(std::result::Result<(PathBuf, Option<String>), String>),
     /// "Restaurar cópia…" and "Importar cópia portátil…": the recovery
@@ -3324,6 +3326,7 @@ impl PonteApp {
                 self.ai_test_report = Some(result);
             }
             WorkResult::Recovery(result) => self.accept_recovery(result),
+            WorkResult::LibraryDeleted(result) => self.accept_library_deleted(result),
             WorkResult::PortableExport(result) => self.accept_portable_export(result),
             WorkResult::OpenExport(result) => match result {
                 Ok(report) => {

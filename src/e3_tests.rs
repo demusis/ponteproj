@@ -61,6 +61,8 @@ fn hold(dir: &Path, file: &str) -> std::fs::File {
         .unwrap()
 }
 
+type Hook = Box<dyn FnOnce(&Path)>;
+
 /// A recycle bin that is a folder of the test.
 struct FakeBin {
     bin: PathBuf,
@@ -68,7 +70,7 @@ struct FakeBin {
     refuse_recycle: Option<RecycleError>,
     calls: Cell<usize>,
     /// Runs inside the move, before the folder leaves its place.
-    during: RefCell<Option<Box<dyn FnOnce(&Path)>>>,
+    during: RefCell<Option<Hook>>,
 }
 
 impl FakeBin {
@@ -529,4 +531,20 @@ fn e3_reminder_card_says_how_long_in_portuguese() {
         old.contains("há 45 dias") && old.contains("17/10/2026"),
         "{old}"
     );
+}
+
+#[test]
+fn e3_delete_confirmation_names_the_library() {
+    let local = tempfile::tempdir().unwrap();
+    let (home, db) = main_library(local.path());
+    let old = recovered(&home, &db, local.path(), "2026-11-20 09:00:00");
+    let library = recovery::libraries(&home)
+        .into_iter()
+        .find(|l| paths::same_folder(&l.folder, &old))
+        .unwrap();
+    let text = library.delete_confirmation();
+    assert!(text.contains(&library.title()), "{text}");
+    assert!(text.contains("20/11/2026"), "{text}");
+    assert!(text.contains("para a Lixeira do Windows"), "{text}");
+    assert!(text.contains("recuperá-lo"), "{text}");
 }

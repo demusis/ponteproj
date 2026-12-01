@@ -524,6 +524,8 @@ impl PonteApp {
         let p = theme::c();
         let now = chrono::Local::now().date_naive();
         let mut asked: Option<Asked> = None;
+        let mut make_portable = false;
+        let mut later_portable = false;
         let valid = |id: &str| {
             self.today
                 .planning_tasks
@@ -631,6 +633,29 @@ impl PonteApp {
                 }
                 widgets::small_muted(ui, "O número antigo continua na busca deste computador.");
             });
+        }
+        // The last portable copy is old, or none was made.
+        if self.portable_reminder_due(now) {
+            let state = self.portable_reminder_state();
+            widgets::card(ui, |ui| {
+                widgets::section(ui, "Cópia portátil");
+                ui.add(egui::Label::new(crate::copy_reminder::card_text(&state, now)).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(widgets::primary("Fazer agora")).clicked() {
+                        make_portable = true;
+                    }
+                    if ui.add(widgets::quiet("Lembrar depois")).clicked() {
+                        later_portable = true;
+                    }
+                });
+            });
+        }
+        if make_portable {
+            self.open_settings(super::SettingsSection::Backup);
+            self.portable.mode = super::backup::PortableMode::Export;
+        }
+        if later_portable {
+            self.remind_portable_later();
         }
         ui.horizontal(|ui| {
             widgets::heading(ui, "Hoje");
