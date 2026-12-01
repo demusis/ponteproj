@@ -10,16 +10,16 @@ use crate::f3a2_tests::{fsync, two, Team};
 use crate::storage::Store;
 use std::collections::BTreeMap;
 
-fn document(store: &Store) -> i64 {
+pub(crate) fn document(store: &Store) -> i64 {
     store.list_documents("").unwrap()[0].id
 }
 
-fn capture(store: &Store, doc: i64) -> i64 {
+pub(crate) fn capture(store: &Store, doc: i64) -> i64 {
     store.load_document(doc).unwrap().summary.latest_capture_id
 }
 
 /// The source the editor makes of an attachment (`A{n}H{hash}`).
-fn attachment_source(store: &Store, doc: i64, attachment: i64) -> Source {
+pub(crate) fn attachment_source(store: &Store, doc: i64, attachment: i64) -> Source {
     let meta = store
         .list_attachments(Owner::Document(doc))
         .unwrap()
@@ -38,7 +38,7 @@ fn attachment_source(store: &Store, doc: i64, attachment: i64) -> Source {
     }
 }
 
-fn purge_attachment(store: &mut Store, id: i64) {
+pub(crate) fn purge_attachment(store: &mut Store, id: i64) {
     let target = crate::trash::Target {
         kind: crate::trash::Kind::Attachment,
         id,
@@ -48,7 +48,7 @@ fn purge_attachment(store: &mut Store, id: i64) {
 }
 
 /// The draft versions of the record, by text, with the names of their sources.
-fn drafts(store: &Store) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn drafts(store: &Store) -> BTreeMap<String, Vec<String>> {
     let doc = document(store);
     store
         .load_document(doc)
@@ -59,7 +59,7 @@ fn drafts(store: &Store) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-fn cards(store: &Store) -> Vec<String> {
+pub(crate) fn cards(store: &Store) -> Vec<String> {
     store
         .list_sync_conflicts()
         .unwrap()
@@ -82,7 +82,7 @@ fn assert_saved(store: &Store, dead: &Source, who: &str) {
     assert_eq!(cards(store), Vec::<String>::new(), "{who}: nenhum cartão");
 }
 
-fn no_unprovable(store: &Store, when: &str) {
+pub(crate) fn no_unprovable(store: &Store, when: &str) {
     for entry in store.list_offline_outbox().unwrap() {
         if let Some(refs) = &entry.refs {
             for site in refs.mutation.iter().chain(refs.base.iter()) {

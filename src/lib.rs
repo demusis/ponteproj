@@ -163,6 +163,8 @@ mod f33_review_tests;
 #[cfg(test)]
 mod f33_tests;
 #[cfg(test)]
+mod f34_recheck2_tests;
+#[cfg(test)]
 mod f34_recheck_tests;
 #[cfg(test)]
 mod f34_review_tests;
