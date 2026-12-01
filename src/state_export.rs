@@ -227,7 +227,7 @@ fn check_schema(db: &Path) -> Result<()> {
             format!("Este acervo foi gravado por uma versão mais nova do Ponte; atualize o Ponte deste computador antes de exportar. {NOTHING_READ}"),
         ));
     }
-    if version < crate::storage::SCHEMA_VERSION {
+    if version < crate::storage::PRE_LIBRARY_SCHEMA {
         return Err(crate::cli_output::refusal(
             "versao_do_acervo",
             format!("O acervo é de uma versão anterior do Ponte; abra o Ponte uma vez para atualizá-lo antes de exportar. {NOTHING_READ}"),
@@ -282,7 +282,7 @@ fn idents_stable(store: &Store) -> Result<bool> {
     let version: i64 = store
         .conn
         .pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version < crate::storage::LIBRARY_SCHEMA || !crate::idents::has_idents(&store.conn)? {
+    if version < crate::storage::IDENTITIES_SCHEMA || !crate::idents::has_idents(&store.conn)? {
         return Ok(false);
     }
     let config = store.load_intranet_config()?;

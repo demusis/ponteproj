@@ -236,6 +236,12 @@ fn run() -> Result<()> {
                 db_path.parent().context("Pasta do acervo inválida")?,
             )?;
             let mut store = Store::open(&db_path)?;
+            // Its start saves the configuration (Host mode): a library open
+            // only to be looked at does not start, and says why.
+            if store.consulta().is_some() {
+                let notice = store.take_upgrade_notice().unwrap_or_default();
+                anyhow::bail!("O computador principal não foi iniciado. {notice}");
+            }
             let mut config = store.load_intranet_config()?;
             config.mode = ponteproj::intranet::IntranetMode::Host;
             if let Some(addr) = args.get(1) {

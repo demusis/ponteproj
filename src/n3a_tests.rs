@@ -786,6 +786,7 @@ fn n3a_folder_and_team_still_9_2_schema_22_21() {
     a.import_capture(&capture("SEFAZ-PRO-2026/00501", "Um."))
         .unwrap();
     sync(&mut a);
+    assert!(sync(&mut a).promoted, "o segundo troca sobe para o 9");
     let nine = drive.join("ponte-sync-formato9.ponte");
     let header = crate::sharedfolder::read_header(&nine).unwrap().unwrap();
     assert_eq!(header.format, crate::sharedfolder::FORMAT_9);
@@ -804,6 +805,7 @@ fn n3a_folder_and_team_still_9_2_schema_22_21() {
     let mut b = Store::open(&db_in(&dir.path().join("b"))).unwrap();
     b.save_intranet_config(&folder_config("Trabalho", files))
         .unwrap();
+    sync(&mut b);
     sync(&mut b);
     assert_eq!(b.list_documents("").unwrap().len(), 1);
     // Nothing of destination 3 anywhere in the folder.
@@ -941,10 +943,12 @@ fn n3a_applied_snapshot_trash_row_gets_legacy_passage() {
     })
     .unwrap();
     sync(&mut a);
+    sync(&mut a);
     let b_path = db_in(&dir.path().join("b"));
     let mut b = Store::open(&b_path).unwrap();
     b.save_intranet_config(&folder_config("Trabalho", files))
         .unwrap();
+    sync(&mut b);
     sync(&mut b);
     drop(b);
     let rows = trash_rows(&b_path);

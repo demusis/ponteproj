@@ -110,14 +110,15 @@ fn is_zero(value: &u32) -> bool {
 }
 
 /// Whether this build can take the content of a copy with `header`: a file
-/// of format 8 up to the content schema of this build, one of format 9 up
-/// to its library schema.
+/// of format 8 up to the content schema of the folder, one of format 9 up
+/// to its header schema (both the 0.53's until N3b2: the library's own 23
+/// is not the folder's).
 pub fn schema_readable(header: &Header) -> bool {
     header.schema_version
         <= if header.format >= FORMAT_9 {
-            crate::storage::LIBRARY_SCHEMA
+            crate::storage::FOLDER_HEADER_SCHEMA
         } else {
-            crate::storage::SCHEMA_VERSION
+            crate::storage::FOLDER_CONTENT_SCHEMA
         }
 }
 
@@ -1311,7 +1312,7 @@ mod tests {
         set_write_limit_for_test(MAX_FILE_BYTES);
         let nine = dir.path().join("ponte-sync-formato9.ponte");
         let request = WriteRequest {
-            schema_version: crate::storage::LIBRARY_SCHEMA,
+            schema_version: crate::storage::FOLDER_HEADER_SCHEMA,
             ..request
         };
         write_nine(&nine, "senha-forte-123", &request, &payload, &blobs).unwrap();

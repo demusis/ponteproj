@@ -119,7 +119,11 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_init<'local>(
             // the app, which shows it; the next opening tries again.
             notice = store.take_upgrade_notice();
             let mut cfg = store.load_intranet_config()?;
-            if cfg.mode != IntranetMode::SharedFolder || cfg.folder_writer.is_empty() {
+            // Open only to be looked at, nothing is saved: the first
+            // configuration waits for the update.
+            if store.consulta().is_none()
+                && (cfg.mode != IntranetMode::SharedFolder || cfg.folder_writer.is_empty())
+            {
                 cfg = IntranetConfig {
                     mode: IntranetMode::SharedFolder,
                     member_name: member.trim().to_owned(),
@@ -174,6 +178,9 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
 /// partial file. When the copy changed, the answer carries `bytes`, the length
 /// of the file now at `path`, so the app can check what it will upload.
 fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result<Value> {
+    // Open only to be looked at: the transport file and the pending copies
+    // are not read, nothing is written, nothing is sent.
+    store.refuse_in_consult()?;
     // The phone never promotes the folder to the shared file of format 9,
     // and a stub asks the person to pick the new file (F2b).
     store.set_phone_role();

@@ -1218,7 +1218,7 @@ mod tests {
                     expected_version: None,
                     no_project: false,
                 },
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 idents: Vec::new(),

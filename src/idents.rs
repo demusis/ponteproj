@@ -118,7 +118,7 @@ pub fn check(
     let nine = match header {
         Some(h) => {
             let nine = h.format >= crate::sharedfolder::FORMAT_9;
-            if nine != (h.schema_version >= crate::storage::LIBRARY_SCHEMA) {
+            if nine != (h.schema_version >= crate::storage::FOLDER_HEADER_SCHEMA) {
                 return Err(broken("formato e esquema não combinam"));
             }
             nine

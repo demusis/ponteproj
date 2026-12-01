@@ -887,14 +887,19 @@ impl Store {
             "{}",
             plan.blocker.as_deref().unwrap_or("Exclusão bloqueada.")
         );
+        // Until the passage of a stay is made by whoever moves the item (F6a),
+        // the stay carries the passage of legacy of its own row: the item's
+        // identity and the moment (the same function the update uses).
+        let moved_at = chrono::Utc::now().to_rfc3339();
+        let passage = crate::storage::legacy_passage(
+            target.kind.key(),
+            &crate::idents::ident_of(&tx, target.kind.key(), target.id)?
+                .unwrap_or_else(|| format!("sem-ident:{}", target.id)),
+            &moved_at,
+        );
         tx.execute(
-            "INSERT INTO trash(kind,item_id,document_id,deleted_at) VALUES(?1,?2,?3,?4)",
-            params![
-                target.kind.key(),
-                target.id,
-                plan.document,
-                chrono::Utc::now().to_rfc3339()
-            ],
+            "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) VALUES(?1,?2,?3,?4,?5)",
+            params![target.kind.key(), target.id, plan.document, moved_at, passage],
         )?;
         if let Some(replacement) = plan.replacement {
             tx.execute(

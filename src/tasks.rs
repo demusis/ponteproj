@@ -448,7 +448,7 @@ impl Store {
                 ensure_document_task(&tx, id)?;
             }
             tx.pragma_update(None, "user_version", 2)?;
-        } else if (10..crate::storage::SCHEMA_VERSION - 1).contains(&version) {
+        } else if (10..crate::storage::PRE_LIBRARY_SCHEMA - 1).contains(&version) {
             // Every earlier step of this library is done (they end at 10):
             // the new shape of the table and its number are committed
             // together, so an older Ponte never opens a table it cannot read.
@@ -457,7 +457,7 @@ impl Store {
             // committed yet, and a crash before they are must not leave a
             // library that claims to be complete. `Store::open` stamps the
             // current schema once everything is in place.
-            tx.pragma_update(None, "user_version", crate::storage::SCHEMA_VERSION - 1)?;
+            tx.pragma_update(None, "user_version", crate::storage::PRE_LIBRARY_SCHEMA - 1)?;
         }
         tx.commit()?;
         Ok(())
