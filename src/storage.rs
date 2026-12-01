@@ -37,7 +37,42 @@ pub(crate) const SCHEMA_VERSION: i64 = 21;
 /// guards over every table; the content is unchanged (schema 21), so the
 /// shared file stays at format 8 and the team protocol as it was.
 pub(crate) const LIBRARY_SCHEMA: i64 = 22;
+/// What the `ensure_*` steps of the opening produce: the library as the
+/// Ponte before the identities (0.51) leaves it. The steps of
+/// `migrate_to_library_schema` go from here to [`LIBRARY_SCHEMA`].
+pub(crate) const PRE_LIBRARY_SCHEMA: i64 = 21;
+/// The schema a shared file of format 9 and a team request carry in this
+/// build: the header of the file (`Header.schema_version`). Separate from
+/// [`LIBRARY_SCHEMA`] since N3a: the folder and the team keep saying what
+/// the 0.53 says until the step that writes level 3 (N3b2).
+pub(crate) const FOLDER_HEADER_SCHEMA: i64 = 22;
+/// The schema of the CONTENT the folder and the team carry (the snapshot,
+/// the `client_schema` of a request, `keep_unseen_fields`), separate from
+/// [`SCHEMA_VERSION`] for the same reason.
+pub(crate) const FOLDER_CONTENT_SCHEMA: i64 = 21;
 const MAX_HUMAN_BYTES: usize = 500 * 1024;
+
+/// The passage of an item that went to the Lixeira before the passages
+/// existed, the same on every device that holds the same row: `l-` and 30
+/// hex digits of the digest of the kind, the key (the identity of the item,
+/// or its uid) and the moment it was moved.
+pub(crate) fn legacy_passage(kind: &str, key: &str, deleted_at: &str) -> String {
+    let digest = Sha256::digest(format!("ponte-passagem-v1\n{kind}\n{key}\n{deleted_at}"));
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("l-{}", &hex[..30])
+}
+
+/// Why the library is open only to be looked at (`Store::consulta`).
+#[derive(Clone, Debug)]
+pub struct Consulta {
+    /// What stopped the update, in words.
+    pub reason: String,
+    /// When the library was opened this way (RFC 3339).
+    pub since: String,
+    /// The update waits for another opening to finish (the lock): the next
+    /// try is not delayed.
+    pub lock: bool,
+}
 
 pub struct Store {
     pub(crate) conn: Connection,
@@ -91,6 +126,10 @@ pub struct Store {
     /// at this opening (it opened as it was, schema 21): told to the person
     /// once ([`Store::take_upgrade_notice`]); the next opening tries again.
     pub(crate) upgrade_notice: Option<String>,
+    /// Set when the library is open only to be looked at: its update to the
+    /// schema of this build failed (or the opening met the lock, no room, a
+    /// failing disk) and nothing may be written or sent until it is done.
+    pub(crate) consulta: Option<Consulta>,
     /// Where this device keeps what must outlive a library (the minimum
     /// format of each shared folder, `formatfloor`); `None`: the default
     /// (`Store::device_dir`).
@@ -685,6 +724,12 @@ impl Store {
         self.upgrade_notice.take()
     }
 
+    /// Why the library is open only to be looked at, when it is (see
+    /// [`Consulta`]).
+    pub fn consulta(&self) -> Option<Consulta> {
+        self.consulta.clone()
+    }
+
     /// Opens the library for a service that opens it again and again (the
     /// main computer answering a client, the synchronization and the other
     /// background jobs of the window): the same migrations and guards, without
@@ -730,6 +775,7 @@ impl Store {
             replacement_notes: Default::default(),
             accept_bad_safety_copy: false,
             upgrade_notice: None,
+            consulta: None,
             device_dir: None,
             folder_role: crate::formatfloor::FolderRole::Desktop,
         })
@@ -741,7 +787,13 @@ impl Store {
         }
         let mut conn =
             Connection::open(path).context("Não foi possível abrir o acervo deste computador.")?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        #[cfg(any(test, feature = "test-support"))]
+        let wait = crate::idents::hooks::OPEN_BUSY_MS
+            .with(|h| h.get())
+            .map_or(Duration::from_secs(5), Duration::from_millis);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let wait = Duration::from_secs(5);
+        conn.busy_timeout(wait)?;
         conn.create_scalar_function(
             "ponte_client_schema",
             0,
@@ -766,6 +818,10 @@ impl Store {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA cache_size=-65536;",
         )?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::BEFORE_OPEN_TX.with(|h| h.borrow_mut().take()) {
+            pause();
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
@@ -842,6 +898,7 @@ impl Store {
             replacement_notes: Default::default(),
             accept_bad_safety_copy: false,
             upgrade_notice: None,
+            consulta: None,
             device_dir: None,
             folder_role: crate::formatfloor::FolderRole::Desktop,
         };

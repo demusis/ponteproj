@@ -6491,6 +6491,62 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
     }
 
+    /// N3a: a phone library of schema 22 whose update to 23 fails opens in
+    /// consult mode: the exchange refuses before it touches the transport
+    /// file or the pending copy, a write refuses with the phrase of the
+    /// notice, and nothing the person did is lost.
+    #[test]
+    fn n3a_phone_writes_refuse_in_consult() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        let (_computer, drive, id) = first_transport(&dir.0);
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        let work = dir.0.join("work.ponte");
+        std::fs::copy(&drive, &work).unwrap();
+        let work_s = work.display().to_string();
+        let pending = dir.0.join("pendente.ponte");
+        std::fs::write(&pending, b"copia pendente do celular").unwrap();
+        let pending_s = pending.display().to_string();
+        let path = dir.0.join("celular.sqlite3");
+        {
+            let mut phone = open(&dir.0, "celular.sqlite3", "Celular de teste");
+            sync_paths(&mut phone, &work_s, "", KEY).unwrap();
+            phone.save_note(id, "Nota feita antes").unwrap();
+        }
+        ponteproj::idents::test_support::downgrade_to_22(&path).unwrap();
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|_: &std::path::Path| {
+                anyhow::bail!("falha injetada (teste)")
+            }))
+        });
+        let mut phone = Store::open(&path).unwrap();
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| h.borrow_mut().take());
+        assert!(phone.consulta().is_some(), "o celular abre só para consulta");
+        let notice = phone.take_upgrade_notice().expect("o aplicativo é avisado");
+        assert!(notice.contains("só para consulta"), "{notice}");
+        let work_before = std::fs::read(&work).unwrap();
+        let error = sync_paths(&mut phone, &work_s, &pending_s, KEY).unwrap_err();
+        assert!(format!("{error:#}").contains("só para consulta"), "{error:#}");
+        assert_eq!(std::fs::read(&work).unwrap(), work_before);
+        assert_eq!(
+            std::fs::read(&pending).unwrap(),
+            b"copia pendente do celular",
+            "os pendentes ficam"
+        );
+        let error = phone.save_note(id, "Outra nota").unwrap_err();
+        assert!(format!("{error:#}").contains("só para consulta"), "{error:#}");
+        assert_eq!(
+            phone.load_document(id).unwrap().note,
+            "Nota feita antes",
+            "as telas de leitura funcionam"
+        );
+        drop(phone);
+        assert_eq!(
+            ponteproj::idents::test_support::user_version(&path).unwrap(),
+            22
+        );
+    }
+
     // ---------------------------------------------------------- F2b --
 
     fn promote_on() {

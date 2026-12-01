@@ -102,6 +102,9 @@ pub mod workload;
 /// F1 of Frente F: characterization tests of row ids (tests only).
 #[cfg(test)]
 mod f1_inventory;
+/// N3a: the library at schema 23 and the consult mode (tests only).
+#[cfg(test)]
+mod n3a_tests;
 #[cfg(test)]
 mod f2a_parity;
 #[cfg(test)]

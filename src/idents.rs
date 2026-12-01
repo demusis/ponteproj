@@ -1807,6 +1807,12 @@ pub mod hooks {
         /// Runs once, in `Store::open`, after the `ensure_*` steps and before
         /// the 21→22 step.
         pub static AFTER_ENSURE: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once in `Store::open`, after the version was read and right
+        /// before the transaction of the opening begins.
+        pub static BEFORE_OPEN_TX: RefCell<Option<Pause>> = RefCell::new(None);
+        /// The wait for the lock (milliseconds) of the next opening on this
+        /// thread, instead of five seconds.
+        pub static OPEN_BUSY_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         /// Runs once inside the 21→22 transaction, after the guards were
         /// rewritten and before the commit; an error aborts the migration.
         pub static BEFORE_MIGRATION_COMMIT: RefCell<Option<Fault>> = RefCell::new(None);
@@ -2077,14 +2083,69 @@ pub mod test_support {
             tx.execute_batch(&format!("DROP TRIGGER \"{name}\";"))?;
         }
         tx.execute_batch(
-            "DROP TABLE IF EXISTS item_ident; DROP TABLE IF EXISTS current_pointer; DROP TABLE IF EXISTS ident_state; DROP TABLE IF EXISTS ident_meta;",
+            "DROP TABLE IF EXISTS item_ident; DROP TABLE IF EXISTS current_pointer; DROP TABLE IF EXISTS ident_state; DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS manual_number_high; DROP TABLE IF EXISTS purge_marks;",
         )?;
+        rebuild_trash_as_21(&tx)?;
         for (kind, _, _, sql) in schema_21() {
             if kind == "trigger" {
                 tx.execute_batch(&sql.expect("trigger sql"))?;
             }
         }
         tx.execute_batch("PRAGMA user_version=21;")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The Lixeira table as the library of schema 21 and 22 has it (four
+    /// kinds, no uid, passage or aliases); the rows of the four kinds stay.
+    /// Every trigger has been dropped by the caller.
+    fn rebuild_trash_as_21(tx: &Connection) -> Result<()> {
+        let table = schema_21()
+            .into_iter()
+            .find(|(kind, name, _, _)| kind == "table" && name == "trash")
+            .and_then(|(_, _, _, sql)| sql)
+            .expect("trash of schema 21");
+        let index = schema_21()
+            .into_iter()
+            .find(|(kind, name, _, _)| kind == "index" && name == "trash_document")
+            .and_then(|(_, _, _, sql)| sql)
+            .expect("trash index of schema 21");
+        tx.execute_batch(&format!(
+            "CREATE TEMP TABLE trash_keep AS SELECT kind,item_id,document_id,deleted_at FROM trash WHERE kind IN ('document','capture','task','attachment');
+             DROP TABLE trash;
+             {table};
+             INSERT INTO trash(kind,item_id,document_id,deleted_at) SELECT kind,item_id,document_id,deleted_at FROM temp.trash_keep;
+             DROP TABLE temp.trash_keep;
+             {index};"
+        ))?;
+        Ok(())
+    }
+
+    /// Turns a library of schema 23 back into what Ponte 0.52 and 0.53
+    /// (schema 22) write: the tables of 23 go, the Lixeira table goes back
+    /// to its four kinds, the guards carry 22 and `user_version` is 22. The
+    /// rows are kept. A library already at 22 stays as it is.
+    pub fn downgrade_to_22(path: &Path) -> Result<()> {
+        let conn = raw(path)?;
+        let tx = conn.unchecked_transaction()?;
+        let triggers: Vec<(String, String)> = tx
+            .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (name, _) in &triggers {
+            tx.execute_batch(&format!("DROP TRIGGER \"{name}\";"))?;
+        }
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS manual_number_high; DROP TABLE IF EXISTS purge_marks;",
+        )?;
+        rebuild_trash_as_21(&tx)?;
+        for (name, sql) in triggers {
+            if name.contains("manual_number_high") || name.contains("purge_marks") {
+                continue;
+            }
+            tx.execute_batch(&sql.replace("_v23_", "_v22_").replace("< 23 ", "< 22 "))?;
+        }
+        tx.execute_batch("PRAGMA user_version=22;")?;
         tx.commit()?;
         Ok(())
     }

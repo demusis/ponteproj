@@ -13720,7 +13720,11 @@ fn nine_floor(level: u32) -> crate::formatfloor::Floor {
 }
 
 /// Opens the library, checks the token and processes one request.
-fn answer_rpc(db_path: &std::path::Path, auth_token: &str, body: &[u8]) -> (u16, RpcResponse) {
+pub(crate) fn answer_rpc(
+    db_path: &std::path::Path,
+    auth_token: &str,
+    body: &[u8],
+) -> (u16, RpcResponse) {
     let error = |message: String| RpcResponse::Error { message };
     // Decoded before the library is opened: a request of an older Ponte
     // (not V2) is answered 503 without touching it, even when it is locked;
