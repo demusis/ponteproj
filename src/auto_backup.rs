@@ -104,6 +104,9 @@ pub struct Entry {
     pub problema: String,
     /// Which program made it (`Ponte 0.50.0`).
     pub origem: String,
+    /// Pinned by the person: retention never deletes it (E3).
+    #[serde(default)]
+    pub fixada: bool,
 }
 
 impl Entry {
@@ -513,6 +516,7 @@ fn record(
         verificada: problem.is_none(),
         problema: problem.unwrap_or_default(),
         origem: format!("Ponte {}", env!("CARGO_PKG_VERSION")),
+        fixada: false,
     };
     manifest.copias.push(entry.clone());
     manifest.proxima_sequencia = manifest.proxima_sequencia.max(sequence + 1);
@@ -1163,6 +1167,31 @@ pub fn manual_copy(database: &Path, data_dir: &Path) -> Result<(PathBuf, Option<
     }
 }
 
+/// What the person is told after pinning a copy.
+pub const PINNED_MESSAGE: &str = "Cópia fixada: ela não será apagada pela limpeza automática.";
+/// What the person is told after unpinning a copy.
+pub const UNPINNED_MESSAGE: &str =
+    "Cópia desafixada: a limpeza automática volta a poder apagá-la quando ela sair das que ficam.";
+
+/// One automatic copy as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyRow {
+    pub arquivo: String,
+    pub criada_em: String,
+    pub bytes: u64,
+    pub fixada: bool,
+}
+
+/// Pins (or unpins) the recorded automatic copy `file`. Answers what to tell.
+pub fn set_pinned(_data_dir: &Path, _file: &str, _pinned: bool) -> Result<&'static str> {
+    Ok(PINNED_MESSAGE)
+}
+
+/// The good automatic copies recorded and present, newest first.
+pub fn copies(_data_dir: &Path) -> Vec<CopyRow> {
+    Vec::new()
+}
+
 /// What the card shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -1175,6 +1204,9 @@ pub struct Summary {
     /// The most recent copy kept that is not a good one: when, and what is
     /// damaged.
     pub damaged: Option<(String, String)>,
+    /// The good copies recorded and present, newest first (E3: the list with
+    /// the pins).
+    pub copies: Vec<CopyRow>,
     pub state: State,
 }
 
@@ -1288,6 +1320,7 @@ mod tests {
             verificada: true,
             problema: String::new(),
             origem: "teste".into(),
+            fixada: false,
         }
     }
 
@@ -1968,5 +2001,159 @@ mod tests {
         }
         // The copy itself, in its folder, still goes when it is due.
         assert!(delete_if_recorded(&folder.join(&entry.arquivo), &entry).unwrap());
+    }
+
+    // ---- E3: pinned copies ----
+
+    fn ten_days(data: &Path, db: &Path) {
+        // Thursday 1 to Saturday 10 of October 2026, one copy a day.
+        for day in 0..10 {
+            run(
+                db,
+                data,
+                at("2026-10-01 08:00") + chrono::Duration::days(day),
+            )
+            .unwrap();
+        }
+    }
+
+    fn copy_name(day: &str) -> String {
+        format!("automatica-202610{day}-080000.sqlite3")
+    }
+
+    #[test]
+    fn e3_pinned_copy_survives_retention() {
+        let data = tempfile::tempdir().unwrap();
+        let db = data.path().join("acervo.sqlite3");
+        library(&db, 1);
+        ten_days(data.path(), &db);
+        let folder = folder(data.path());
+        // Without the pin, the 11th would take the 2nd and the 3rd.
+        let said = set_pinned(data.path(), &copy_name("03"), true).unwrap();
+        assert_eq!(
+            said,
+            "Cópia fixada: ela não será apagada pela limpeza automática."
+        );
+        let report = run(&db, data.path(), at("2026-10-11 08:00")).unwrap();
+        assert!(
+            folder.join(copy_name("03")).is_file(),
+            "a cópia fixada foi apagada"
+        );
+        assert!(
+            !folder.join(copy_name("02")).exists(),
+            "a limpeza deixou de apagar"
+        );
+        assert_eq!(report.removed, vec![copy_name("02")]);
+        // Pinning takes no place from the others: the seven recent and the
+        // anchors are the same as without it.
+        for day in ["04", "05", "06", "07", "08", "09", "10", "11", "01"] {
+            assert!(folder.join(copy_name(day)).is_file(), "dia {day}");
+        }
+        let rows = copies(data.path());
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.arquivo == copy_name("03"))
+                .map(|r| r.fixada),
+            Some(true)
+        );
+        // Days later it still is there, and the manifest says why.
+        run(&db, data.path(), at("2026-10-20 08:00")).unwrap();
+        assert!(folder.join(copy_name("03")).is_file());
+        let manifest = read_manifest(&folder.join(MANIFEST)).unwrap();
+        assert!(manifest
+            .copias
+            .iter()
+            .any(|e| e.arquivo == copy_name("03") && e.fixada));
+        // Unpinned, it goes with the next run.
+        let said = set_pinned(data.path(), &copy_name("03"), false).unwrap();
+        assert_eq!(said, UNPINNED_MESSAGE);
+        run(&db, data.path(), at("2026-10-21 08:00")).unwrap();
+        assert!(!folder.join(copy_name("03")).exists());
+    }
+
+    #[test]
+    fn e3_pin_refuses_what_is_not_a_good_recorded_copy() {
+        let data = tempfile::tempdir().unwrap();
+        let db = data.path().join("acervo.sqlite3");
+        library(&db, 1);
+        run(&db, data.path(), at("2026-10-01 08:00")).unwrap();
+        let folder = folder(data.path());
+        for bad in [
+            "automatica-20200101-080000.sqlite3",
+            r"..\acervo.sqlite3",
+            "ponte-qualquer.sqlite3",
+            "",
+        ] {
+            let error = set_pinned(data.path(), bad, true).unwrap_err().to_string();
+            assert!(
+                error.contains("não é uma cópia automática registrada"),
+                "{bad}: {error}"
+            );
+        }
+        // A copy that is not a good one is kept anyway: it is not pinned.
+        let mut manifest = read_manifest(&folder.join(MANIFEST)).unwrap();
+        manifest.copias[0].verificada = false;
+        manifest.copias[0].problema = "item estragado.".into();
+        write_manifest(&folder.join(MANIFEST), &manifest).unwrap();
+        let error = set_pinned(data.path(), &copy_name("01"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("não conta como cópia boa"), "{error}");
+        // A file that is no longer the recorded copy is not pinned either.
+        manifest.copias[0].verificada = true;
+        write_manifest(&folder.join(MANIFEST), &manifest).unwrap();
+        std::fs::write(folder.join(copy_name("01")), b"outro arquivo").unwrap();
+        let error = set_pinned(data.path(), &copy_name("01"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("não é mais a cópia registrada"), "{error}");
+    }
+
+    #[test]
+    fn e3_manifest_of_older_versions_has_no_pinned_field() {
+        let json = r#"{"versao":1,"proxima_sequencia":2,"copias":[{"arquivo":"automatica-20261001-080000.sqlite3","sequencia":1,"criada_em":"2026-10-01T08:00:00","bytes":1,"verificada":true,"origem":"Ponte 0.53.0"}]}"#;
+        let manifest: Manifest = serde_json::from_str(json).unwrap();
+        assert!(!manifest.copias[0].fixada);
+        assert!(validate(&manifest).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn e3_pin_waits_for_no_copy_in_progress() {
+        let data = tempfile::tempdir().unwrap();
+        let db = data.path().join("acervo.sqlite3");
+        library(&db, 1);
+        run(&db, data.path(), at("2026-10-01 08:00")).unwrap();
+        let held = lock(&folder(data.path())).unwrap().unwrap();
+        let error = set_pinned(data.path(), &copy_name("01"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("está sendo feita agora"), "{error}");
+        drop(held);
+        set_pinned(data.path(), &copy_name("01"), true).unwrap();
+    }
+
+    #[test]
+    fn e3_copies_are_listed_newest_first_with_the_pin() {
+        let data = tempfile::tempdir().unwrap();
+        let db = data.path().join("acervo.sqlite3");
+        library(&db, 1);
+        for day in 0..3 {
+            run(
+                &db,
+                data.path(),
+                at("2026-10-01 08:00") + chrono::Duration::days(day),
+            )
+            .unwrap();
+        }
+        set_pinned(data.path(), &copy_name("02"), true).unwrap();
+        let rows = copies(data.path());
+        let names: Vec<_> = rows.iter().map(|r| r.arquivo.clone()).collect();
+        assert_eq!(
+            names,
+            vec![copy_name("03"), copy_name("02"), copy_name("01")]
+        );
+        assert_eq!(rows.iter().filter(|r| r.fixada).count(), 1);
+        assert_eq!(summary(data.path()).copies, rows);
     }
 }

@@ -855,9 +855,60 @@ pub(crate) fn build_in_new_folder(
     })
 }
 
+/// The steps of building a recovery library, as the person is told them: in
+/// the window of "Restaurar cópia…" and in the small window of
+/// `--restaurar-copia` (E3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssemblyStep {
+    Reading,
+    Copying,
+    Verifying,
+    Detaching,
+    Checking,
+    Publishing,
+}
+
+impl AssemblyStep {
+    pub const ALL: [Self; 6] = [
+        Self::Reading,
+        Self::Copying,
+        Self::Verifying,
+        Self::Detaching,
+        Self::Checking,
+        Self::Publishing,
+    ];
+
+    /// 1-based position among [`Self::ALL`].
+    pub fn number(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0) + 1
+    }
+
+    pub fn text(self) -> String {
+        let what = match self {
+            Self::Reading => "lendo a cópia escolhida",
+            Self::Copying => "copiando o acervo para a pasta nova",
+            Self::Verifying => "conferindo que a cópia ficou inteira",
+            Self::Detaching => "desligando a sincronização do acervo montado",
+            Self::Checking => "conferindo o conteúdo, item por item",
+            Self::Publishing => "dando o nome final à pasta",
+        };
+        format!("Etapa {} de {}: {what}…", self.number(), Self::ALL.len())
+    }
+}
+
 /// "Restaurar cópia…" of a copy made on this computer (a `.sqlite3`): a new
 /// recovery folder, detached and verified. The source is only read.
 pub fn restore_local_copy(source: &Path, place: &Place, now: NaiveDateTime) -> Result<Built> {
+    restore_local_copy_with(source, place, now, &|_| {})
+}
+
+/// [`restore_local_copy`] telling each step when it starts.
+pub fn restore_local_copy_with(
+    source: &Path,
+    place: &Place,
+    now: NaiveDateTime,
+    _progress: &dyn Fn(AssemblyStep),
+) -> Result<Built> {
     match sniff(source)? {
         FileKind::Database => {}
         FileKind::Portable => bail!(PORTABLE_HINT),
@@ -1266,6 +1317,39 @@ fn check_adoption_within(
         folder.display()
     );
     Ok(guard)
+}
+
+/// What the person is told when the disk has no recycle bin.
+pub const NO_RECYCLE_BIN: &str =
+    "Este disco não tem Lixeira do Windows; o Ponte não apaga acervos sem poder desfazer.";
+/// What the person is told when the library went to the recycle bin.
+pub const LIBRARY_RECYCLED: &str = "O acervo foi para a Lixeira do Windows; de lá você pode recuperá-lo enquanto ela não for esvaziada.";
+
+/// Why `target` may not be deleted by the person, or `Ok`.
+pub fn deletable(_home: &Path, _target: &Path, _own: Option<&Path>) -> Result<()> {
+    Ok(())
+}
+
+/// "Apagar este acervo…": sends the recovery library `target` to the recycle
+/// bin (see [`delete_library_within`]).
+pub fn delete_library(
+    home: &Path,
+    target: &Path,
+    own: Option<&Path>,
+    recycler: &dyn crate::recycle::Recycler,
+) -> Result<&'static str> {
+    delete_library_within(home, target, own, recycler, SWITCH_WAIT)
+}
+
+/// [`delete_library`] with the wait for a request of the browser given.
+pub fn delete_library_within(
+    _home: &Path,
+    _target: &Path,
+    _own: Option<&Path>,
+    _recycler: &dyn crate::recycle::Recycler,
+    _wait: std::time::Duration,
+) -> Result<&'static str> {
+    Ok(LIBRARY_RECYCLED)
 }
 
 /// Opens a window of the Ponte on the recovery library in `folder`, apart

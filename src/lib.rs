@@ -24,6 +24,8 @@ pub mod cli_sync;
 /// The comparable content of a record and of a task, and its SHA-256.
 #[cfg(feature = "desktop")]
 pub mod content_digest;
+/// The reminder to make a portable copy (a local preference).
+pub mod copy_reminder;
 /// Deterministic checks of a draft (Conferência da minuta).
 pub mod draft_check;
 /// What a form read and what is saved now: a version number alone never
@@ -73,6 +75,8 @@ pub mod record_import;
 /// "Restaurar cópia…": recovery libraries in folders of their own, and the
 /// choice of the library in use.
 pub mod recovery;
+/// Sending a folder to the Windows recycle bin, never deleting it for good.
+pub mod recycle;
 /// The notice of a manual record whose number changed on sync, the old
 /// number kept findable and the provisional marker.
 pub mod renumber;
@@ -104,6 +108,9 @@ pub mod workload;
 /// copies by the type of the content (tests only).
 #[cfg(test)]
 mod e2_tests;
+/// E3 of the 0.54: pinned copies, deleting an old library, progress of the restore and the reminder (tests only).
+#[cfg(test)]
+mod e3_tests;
 #[cfg(test)]
 mod f1_inventory;
 #[cfg(test)]
