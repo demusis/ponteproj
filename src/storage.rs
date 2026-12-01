@@ -1809,6 +1809,12 @@ impl Store {
         materials: &[crate::evidence::Source],
         provenance: Option<&crate::model::DraftProvenance>,
     ) -> Result<i64> {
+        // A source already retired with the number 0 (stored by an earlier
+        // build) takes the numbers of the record: `validate` refuses 0
+        // (review R1). The one shape of a retired source has live numbers.
+        let mut materials = materials.to_vec();
+        crate::evidence::repair_retired_numbers(&mut materials, id, capture_id);
+        let materials = &materials[..];
         crate::evidence::validate(materials, &[])?;
         ensure!(valid_kind(kind), "Tipo de minuta inválido.");
         if let Some(provenance) = provenance {
@@ -1818,14 +1824,6 @@ impl Store {
             !body.trim().is_empty() && body.len() <= MAX_HUMAN_BYTES,
             "A minuta está vazia ou passa de 500 KB."
         );
-        // The sources a draft keeps are those it was made from, and a new
-        // version carries the same list: one whose attachment was purged
-        // becomes its retired key, before any proof is taken (review
-        // F3.3/F3.4, F1). A number stored before this build is cleaned the
-        // same way, whenever a version is saved over it.
-        let mut materials = materials.to_vec();
-        self.retire_dead_sources(&mut materials)?;
-        let materials = &materials[..];
         if let Some(cfg) = self.client_config()? {
             match self.remote_mutate(
                 &cfg,
@@ -1843,13 +1841,22 @@ impl Store {
             }
         }
         let actor = self.active_actor();
+        let tx = crate::storage::write_tx(&self.conn)?;
+        // The sources a draft keeps are those it was made from, and a new
+        // version carries the same list: one whose attachment was purged
+        // becomes its retired key, in this transaction (a change sent or
+        // queued does it where its proofs are taken; review F3.3/F3.4, F1
+        // and R3). A dead name stored before this build is cleaned the same
+        // way, whenever a version is saved over it.
+        let mut materials = materials.to_vec();
+        crate::evidence::retire_dead_sources(&tx, &mut materials)?;
+        let materials = &materials[..];
         let payload = encode(&DraftPayload {
             materials: materials.to_vec(),
             kind: kind.into(),
             body: body.into(),
             provenance: provenance.cloned(),
         })?;
-        let tx = crate::storage::write_tx(&self.conn)?;
         require_capture(&tx, id, capture_id)?;
         tx.execute(
             "INSERT INTO drafts(document_id,capture_id,payload,created_at) VALUES(?1,?2,?3,?4)",
@@ -1986,24 +1993,13 @@ impl Store {
     /// hand: a fact whose quote the document does not write, or a value its
     /// quote does not say, is saved cleared, never as "conferido".
     pub fn save_analysis(&mut self, id: i64, analysis: &Analysis) -> Result<()> {
-        validate_analysis(analysis)?;
-        crate::evidence::validate(&analysis.materials, &analysis.citations)?;
         let mut rechecked = analysis.clone();
-        // A source whose attachment was purged becomes its retired key,
-        // jointly in the citations and facts, before any proof is taken.
-        let renamed = self.retire_dead_sources(&mut rechecked.materials)?;
-        if !renamed.is_empty() {
-            let names = rechecked
-                .citations
-                .iter_mut()
-                .map(|c| &mut c.source_id)
-                .chain(rechecked.facts.iter_mut().map(|f| &mut f.source_id));
-            for name in names {
-                if let Some(new) = renamed.get(name.as_str()) {
-                    name.clone_from(new);
-                }
-            }
-        }
+        // A source already retired with the number 0 (stored by an earlier
+        // build) takes the numbers of the record: `validate` refuses 0
+        // (review R1).
+        crate::evidence::repair_retired_numbers(&mut rechecked.materials, id, analysis.capture_id);
+        validate_analysis(&rechecked)?;
+        crate::evidence::validate(&rechecked.materials, &rechecked.citations)?;
         if let Some(text) = self.capture_text(id, analysis.capture_id) {
             let context = rechecked.human_context.clone();
             crate::evidence::recheck_analysis(&mut rechecked, &text, &context);
@@ -2025,8 +2021,14 @@ impl Store {
             return Ok(());
         }
         let actor = self.active_actor();
-        let payload = encode(analysis)?;
         let tx = crate::storage::write_tx(&self.conn)?;
+        // A source whose attachment was purged becomes its retired key,
+        // jointly in the citations and facts, in this transaction (a change
+        // sent or queued does it where its proofs are taken).
+        let mut analysis = analysis.clone();
+        crate::evidence::retire_dead_in_analysis(&tx, &mut analysis)?;
+        let analysis = &analysis;
+        let payload = encode(analysis)?;
         require_capture(&tx, id, analysis.capture_id)?;
         tx.execute(
             "INSERT INTO analyses(document_id,capture_id,payload,created_at) VALUES(?1,?2,?3,?4)",

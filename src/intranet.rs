@@ -8435,8 +8435,14 @@ impl Store {
         // and the main computer recognizes it. So are the proofs of the
         // items it names, in this library's frame, before it is sent.
         let uid = uuid::Uuid::new_v4().simple().to_string();
-        let refs = crate::idrefs::Refs::capture(&self.conn, &mutation, None)?
-            .map(|refs| with_target(refs, &mutation, target));
+        // The sources are settled and the proofs taken in one transaction,
+        // so that nothing can be purged in between (review R3).
+        let (mutation, refs) = self.in_one_transaction(|store| {
+            let mutation = store.settle_sources(mutation)?;
+            let refs = crate::idrefs::Refs::capture(&store.conn, &mutation, None)?
+                .map(|refs| with_target(refs, &mutation, target));
+            Ok((mutation, refs))
+        })?;
         let mut reached = false;
         let attempt = if self.host_known_unreachable() {
             Err(RpcError::Unreachable(
@@ -8732,6 +8738,8 @@ impl Store {
         identity: Option<(String, bool)>,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<(MutationReply, Result<()>)> {
+        // Inside the transaction that takes the proofs (review R3).
+        let mutation = self.settle_sources(mutation)?;
         let queued_mutation = self.prepare_mutation_for_outbox(mutation.clone());
         let base = self.snapshot_for_mutation(&queued_mutation);
         // The proofs of what the change and its base name, before it runs.
@@ -9099,6 +9107,47 @@ impl Store {
         self.item_version(kind, crate::work_templates::version_key(uid))
             .ok()
             .map(|m| m.version)
+    }
+
+    /// The sources of a change that carries them, settled where its proofs
+    /// are taken, in the transaction that takes them (so that nothing can be
+    /// purged in between: review R3): one whose attachment this library no
+    /// longer has becomes its retired key (frozen rule 16), and one already
+    /// retired with the number 0, stored by an earlier build, takes the
+    /// document and capture of the record (review R1). The change then has
+    /// no site for a dead attachment, and nothing to prove.
+    pub(crate) fn settle_sources(
+        &self,
+        mut mutation: IntranetMutation,
+    ) -> Result<IntranetMutation> {
+        match &mut mutation {
+            IntranetMutation::SaveDraft {
+                document_id,
+                capture_id,
+                materials,
+                ..
+            } => {
+                crate::evidence::repair_retired_numbers(materials, *document_id, *capture_id);
+                crate::evidence::retire_dead_sources(&self.conn, materials)?;
+            }
+            IntranetMutation::SaveAnalysis {
+                document_id,
+                analysis,
+            } => {
+                crate::evidence::repair_retired_numbers(
+                    &mut analysis.materials,
+                    *document_id,
+                    analysis.capture_id,
+                );
+                crate::evidence::retire_dead_in_analysis(&self.conn, analysis)?;
+            }
+            IntranetMutation::RecordGeneration { record } => {
+                crate::work_templates::repair_used_sources(record);
+                crate::work_templates::retire_dead_used_sources(&self.conn, record)?;
+            }
+            _ => {}
+        }
+        Ok(mutation)
     }
 
     /// The current stored state of the item a mutation is about to change.

@@ -352,8 +352,10 @@ pub(crate) fn is_retired_key(name: &str) -> bool {
 }
 
 /// One source, by the mapping: its numbers here and its name after them;
-/// when a mapped item it names is not in the copy, the retired key and
-/// every number 0. The old name and the new one, when it changed.
+/// when a mapped item it names is not in the copy, the retired key; every
+/// number 0, unless only its attachment is gone (then the document and the
+/// capture keep their numbers here). The old name and the new one, when it
+/// changed.
 fn source(
     name: &mut String,
     document: &mut i64,
@@ -362,21 +364,34 @@ fn source(
     m: &Mapping,
 ) -> Option<(String, String)> {
     let old = name.clone();
-    let mut retired = false;
+    let (mut attachment_gone, mut other_gone) = (false, false);
     let renamed = crate::idrefs::visit_source(name, document, capture, file, &mut |kind, id| {
         match m.get(crate::idents::kind_of(kind), *id) {
             Some(Some(here)) if *id > 0 => *id = here,
-            Some(None) if *id > 0 => retired = true,
+            Some(None) if *id > 0 => {
+                if kind == crate::idmap::IdKind::Attachment {
+                    attachment_gone = true;
+                } else {
+                    other_gone = true;
+                }
+            }
             _ => {}
         }
         Ok(())
     })
     .ok()
     .flatten();
-    if !retired {
+    if !attachment_gone && !other_gone {
         return renamed;
     }
     *name = retired_key(&old);
+    // Only the attachment is gone: the document and the capture are alive
+    // and keep their numbers here, the one shape of a retired source (the
+    // sender retires a purged attachment the same way, and `validate`
+    // refuses a source with number 0: review R1).
+    if !other_gone {
+        return Some((old, name.clone()));
+    }
     (*document, *capture) = (0, 0);
     if let Some(file) = file {
         *file = 0;
