@@ -679,7 +679,12 @@ pub(crate) const PROJECTS_SCHEMA: i64 = 21;
 /// of the row here that has its identity (`by_identity`: copy number →
 /// number here; `None` when this library numbers the kind as the copy does,
 /// so the number is the same), or of any row here with the same content.
-/// The hash decides: bytes that do not match it are never reused.
+/// The hash decides: bytes that do not match it are never reused. The row
+/// that has the item's own identity keeps its bytes as it always did (its
+/// recorded hash is compared); a row found only by content hands its bytes
+/// over after they are unsealed and hashed (review F3.4, F4): a damaged
+/// row, whose payload is not what its metadata says, is never given to
+/// another item, and that item's bytes are fetched.
 pub(crate) fn reusable_blob(
     held: &BTreeMap<i64, (String, Vec<u8>)>,
     by_identity: Option<&std::collections::HashMap<i64, i64>>,
@@ -692,7 +697,13 @@ pub(crate) fn reusable_blob(
     };
     here.and_then(|id| held.get(&id))
         .filter(|(sha, _)| sha == sha256)
-        .or_else(|| held.values().find(|(sha, _)| sha == sha256))
+        .or_else(|| {
+            held.values().find(|(sha, blob)| {
+                sha == sha256
+                    && unseal(blob)
+                        .is_ok_and(|bytes| format!("{:x}", Sha256::digest(&bytes)) == sha256)
+            })
+        })
         .map(|(_, blob)| blob.clone())
 }
 

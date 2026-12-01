@@ -348,7 +348,12 @@ fn f2_a_text_is_kept_by_the_number_of_its_row() {
         )
         .unwrap();
     let id = a
-        .add_attachment(Owner::Example(example.id), "ex.txt", "", b"Texto do exemplo")
+        .add_attachment(
+            Owner::Example(example.id),
+            "ex.txt",
+            "",
+            b"Texto do exemplo",
+        )
         .unwrap();
     a.extract_attachment_text(id).unwrap();
     for _ in 0..2 {

@@ -1818,6 +1818,14 @@ impl Store {
             !body.trim().is_empty() && body.len() <= MAX_HUMAN_BYTES,
             "A minuta está vazia ou passa de 500 KB."
         );
+        // The sources a draft keeps are those it was made from, and a new
+        // version carries the same list: one whose attachment was purged
+        // becomes its retired key, before any proof is taken (review
+        // F3.3/F3.4, F1). A number stored before this build is cleaned the
+        // same way, whenever a version is saved over it.
+        let mut materials = materials.to_vec();
+        self.retire_dead_sources(&mut materials)?;
+        let materials = &materials[..];
         if let Some(cfg) = self.client_config()? {
             match self.remote_mutate(
                 &cfg,
@@ -1981,6 +1989,21 @@ impl Store {
         validate_analysis(analysis)?;
         crate::evidence::validate(&analysis.materials, &analysis.citations)?;
         let mut rechecked = analysis.clone();
+        // A source whose attachment was purged becomes its retired key,
+        // jointly in the citations and facts, before any proof is taken.
+        let renamed = self.retire_dead_sources(&mut rechecked.materials)?;
+        if !renamed.is_empty() {
+            let names = rechecked
+                .citations
+                .iter_mut()
+                .map(|c| &mut c.source_id)
+                .chain(rechecked.facts.iter_mut().map(|f| &mut f.source_id));
+            for name in names {
+                if let Some(new) = renamed.get(name.as_str()) {
+                    name.clone_from(new);
+                }
+            }
+        }
         if let Some(text) = self.capture_text(id, analysis.capture_id) {
             let context = rechecked.human_context.clone();
             crate::evidence::recheck_analysis(&mut rechecked, &text, &context);

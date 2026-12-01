@@ -1517,7 +1517,12 @@ fn parse_attachment_source_id(source: &Source) -> Option<(i64, String)> {
     if source.method != "captura" || source.file_id.is_some() {
         return None;
     }
-    let rest = source.id.strip_prefix('A')?;
+    parse_attachment_name(&source.id)
+}
+
+/// The attachment and hash prefix a name of [`attachment_source_id`] says.
+fn parse_attachment_name(name: &str) -> Option<(i64, String)> {
+    let rest = name.strip_prefix('A')?;
     let (id, sha) = rest.split_once('H')?;
     let sha_ok = !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit());
     sha_ok
@@ -1533,6 +1538,55 @@ pub fn is_attachment_source(source: &Source) -> bool {
 }
 
 impl Store {
+    /// The sources of `names` whose attachment this library no longer has
+    /// (purged from the Lixeira), each with the retired key an adoption
+    /// would give it ([`crate::mapper::retired_key`], frozen rule 16),
+    /// old name to new. Every change that carries sources renames them
+    /// before its proofs are taken: the dead number would be proved by
+    /// nothing, and the change a card (review F3.3/F3.4, F1). The same
+    /// call cleans a dead name stored before this build, whichever way it
+    /// reaches a change.
+    pub(crate) fn retired_dead_sources<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        use rusqlite::OptionalExtension;
+        let mut out = std::collections::BTreeMap::new();
+        for name in names {
+            let Some((attachment, _)) = parse_attachment_name(name) else {
+                continue;
+            };
+            let here = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM attachments WHERE id=?1",
+                    [attachment],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !here {
+                out.insert(name.to_owned(), crate::mapper::retired_key(name));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `sources` with the dead attachments retired ([`Store::retired_dead_sources`]);
+    /// the renames, for the citations and facts that name them.
+    pub(crate) fn retire_dead_sources(
+        &self,
+        sources: &mut [Source],
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let renamed = self.retired_dead_sources(sources.iter().map(|s| s.id.as_str()))?;
+        for source in sources {
+            if let Some(new) = renamed.get(&source.id) {
+                source.id.clone_from(new);
+            }
+        }
+        Ok(renamed)
+    }
+
     pub fn prepare_sources(&self, documents: &[i64]) -> Result<Prepared> {
         ensure!(
             !documents.is_empty() && documents.len() <= 8,
@@ -1708,6 +1762,10 @@ impl Store {
                 |r| r.get(0),
             );
             if current.ok() != Some(source.capture_id) {
+                return true;
+            }
+            // The item a retired source named is gone for good.
+            if crate::mapper::is_retired_key(&source.id) {
                 return true;
             }
             if let Some((attachment, sha)) = parse_attachment_source_id(source) {

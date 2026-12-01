@@ -1309,13 +1309,14 @@ fn f3_1a_the_copy_s_journal_keeps_the_kinds_numbered_as_the_copy() {
         entry("u1", all.clone()),
         entry("u2", vec![CreatedId::new(IdKind::Draft, "", 11)]),
     ];
-    // Every kind is mapped since F3.4 (the tasks since F3.2, the files since
-    // F3.3): a mapped library keeps none of the copy's numbers.
-    let unmapped_kinds = vec![all[2].clone()];
+    // Every kind is mapped since F3.4 (0.53.0 maps all twelve; 0.52.0, the
+    // only older level-2 build, maps six): a mapped library keeps none of the
+    // copy's numbers.
+    let unmapped_kinds = vec![all[2].clone(), all[3].clone()];
     save_frame_journal(&a.conn, &journal).unwrap();
     assert!(load_frame_journal(&a.conn).unwrap().is_empty());
-    // A build that does not map the files yet (0.53.0) keeps them.
-    crate::f33_review_tests::with(Some(crate::f33_review_tests::V53), || {
+    // 0.52.0 does not map the files nor the tasks: it keeps them.
+    crate::f33_review_tests::with(Some(crate::f33_review_tests::V52), || {
         save_frame_journal(&a.conn, &journal).unwrap();
         assert_eq!(
             load_frame_journal(&a.conn).unwrap(),
@@ -1332,7 +1333,7 @@ fn f3_1a_the_copy_s_journal_keeps_the_kinds_numbered_as_the_copy() {
         .unwrap();
     assert!(mapped(&a));
     assert!(load_frame_journal(&a.conn).unwrap().is_empty());
-    crate::f33_review_tests::with(Some(crate::f33_review_tests::V53), || {
+    crate::f33_review_tests::with(Some(crate::f33_review_tests::V52), || {
         assert_eq!(
             load_frame_journal(&a.conn).unwrap(),
             vec![("u1".to_owned(), unmapped_kinds)]

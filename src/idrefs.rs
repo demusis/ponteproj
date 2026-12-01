@@ -268,13 +268,13 @@ fn resolve_ref(site: &Ref, frame: &dyn IdentFrame, frame_holds: bool) -> Result<
 /// map them yet.
 ///
 /// What each release addresses decides which builds write `Frame` for a kind
-/// (a row of it without identity): 0.52.0 the six kinds here; 0.53.0 those
-/// and the tasks (F3.2); the files and attachments (F3.3) and the
-/// atendimentos, lots and examples (F3.4) come after. A kind not in this
-/// list was numbered as the copy by every build older than the one that
-/// maps it, and by the first release that maps it nothing writes `Frame`
-/// for it, so a `Frame` of it can only come from such an older build, whose
-/// numbers are the copy's in the frame it names. The list never grows.
+/// (a row of it without identity): 0.52.0 the six kinds here; 0.53.0 all
+/// twelve (the tasks of F3.2, the files and attachments of F3.3, the
+/// atendimentos, lots and examples of F3.4 ship together). 0.52.0 is the
+/// only older level-2 build there will be. A kind not in this list was
+/// numbered as the copy by 0.52.0, and this build never writes `Frame` for
+/// it, so a `Frame` of it can only come from 0.52.0, whose numbers are the
+/// copy's in the frame it names. The list never grows.
 pub(crate) const FIRST_ADDRESSED: &[&str] =
     &["document", "capture", "note", "draft", "analysis", "link"];
 

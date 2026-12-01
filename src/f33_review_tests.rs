@@ -13,11 +13,9 @@ use crate::idrefs::Proof;
 use crate::storage::Store;
 use std::collections::BTreeMap;
 
-/// The kinds Ponte 0.52.0 maps, and 0.53.0 (which adds the tasks).
+/// The kinds Ponte 0.52.0 maps: the only older level-2 build there will
+/// ever be (0.53.0 ships with every kind of F3.2 to F3.4).
 pub(crate) const V52: &[&str] = &["document", "capture", "note", "draft", "analysis", "link"];
-pub(crate) const V53: &[&str] = &[
-    "document", "capture", "note", "draft", "analysis", "link", "task",
-];
 
 /// Runs `f` on this thread with the kind set of a build (`None`: this one).
 pub(crate) fn with<T>(kinds: Option<&[&'static str]>, f: impl FnOnce() -> T) -> T {
@@ -286,7 +284,7 @@ fn folder_cell(a_kinds: Option<&[&'static str]>, b_kinds: Option<&[&'static str]
 }
 
 /// The same builds, every pair in both roles, give the same outcome on both
-/// devices, with no card: 0.52.0 (no file kind mapped), 0.53.0 (tasks too)
+/// devices, with no card: 0.52.0 (the six kinds of the first release)
 /// and this build.
 ///
 /// Guard on `e7a4c72` for what exists today; it is the gate every later
@@ -302,7 +300,7 @@ fn f33_prefix_matrix_folder() {
     assert_eq!(reference.0.attachments["b1.txt"].1, "Anexo B");
     assert_eq!(reference.0.pages["PDF A"], "Página de A");
     assert_eq!(reference.0.pages["PDF B"], "Página de B");
-    let sets: [Option<&[&'static str]>; 3] = [Some(V52), Some(V53), None];
+    let sets: [Option<&[&'static str]>; 2] = [Some(V52), None];
     for a in sets {
         for b in sets {
             if a.is_some() == b.is_some() {
@@ -393,7 +391,7 @@ fn f33_prefix_matrix_team() {
     assert_eq!(host.attachments["h2.txt"].1, "Anexo H2");
     assert_eq!(host.pages["PDF H"], "Página de H");
     assert_eq!(host.pages["PDF C"], "Página de C");
-    let sets: [Option<&[&'static str]>; 3] = [Some(V52), Some(V53), None];
+    let sets: [Option<&[&'static str]>; 2] = [Some(V52), None];
     for client in sets {
         for host in sets {
             if client.is_some() == host.is_some() {
@@ -422,7 +420,7 @@ fn f33_prefix_matrix_team() {
 // ----------------------------------------------------------- the proofs --
 
 /// An attachment row with no identity (a failure path) is proved by `Frame`
-/// on a build that does not map attachments (0.52.0, 0.53.0) and by
+/// on a build that does not map attachments (0.52.0) and by
 /// `Unprovable` on this build; the `Frame` of the older build still holds at
 /// a main computer of this build in the identical frame, and is no card
 /// (v2 §2.4: the wire is the same for every level-2 build).
@@ -430,7 +428,7 @@ fn f33_prefix_matrix_team() {
 /// Guard on `e7a4c72` (the kind is not in `FIRST_ADDRESSED`).
 #[test]
 fn f33_a_frame_proof_of_an_older_build_holds_in_its_frame() {
-    for older in [V52, V53] {
+    for older in [V52] {
         let mut t = Team::new();
         let doc = document(&t.host);
         t.host

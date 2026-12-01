@@ -7,26 +7,13 @@
 
 use crate::attachments::Owner;
 use crate::f31a2_tests::sync;
-use crate::f33_review_tests::{with, HostKinds, V52, V53};
+use crate::f33_review_tests::{with, HostKinds, V52};
 use crate::f34_tests::batch;
 use crate::f3a2_tests::{two, Team};
 use crate::saiop::SaiopAttendance;
 use crate::storage::Store;
 use crate::work_templates::{Example, Scope, WorkTemplate};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// The kinds a build of F3.3 maps (files and attachments too).
-const V54: &[&str] = &[
-    "document",
-    "capture",
-    "note",
-    "draft",
-    "analysis",
-    "link",
-    "task",
-    "file",
-    "attachment",
-];
 
 // ----------------------------------------------------------- the helpers --
 
@@ -211,8 +198,8 @@ fn expected() -> Out {
     }
 }
 
-/// Every build that came out with a different set of mapped kinds (0.52.0,
-/// 0.53.0, the F3.3 build) against this one, in both roles: identical
+/// The one older level-2 build (0.52.0, six kinds) against this one, in
+/// both roles: identical
 /// outcomes on both devices, no card (F3.2 review F2: the gate of every
 /// step).
 #[test]
@@ -220,14 +207,10 @@ fn f34_prefix_matrix_folder() {
     let reference = folder_cell(None, None);
     assert_eq!(reference.0, expected(), "A");
     assert_eq!(reference.1, expected(), "B");
-    // A shared folder exchange costs seconds: four cells, each older build
-    // in a role, both roles (the team matrix has every cell).
-    let cells: [(Option<&[&'static str]>, Option<&[&'static str]>); 4] = [
-        (Some(V52), None),
-        (None, Some(V53)),
-        (Some(V54), None),
-        (None, Some(V54)),
-    ];
+    // The only older build there will be (0.52.0), in each role (A undoes a
+    // lot and B attaches to an example, so the roles are not symmetric).
+    let cells: [(Option<&[&'static str]>, Option<&[&'static str]>); 2] =
+        [(Some(V52), None), (None, Some(V52))];
     for (a, b) in cells {
         let cell = folder_cell(a, b);
         let name = |k: Option<&[&str]>| k.map_or("esta".to_owned(), |k| k.len().to_string());
@@ -323,7 +306,7 @@ fn f34_prefix_matrix_team() {
     let reference = team_cell(None, None);
     assert_eq!(reference.0, team_expected(), "host");
     assert_eq!(reference.1, team_expected(), "client");
-    let old: [Option<&[&'static str]>; 3] = [Some(V52), Some(V53), Some(V54)];
+    let old: [Option<&[&'static str]>; 1] = [Some(V52)];
     for older in old {
         for (client, host) in [(older, None), (None, older)] {
             let cell = team_cell(client, host);

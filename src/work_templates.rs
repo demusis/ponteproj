@@ -2275,6 +2275,22 @@ impl Store {
     /// twice (a replay) updates the first.
     pub fn record_generation(&mut self, record: &GenerationRecord) -> Result<()> {
         validate_record(record)?;
+        // A source whose attachment was purged is named by its retired key,
+        // before any proof is taken (review F3.3/F3.4, F1).
+        let renamed = self.retired_dead_sources(record.sources.iter().map(|s| s.id.as_str()))?;
+        let retired;
+        let record = if renamed.is_empty() {
+            record
+        } else {
+            let mut changed = record.clone();
+            for source in &mut changed.sources {
+                if let Some(new) = renamed.get(&source.id) {
+                    source.id.clone_from(new);
+                }
+            }
+            retired = changed;
+            &retired
+        };
         if let Some(cfg) = self.client_config()? {
             self.remote_mutate(
                 &cfg,

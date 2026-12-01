@@ -267,9 +267,10 @@ pub(crate) fn visit_references(s: &mut CabinetSnapshot, visit: &mut dyn FnMut(&'
     }
     // The text read from the file of an example is kept by the number of
     // its attachment.
+    // The row's number decides; the one inside the sealed value only
+    // repeats it (`apply` sets it from the row).
     for t in &mut s.templates.attachment_texts {
         visit("attachment", One(&mut t.attachment_id));
-        visit("attachment", One(&mut t.value.attachment_id));
     }
     for l in &mut s.document_links {
         visit("document", One(&mut l.source_id));
@@ -338,6 +339,16 @@ pub(crate) fn retired_key(name: &str) -> String {
         "R{}",
         &format!("{:x}", Sha256::digest(name.as_bytes()))[..12]
     )
+}
+
+/// Whether `name` is a key of [`retired_key`]: `R` and 12 lowercase hex
+/// digits, the name of a source whose item is gone.
+pub(crate) fn is_retired_key(name: &str) -> bool {
+    name.len() == 13
+        && name.starts_with('R')
+        && name[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// One source, by the mapping: its numbers here and its name after them;
@@ -416,12 +427,14 @@ pub(crate) fn apply(snapshot: &CabinetSnapshot, m: &Mapping) -> CabinetSnapshot 
         }
         Site::One(_) => {}
     });
-    // The text of a file the copy lacks goes with it: it is kept by no
-    // number (review F3.3).
+    // The text of a file the copy lacks goes with it: it is kept by the
+    // number of its row alone, and its value repeats that number (review
+    // F3.3, review F2: the copy inside the value may be 0 or stale).
     if m.0.contains_key("attachment") {
-        s.templates
-            .attachment_texts
-            .retain(|t| t.attachment_id > 0 && t.value.attachment_id > 0);
+        s.templates.attachment_texts.retain(|t| t.attachment_id > 0);
+        for t in &mut s.templates.attachment_texts {
+            t.value.attachment_id = t.attachment_id;
+        }
     }
     // A list names only the tasks the copy has: a number of a task the copy
     // lost leaves the list, never stays as 0 (review F3.2, F3).
