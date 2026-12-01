@@ -2199,13 +2199,14 @@ mod planning_tests {
         let mut task = Task::standalone();
         task.title = "Migration".into();
         let id = store.save_task(&task).unwrap();
-        store
-            .conn
+        drop(store);
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
             .execute_batch(
                 "DROP INDEX tasks_uid; ALTER TABLE tasks DROP COLUMN uid; PRAGMA user_version=18;",
             )
             .unwrap();
-        drop(store);
         let mut store = Store::open(&path).unwrap();
         let uid: String = store
             .conn
@@ -2226,6 +2227,7 @@ mod planning_tests {
         drop(Store::open(&path).unwrap());
         // A library from before the settings, as left by a crash right after
         // the tasks step: no table, and the number of the previous schema.
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(&format!(
@@ -2282,6 +2284,7 @@ mod planning_tests {
             store.save_task(&task).unwrap()
         };
         // As a Ponte of schema 20 leaves it: no table, no guards, number 20.
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
@@ -2373,13 +2376,14 @@ mod planning_tests {
                 id: alone,
             })
             .unwrap();
-        store
-            .conn
+        drop(store);
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
             .execute_batch(
                 "DROP INDEX tasks_uid; ALTER TABLE tasks DROP COLUMN uid; PRAGMA user_version=18;",
             )
             .unwrap();
-        drop(store);
         let store = Store::open(&path).expect("the library opens");
         let uid: String = store
             .conn

@@ -1984,6 +1984,8 @@ mod tests {
                      INSERT INTO trash_old SELECT kind,item_id,document_id,deleted_at FROM trash;
                      DROP TABLE trash;
                      ALTER TABLE trash_old RENAME TO trash;
+                     DROP TABLE item_ident; DROP TABLE current_pointer; DROP TABLE ident_state; DROP TABLE IF EXISTS ident_meta;
+                     DROP TABLE manual_number_high; DROP TABLE purge_marks;
                      PRAGMA user_version=21;",
                 )
                 .unwrap();

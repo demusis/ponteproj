@@ -79,6 +79,13 @@ internal object SyncRunner {
 
     @Volatile var ready = false
     @Volatile var keyBroken = false
+
+    /**
+     * What the core said at the last `init` when the library is open only for consulting (its update to the
+     * new schema failed): empty otherwise. While it is not empty nothing is downloaded, uploaded or written,
+     * and the screen says it; the retry button belongs to the next step of the design.
+     */
+    @Volatile var consultNotice = ""
     @Volatile var statusText = ""
     @Volatile var statusError = false
     @Volatile var docs: List<Doc> = emptyList()
@@ -202,10 +209,11 @@ internal object SyncRunner {
                 adoptHolidays(app)
                 ready = true
                 keyBroken = false
-                val e = refreshDocs()
-                // The library opened as it was (its update could not be done now): said here; the next
-                // opening tries again.
                 val notice = opened.optString("aviso", "")
+                consultNotice = if (opened.optBoolean("consulta", false)) PhoneWords.adapt(notice) else ""
+                val e = refreshDocs()
+                // The library opened only for consulting (its update could not be done now): said here, at
+                // every opening of the screen; the next opening tries again.
                 when {
                     e != null -> setStatus(e, true)
                     notice.isNotEmpty() -> setStatus(PhoneWords.adapt(notice), true)
@@ -314,6 +322,9 @@ internal object SyncRunner {
         val pendings = SyncIo.pendingCopies(pending.parentFile ?: ctx.filesDir)
         SyncIo.withCleanup(listOf(work)) {
             if (!ready) throw CoreException("O acervo ainda não está pronto. Espere um instante e tente de novo.")
+            // Open only for consulting: the Drive file is not even downloaded (the core would refuse after
+            // it, and an access error could hide the reason), and the note typed stays where it is.
+            if (consultNotice.isNotEmpty()) throw CoreException(consultNotice)
             if (note != null) check(core.saveNote(note.first, note.second))
 
             // a. copy the Drive file to the working file and remember its hash

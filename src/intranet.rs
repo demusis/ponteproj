@@ -14514,7 +14514,8 @@ impl IntranetPanel {
         }
     }
 
-    /// Whether the panel runs no exchange and no main computer.
+    /// Whether the panel runs no exchange and no main computer (tests).
+    #[cfg(test)]
     pub(crate) fn transport_is_off(&self) -> bool {
         self.transport_off
     }
@@ -14688,6 +14689,13 @@ impl IntranetPanel {
     /// `folder_health::delete_old_archives`: each is checked again through
     /// the handle that deletes it).
     fn delete_archives(&mut self, real: PathBuf, chosen: Vec<crate::folder_health::Found>) {
+        // The panel of a library that only looks, or that is open only for
+        // consulting, deletes nothing in the folders.
+        if self.transport_off {
+            self.error = true;
+            self.message = "Neste momento o Ponte não mexe nas pastas compartilhadas.".into();
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let paths = self.draft.folder_files.clone();
         let repaint = self.repaint.clone();

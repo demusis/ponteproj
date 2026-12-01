@@ -1202,14 +1202,7 @@ pub struct RevisionResult {
 // The receipt
 // ---------------------------------------------------------------------------
 
-const REVISION_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_revision_log(
-                request_id TEXT PRIMARY KEY,
-                digest TEXT NOT NULL,
-                finished INTEGER NOT NULL DEFAULT 0,
-                progress BLOB,
-                result BLOB,
-                created_at TEXT NOT NULL
-            )";
+const REVISION_TABLE: &str = crate::storage::PLAN_REVISION_LOG_SQL;
 const CHANGED_REVISION: &str = "request_id: este identificador já foi usado por uma revisão diferente (o conteúdo do arquivo mudou desde a primeira execução). Para repetir a revisão use o arquivo original; para uma revisão nova use um request_id novo. Nada foi gravado.";
 const USED_BY_IMPORT: &str = "request_id: este identificador já foi usado por um --import-plan neste computador. Cada revisão tem o seu próprio request_id, novo; o do plano que criou o registro não serve. Nada foi gravado.";
 /// What the answer says in a shared folder.
@@ -1783,6 +1776,11 @@ impl Store {
     /// what each one gave. A dry run does all of it but the reservation and
     /// the writes.
     pub fn revise_plan(&mut self, revision: &Revision, dry_run: bool) -> Result<RevisionResult> {
+        // A real run in a library open only for consulting writes nothing and
+        // synchronises nothing, before it reads, synchronises or reserves.
+        if !dry_run {
+            self.refuse_in_consult()?;
+        }
         let filled = self.revision_with_recorded_files(revision)?;
         let revision = filled.as_ref().unwrap_or(revision);
         let checked = check_revision(revision)?;

@@ -1164,6 +1164,9 @@ const DEAD_HOST: &str = "http://127.0.0.1:9";
 /// project on the tasks, nothing recorded of the copy it holds. Opening it
 /// again with this build upgrades it.
 fn as_left_by_schema_20(path: &std::path::Path) {
+    // The tables go back for real first: a stamp lower than the tables is
+    // refused by the update.
+    crate::idents::test_support::downgrade_to_21(path).unwrap();
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.create_scalar_function(
         "ponte_client_schema",

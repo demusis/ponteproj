@@ -147,9 +147,18 @@ fn init_core(dir: PathBuf, member: String, key: Vec<u8>) -> Result<Value> {
             let _ = store.prune_operations(OPERATION_DAYS);
             *guard = Some(store);
         }
-        Ok(match notice {
-            Some(text) => json!({ "aviso": text }),
-            None => json!({}),
+        // A library open only for consulting says so at EVERY `init`, not
+        // only at the first: the first may have been made by a process the
+        // alarm woke, which uses only `ok`, and the screen that opens next in
+        // the same process must not say "Pronto." over a library that
+        // refuses to write.
+        let consult = guard.as_ref().and_then(|store| store.consult_notice());
+        Ok(match (notice, consult) {
+            (notice, Some(again)) => {
+                json!({ "aviso": notice.unwrap_or(again), "consulta": true })
+            }
+            (Some(text), None) => json!({ "aviso": text }),
+            (None, None) => json!({}),
         })
     }
 }

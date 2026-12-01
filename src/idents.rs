@@ -390,9 +390,7 @@ pub(crate) fn set_meta(conn: &Connection, key: &str, value: i64) -> Result<()> {
     if !has_idents(conn)? {
         return Ok(());
     }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ident_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
-    )?;
+    conn.execute_batch(crate::storage::IDENT_META_SQL)?;
     conn.execute(
         "INSERT OR REPLACE INTO ident_meta(key,value) VALUES(?1,?2)",
         params![key, value],
@@ -450,9 +448,7 @@ pub(crate) fn keep_id_floor(
     floor: &std::collections::BTreeMap<String, i64>,
     carried: &std::collections::BTreeMap<String, i64>,
 ) -> Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS id_high(tbl TEXT PRIMARY KEY, high INTEGER NOT NULL);",
-    )?;
+    tx.execute_batch(crate::storage::ID_HIGH_SQL)?;
     for (table, now) in id_floor(tx)? {
         let high = [floor.get(&table), carried.get(&table)]
             .into_iter()
@@ -1094,9 +1090,7 @@ pub(crate) fn note_duplicate(conn: &Connection) -> Result<()> {
 /// The durable log lives on the main computer only: made there when a
 /// change first needs it.
 fn ensure_carry_log(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS carry_log(uid TEXT NOT NULL, kind TEXT NOT NULL, row_id INTEGER NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(uid,kind,row_id,ident));",
-    )?;
+    conn.execute_batch(crate::storage::CARRY_LOG_SQL)?;
     Ok(())
 }
 
@@ -1224,9 +1218,7 @@ pub(crate) fn receipt_bindings(
 /// The durable aliases: a carried identity bound to the identity a row
 /// already had (and may have published) when its change's receipt came.
 fn ensure_aliases(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ident_alias(kind TEXT NOT NULL, alias TEXT NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(kind,alias));",
-    )?;
+    conn.execute_batch(crate::storage::IDENT_ALIAS_SQL)?;
     Ok(())
 }
 
@@ -2091,6 +2083,7 @@ pub mod test_support {
         tx.execute_batch(
             "DROP TABLE IF EXISTS item_ident; DROP TABLE IF EXISTS current_pointer; DROP TABLE IF EXISTS ident_state; DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS manual_number_high; DROP TABLE IF EXISTS purge_marks;",
         )?;
+        drop_lazy_tables(&tx)?;
         rebuild_trash_as_21(&tx)?;
         for (kind, _, _, sql) in schema_21() {
             if kind == "trigger" {
@@ -2099,6 +2092,29 @@ pub mod test_support {
         }
         tx.execute_batch("PRAGMA user_version=21;")?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// The tables the 0.54 makes when it migrates (the receipts of the plans,
+    /// the durable logs of the identities) that a fresh library of 21 or 22
+    /// does not have: they are made the first time a command needs them.
+    const LAZY_TABLES: [&str; 7] = [
+        "plan_import_log",
+        "plan_revision_log",
+        "ident_meta",
+        "id_high",
+        "carry_log",
+        "ident_alias",
+        "gone_documents",
+    ];
+
+    fn drop_lazy_tables(tx: &Connection) -> Result<()> {
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS plan_import_log; DROP TABLE IF EXISTS plan_revision_log;
+             DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS id_high;
+             DROP TABLE IF EXISTS carry_log; DROP TABLE IF EXISTS ident_alias;
+             DROP TABLE IF EXISTS gone_documents;",
+        )?;
         Ok(())
     }
 
@@ -2144,9 +2160,15 @@ pub mod test_support {
         tx.execute_batch(
             "DROP TABLE IF EXISTS manual_number_high; DROP TABLE IF EXISTS purge_marks;",
         )?;
+        drop_lazy_tables(&tx)?;
         rebuild_trash_as_21(&tx)?;
         for (name, sql) in triggers {
-            if name.contains("manual_number_high") || name.contains("purge_marks") {
+            // (a trigger that names a table that went goes with it)
+            if ["manual_number_high", "purge_marks"]
+                .into_iter()
+                .chain(LAZY_TABLES)
+                .any(|table| name.contains(table) || sql.contains(table))
+            {
                 continue;
             }
             tx.execute_batch(&sql.replace("_v23_", "_v22_").replace("< 23 ", "< 22 "))?;

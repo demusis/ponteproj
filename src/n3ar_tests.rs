@@ -98,6 +98,15 @@ fn n3ar_lazy_tables_exist_and_are_fenced_after_the_migration() {
     let dir = tempfile::tempdir().unwrap();
     let path = db_in(dir.path());
     library(&path, 22);
+    // A library of 22 as the 0.53 leaves it: none of them yet.
+    raw_as(&path, 99)
+        .execute_batch(
+            "DROP TABLE IF EXISTS plan_import_log; DROP TABLE IF EXISTS plan_revision_log;
+             DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS id_high;
+             DROP TABLE IF EXISTS carry_log; DROP TABLE IF EXISTS ident_alias;
+             DROP TABLE IF EXISTS gone_documents;",
+        )
+        .unwrap();
     let before = table_names(&path);
     assert!(!before.contains(&"plan_revision_log".to_owned()));
     drop(Store::open(&path).unwrap());

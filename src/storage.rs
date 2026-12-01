@@ -856,6 +856,75 @@ fn copy_locked_state(
     }
 }
 
+/// The schema the TABLES show, whatever the stamp says: 23 when the Lixeira
+/// has its passage (or the mark of the numbers exists), 22 when the tables
+/// of the identities exist, 0 otherwise (a library of 21 or before).
+fn physical_schema(conn: &Connection) -> Result<i64> {
+    let has = |sql: &str| -> Result<bool> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
+    if has("SELECT EXISTS(SELECT 1 FROM pragma_table_info('trash') WHERE name='passage')")?
+        || has("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_number_high')")?
+    {
+        return Ok(LIBRARY_SCHEMA);
+    }
+    if has("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_ident')")? {
+        return Ok(IDENTITIES_SCHEMA);
+    }
+    Ok(0)
+}
+
+/// The tables the commands of the library used to create the first time they
+/// needed them (the receipts of the plans, the durable logs of the identities,
+/// the deletions proved by an adoption). A Ponte 0.53 that was already open
+/// when the library was updated would create one afterwards, with no guard,
+/// and write to it: they are made here, with their current columns, before
+/// the guards of 23 are written (every statement is `IF NOT EXISTS`).
+pub(crate) const PLAN_IMPORT_LOG_SQL: &str = "CREATE TABLE IF NOT EXISTS plan_import_log(
+                request_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                doc_created INTEGER NOT NULL DEFAULT 0,
+                tasks_created INTEGER NOT NULL DEFAULT 0,
+                note_step INTEGER NOT NULL DEFAULT 0,
+                categories_step INTEGER NOT NULL DEFAULT 0,
+                triage_step INTEGER NOT NULL DEFAULT 0,
+                triage_uid TEXT NOT NULL DEFAULT '',
+                target TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                entries TEXT NOT NULL DEFAULT '',
+                attachments_step INTEGER NOT NULL DEFAULT 0,
+                files BLOB
+            )";
+pub(crate) const PLAN_REVISION_LOG_SQL: &str = "CREATE TABLE IF NOT EXISTS plan_revision_log(
+                request_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                finished INTEGER NOT NULL DEFAULT 0,
+                progress BLOB,
+                result BLOB,
+                created_at TEXT NOT NULL
+            )";
+pub(crate) const IDENT_META_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS ident_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+pub(crate) const ID_HIGH_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS id_high(tbl TEXT PRIMARY KEY, high INTEGER NOT NULL);";
+pub(crate) const CARRY_LOG_SQL: &str = "CREATE TABLE IF NOT EXISTS carry_log(uid TEXT NOT NULL, kind TEXT NOT NULL, row_id INTEGER NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(uid,kind,row_id,ident));";
+pub(crate) const IDENT_ALIAS_SQL: &str = "CREATE TABLE IF NOT EXISTS ident_alias(kind TEXT NOT NULL, alias TEXT NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(kind,alias));";
+pub(crate) const GONE_DOCUMENTS_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS gone_documents(ident TEXT PRIMARY KEY, gone_at TEXT NOT NULL);";
+
+fn lazy_tables_step(tx: &Connection) -> Result<()> {
+    for sql in [
+        PLAN_IMPORT_LOG_SQL,
+        PLAN_REVISION_LOG_SQL,
+        IDENT_META_SQL,
+        ID_HIGH_SQL,
+        CARRY_LOG_SQL,
+        IDENT_ALIAS_SQL,
+        GONE_DOCUMENTS_SQL,
+    ] {
+        tx.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
 /// Every guard trigger of the library goes (the steps rebuild tables the
 /// guards name, and the guards are written again for every table at the
 /// end).
@@ -899,9 +968,11 @@ fn lixeira_step(tx: &Connection) -> Result<()> {
     drop_every_guard(tx)?;
     tx.execute_batch(&format!(
         "DROP TABLE IF EXISTS trash_v23;
-         CREATE TABLE trash_v23(kind TEXT NOT NULL CHECK(kind IN ('document','capture','task','attachment','saiop','project','category','resource_use')),item_id INTEGER NOT NULL,document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,deleted_at TEXT NOT NULL,uid TEXT,passage TEXT NOT NULL,aliases TEXT NOT NULL DEFAULT '',PRIMARY KEY(kind,item_id));
+         CREATE TABLE trash_v23(kind TEXT NOT NULL CHECK(kind IN ('document','capture','task','attachment','saiop','project','category','resource_use')),item_id INTEGER NOT NULL,document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,deleted_at TEXT NOT NULL,uid TEXT,passage TEXT NOT NULL,aliases TEXT NOT NULL DEFAULT '',PRIMARY KEY(kind,item_id),CHECK((kind IN ('project','category','resource_use') AND uid IS NOT NULL) OR (kind NOT IN ('project','category','resource_use') AND uid IS NULL)));
          INSERT INTO trash_v23(kind,item_id,document_id,deleted_at,uid,passage,aliases)
-           SELECT t.kind,t.item_id,t.document_id,t.deleted_at,NULL,legacy_passage(t.kind,{LEGACY_KEY_SQL},coalesce(t.deleted_at,'')),'' FROM trash t;
+           SELECT t.kind,t.item_id,
+                  CASE WHEN t.document_id IS NULL OR EXISTS(SELECT 1 FROM documents d WHERE d.id=t.document_id) THEN t.document_id END,
+                  t.deleted_at,NULL,legacy_passage(t.kind,{LEGACY_KEY_SQL},coalesce(t.deleted_at,'')),'' FROM trash t;
          DROP TABLE trash;
          ALTER TABLE trash_v23 RENAME TO trash;
          CREATE INDEX trash_document ON trash(document_id);
@@ -910,7 +981,8 @@ fn lixeira_step(tx: &Connection) -> Result<()> {
          DROP TABLE IF EXISTS purge_marks;
          CREATE TABLE purge_marks(kind TEXT NOT NULL,key TEXT NOT NULL,number TEXT,purged_version INTEGER NOT NULL,purged_at TEXT,purged_by TEXT,PRIMARY KEY(kind,key));"
     ))?;
-    seed_manual_high(tx)
+    seed_manual_high(tx)?;
+    lazy_tables_step(tx)
 }
 
 /// The mark of each series (`MANUAL-2026`, `EMAIL-2026`) is the highest
@@ -919,13 +991,20 @@ fn lixeira_step(tx: &Connection) -> Result<()> {
 /// does not open or a number that does not read as series, year and
 /// sequence is skipped.
 fn seed_manual_high(tx: &Connection) -> Result<()> {
-    let payloads: Vec<Vec<u8>> = tx
-        .prepare("SELECT c.payload FROM documents d JOIN captures c ON c.id=d.latest_capture_id")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    // One row at a time: only the highest number of each series is kept in
+    // memory, never the payloads (a library may hold thousands of large
+    // ones). A payload that is not a BLOB (a column of BLOB affinity keeps
+    // what it was given) or does not open is content that cannot be read:
+    // skipped, never an error.
     let mut high: BTreeMap<String, i64> = BTreeMap::new();
-    for payload in payloads {
-        let Ok(capture) = decode::<Capture>(&payload) else {
+    let mut statement = tx
+        .prepare("SELECT c.payload FROM documents d JOIN captures c ON c.id=d.latest_capture_id")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let rusqlite::types::ValueRef::Blob(payload) = row.get_ref(0)? else {
+            continue;
+        };
+        let Ok(capture) = decode::<Capture>(payload) else {
             continue;
         };
         let number = capture.document_number.trim().to_uppercase();
@@ -940,6 +1019,8 @@ fn seed_manual_high(tx: &Connection) -> Result<()> {
             *mark = (*mark).max(sequence);
         }
     }
+    drop(rows);
+    drop(statement);
     for (series, mark) in high {
         tx.execute(
             "INSERT INTO manual_number_high(series,high) VALUES(?1,?2)",
@@ -1195,11 +1276,20 @@ impl Store {
         if let Some(pause) = crate::idents::hooks::BEFORE_JOURNAL.with(|h| h.borrow_mut().take()) {
             pause();
         }
-        conn.execute_batch(if consult.is_some() {
-            "PRAGMA synchronous=FULL;"
-        } else {
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"
-        })?;
+        conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        if consult.is_none() {
+            // Switching to WAL asks for the file alone: a lock, no room or a
+            // failing disk met here is the same cause as in the transaction
+            // above and has the same end.
+            if let Err(error) = conn.execute_batch("PRAGMA journal_mode=WAL;") {
+                let error = anyhow::Error::from(error);
+                if version >= PRE_LIBRARY_SCHEMA && consult_cause(&error).is_some() {
+                    consult = Some(Consulta::of_opening(&error));
+                } else {
+                    return Err(error);
+                }
+            }
+        }
         let mut store = Self {
             conn,
             suppress_remote: false,
@@ -1265,10 +1355,8 @@ impl Store {
         } else if library_schema < PRE_LIBRARY_SCHEMA {
             // Left before 21: the earlier steps are in place, as an opening
             // before F2a stamped them. No path stamps a number above what
-            // was physically built.
-            store
-                .conn
-                .pragma_update(None, "user_version", PRE_LIBRARY_SCHEMA)?;
+            // was physically built, and none puts one back down.
+            store.stamp_pre_library()?;
         }
         crate::idmap::init_watermark(&store.conn)?;
         // Lazy, idempotent: libraries imported before this feature gain the
@@ -1282,24 +1370,35 @@ impl Store {
         Ok(store)
     }
 
+    /// Stamps 21 on a library the `ensure_*` steps left before it (their
+    /// tables are in place, as an opening before F2a stamped them). The
+    /// number is read and written under ONE write lock, and only RAISES: a
+    /// library another opening moved meanwhile (22, 23) is never put back,
+    /// which would make the next opening draw its identities again.
+    fn stamp_pre_library(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::BEFORE_STAMP.with(|h| h.borrow_mut().take()) {
+            pause();
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if (1..PRE_LIBRARY_SCHEMA).contains(&version) {
+            tx.pragma_update(None, "user_version", PRE_LIBRARY_SCHEMA)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// What the opening does once it is settled that the library is open only
     /// to be looked at, in this order: the steps of the opening that write
     /// were not run; a library the update left before 21 is stamped 21 (its
     /// earlier steps are in place); the person is told once; then
     /// `query_only` closes every write, whoever tries it.
     fn into_consult(mut self, path: &Path, consult: Consulta) -> Result<Self> {
-        let version: i64 = self
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap_or(0);
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(pause) = crate::idents::hooks::BEFORE_STAMP.with(|h| h.borrow_mut().take()) {
-            pause();
-        }
-        if (1..PRE_LIBRARY_SCHEMA).contains(&version) && consult.failures > 0 {
-            let _ = self
-                .conn
-                .pragma_update(None, "user_version", PRE_LIBRARY_SCHEMA);
+        if consult.failures > 0 {
+            let _ = self.stamp_pre_library();
         }
         self.upgrade_notice = Some(consult.notice(path));
         self.conn.pragma_update(None, "query_only", "ON")?;
@@ -1318,6 +1417,13 @@ impl Store {
         self.upgrade_notice = fresh.upgrade_notice.take();
         self.read_cache = Default::default();
         Ok(())
+    }
+
+    /// The notice of the consult mode again (the first one is told once, by
+    /// `take_upgrade_notice`): for a screen opened after the first told.
+    pub fn consult_notice(&self) -> Option<String> {
+        let path = self.conn.path().map(PathBuf::from)?;
+        self.consulta.as_ref().map(|consult| consult.notice(&path))
     }
 
     /// Refuses, in the words of the notice, what writes (or sends) while the
@@ -1443,7 +1549,26 @@ impl Store {
         ensure!(version >= 1, "{}", stopped("versão do acervo"));
         let tables = library_tables(&tx).with_context(|| stopped("contagem das linhas"))?;
         let counts = table_counts(&tx, &tables).with_context(|| stopped("contagem das linhas"))?;
-        if !created_now {
+        // A library this very opening created has nothing to copy, but only
+        // while it is PROVED so under the lock: no number above the first
+        // steps of the opening and every table empty. Another process may
+        // have updated it, put content in it or gone back since the first
+        // read.
+        // (The opening itself writes one default row, in `saiop_settings`.)
+        let pristine = created_now
+            && version <= PRE_LIBRARY_SCHEMA
+            && counts
+                .iter()
+                .all(|(table, rows)| *rows == 0 || (table == "saiop_settings" && *rows <= 1));
+        // A stamp lower than the tables disagrees with them: the identities
+        // and the passages would be drawn again over rows that already have
+        // them (and proofs in the queue). Refused, and nothing is changed.
+        let physical = physical_schema(&tx).with_context(|| stopped("conferência do acervo"))?;
+        ensure!(
+            physical <= version,
+            "o número do acervo ({version}) não confere com as tabelas, que já são as do {physical}: o acervo não foi alterado e precisa de suporte"
+        );
+        if !pristine {
             // A copy an earlier attempt made of this very state is looked
             // for first: then no room for another copy is needed.
             let digest = state_digest(&tx).with_context(|| stopped("cópia de segurança"))?;

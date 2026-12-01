@@ -603,13 +603,7 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     let mut app = PonteApp::new(store, db_path);
     // The library opened as it was (its update could not be done now): the
     // person sees why; the next opening tries again.
-    if let Some(notice) = app.store.take_upgrade_notice() {
-        if app.store.consulta().is_some() {
-            app.consult_notice(notice);
-        } else {
-            app.error(notice);
-        }
-    }
+    app.note_consult_state();
     app.library = backup::LibraryPlace::detect(&resolution, &data_dir);
     app.requests_dir = window.is_some().then_some(data_dir);
     // A recovery library being looked at gets no automatic copies.
@@ -1180,9 +1174,6 @@ enum NoticeAction {
     Restore(crate::trash::Target),
     /// Open Ajustes ▸ Lixeira.
     OpenTrash,
-    /// "Tentar de novo": the library is open only for consulting; the
-    /// update is tried again.
-    RetryUpdate,
 }
 
 /// Where the person was before a document was opened for them, so the ficha
@@ -1494,8 +1485,8 @@ struct PonteApp {
     allow_close: bool,
     notice: Option<Notice>,
     /// What the band of a library open only for consulting says (set at the
-    /// opening and by "Tentar de novo"); the band stays while the library is.
-    #[allow(dead_code)]
+    /// opening and by "Tentar de novo"). The band, with its button, stays
+    /// while the library is in that mode: no notice replaces or closes it.
     consult_text: Option<String>,
     backup_path: Option<PathBuf>,
     /// The automatic copy of the day (Ajustes ▸ Cópia de segurança).
@@ -1744,9 +1735,24 @@ impl PonteApp {
         });
     }
 
-    /// Takes the notice of the opening into the band of the consult mode.
-    #[allow(dead_code)]
-    fn note_consult_state(&mut self) {}
+    /// Takes what the opening told into the band of the consult mode, and
+    /// leaves the exchange off while the library is in it: a window that says
+    /// "consulta" runs no synchronisation, lists no folder and cleans none,
+    /// as the window of a library that is only looked at.
+    fn note_consult_state(&mut self) {
+        if self.store.consulta().is_some() {
+            self.consult_text = self
+                .store
+                .take_upgrade_notice()
+                .or_else(|| self.store.consult_notice());
+            self.intranet.set_transport_off(true);
+        } else {
+            self.consult_text = None;
+            if let Some(notice) = self.store.take_upgrade_notice() {
+                self.error(notice);
+            }
+        }
+    }
 
     fn error(&mut self, text: impl Into<String>) {
         let mut text = text.into();
@@ -1763,32 +1769,59 @@ impl PonteApp {
         });
     }
 
-    /// The notice of a library that opened only for consulting: it stays
-    /// until the person acts, with the button "Tentar de novo".
-    fn consult_notice(&mut self, text: String) {
-        self.notice = Some(Notice {
-            text,
-            error: true,
-            since: Instant::now(),
-            action: Some(("Tentar de novo".to_owned(), NoticeAction::RetryUpdate)),
-        });
+    /// "Tentar de novo": the update of the library again, in this window. What
+    /// comes of it (another failure, an error of the opening) is told in the
+    /// band of the consult mode, which stays; when the update works the band
+    /// goes and the exchange of the window starts again.
+    fn retry_library_update(&mut self) {
+        let db = self.db_path.clone();
+        match self.store.retry_update(&db) {
+            Ok(()) if self.store.consulta().is_some() => self.note_consult_state(),
+            Ok(()) => {
+                self.consult_text = None;
+                if !self.library.only_looking() {
+                    self.intranet.set_transport_off(false);
+                    self.intranet.initialize(&mut self.store, &db);
+                }
+                self.refresh();
+                self.message("O acervo foi atualizado e já pode ser alterado.");
+            }
+            Err(error) => {
+                let before = self.consult_text.take().unwrap_or_default();
+                self.consult_text = Some(format!(
+                    "Não foi possível abrir o acervo de novo: {error:#}. {before}"
+                ));
+            }
+        }
     }
 
-    /// "Tentar de novo": the update of the library again, in this window.
-    fn retry_library_update(&mut self) {
-        match self.store.retry_update(&self.db_path.clone()) {
-            Ok(()) => {
-                if self.store.consulta().is_some() {
-                    let notice = self.store.take_upgrade_notice().unwrap_or_default();
-                    self.consult_notice(notice);
-                } else {
-                    self.refresh();
-                    self.message("O acervo foi atualizado e já pode ser alterado.");
-                }
-            }
-            Err(error) => self.error(format!(
-                "Não foi possível abrir o acervo de novo: {error:#}"
-            )),
+    /// The band of the consult mode, under the one of the library: what
+    /// happened, and the button that tries the update again. It does not
+    /// close, and nothing else shown in the window takes its place.
+    fn consult_banner(&mut self, ui: &mut egui::Ui) {
+        if self.store.consulta().is_none() {
+            return;
+        }
+        let text = self.consult_text.clone().unwrap_or_default();
+        let palette = crate::theme::c();
+        let mut retry = false;
+        egui::Panel::top("acervo-so-consulta")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.warn_soft)
+                    .stroke(egui::Stroke::new(1.0, palette.warn))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Acervo aberto só para consulta")
+                        .font(crate::theme::font_strong(crate::theme::SIZE_BODY)),
+                );
+                ui.add(egui::Label::new(text).wrap());
+                retry = ui.add(crate::widgets::primary("Tentar de novo")).clicked();
+            });
+        if retry {
+            self.retry_library_update();
         }
     }
 
@@ -1802,7 +1835,6 @@ impl PonteApp {
                 }
                 Err(error) => self.error(format!("Não foi possível reabrir a tarefa: {error}")),
             },
-            NoticeAction::RetryUpdate => self.retry_library_update(),
             NoticeAction::OpenTrash => {
                 self.navigate(Leave::Settings);
                 if self.area == Area::Settings {
@@ -4007,6 +4039,9 @@ impl PonteApp {
         if self.worker.is_some()
             || self.pdf_reader.busy()
             || self.library.only_looking()
+            // Open only for consulting nothing is removed, and the refusal
+            // of each removal would be a notice of its own.
+            || self.store.consulta().is_some()
             || !self.last_trash_purge.is_none_or(|at| at.elapsed() > DAILY)
         {
             return;
@@ -4266,6 +4301,7 @@ impl eframe::App for PonteApp {
         }
         let palette = crate::theme::c();
         self.library_banner(ui);
+        self.consult_banner(ui);
         egui::Panel::left("rail")
             .exact_size(88.0)
             .resizable(false)
