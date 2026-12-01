@@ -103,8 +103,7 @@ fn n3ar_lazy_tables_exist_and_are_fenced_after_the_migration() {
         .execute_batch(
             "DROP TABLE IF EXISTS plan_import_log; DROP TABLE IF EXISTS plan_revision_log;
              DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS id_high;
-             DROP TABLE IF EXISTS carry_log; DROP TABLE IF EXISTS ident_alias;
-             DROP TABLE IF EXISTS gone_documents;",
+             DROP TABLE IF EXISTS carry_log; DROP TABLE IF EXISTS gone_documents;",
         )
         .unwrap();
     let before = table_names(&path);
@@ -118,7 +117,6 @@ fn n3ar_lazy_tables_exist_and_are_fenced_after_the_migration() {
         "ident_meta",
         "id_high",
         "carry_log",
-        "ident_alias",
         "gone_documents",
     ] {
         assert!(names.contains(&table.to_owned()), "{table} não existe");

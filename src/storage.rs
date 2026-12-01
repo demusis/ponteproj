@@ -874,7 +874,8 @@ fn physical_schema(conn: &Connection) -> Result<i64> {
 
 /// The tables the commands of the library used to create the first time they
 /// needed them (the receipts of the plans, the durable logs of the identities,
-/// the deletions proved by an adoption). A Ponte 0.53 that was already open
+/// the deletions proved by an adoption; NOT `ident_alias`, which lives only
+/// in the temporary library of an exchange and never in a real one). A Ponte 0.53 that was already open
 /// when the library was updated would create one afterwards, with no guard,
 /// and write to it: they are made here, with their current columns, before
 /// the guards of 23 are written (every statement is `IF NOT EXISTS`).
@@ -917,7 +918,6 @@ fn lazy_tables_step(tx: &Connection) -> Result<()> {
         IDENT_META_SQL,
         ID_HIGH_SQL,
         CARRY_LOG_SQL,
-        IDENT_ALIAS_SQL,
         GONE_DOCUMENTS_SQL,
     ] {
         tx.execute_batch(sql)?;
