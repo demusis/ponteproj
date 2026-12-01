@@ -1309,13 +1309,19 @@ fn f3_1a_the_copy_s_journal_keeps_the_kinds_numbered_as_the_copy() {
         entry("u1", all.clone()),
         entry("u2", vec![CreatedId::new(IdKind::Draft, "", 11)]),
     ];
-    // The tasks are mapped since F3.2: only the file stays.
+    // Every kind is mapped since F3.4 (the tasks since F3.2, the files since
+    // F3.3): a mapped library keeps none of the copy's numbers.
     let unmapped_kinds = vec![all[2].clone()];
     save_frame_journal(&a.conn, &journal).unwrap();
-    assert_eq!(
-        load_frame_journal(&a.conn).unwrap(),
-        vec![("u1".to_owned(), unmapped_kinds.clone())]
-    );
+    assert!(load_frame_journal(&a.conn).unwrap().is_empty());
+    // A build that does not map the files yet (0.53.0) keeps them.
+    crate::f33_review_tests::with(Some(crate::f33_review_tests::V53), || {
+        save_frame_journal(&a.conn, &journal).unwrap();
+        assert_eq!(
+            load_frame_journal(&a.conn).unwrap(),
+            vec![("u1".to_owned(), unmapped_kinds.clone())]
+        );
+    });
     // Kept before the library was mapped: read back without the mapped kinds.
     a.conn
         .execute("UPDATE ident_meta SET value=0 WHERE key='mapped'", [])
@@ -1325,10 +1331,13 @@ fn f3_1a_the_copy_s_journal_keeps_the_kinds_numbered_as_the_copy() {
         .execute("UPDATE ident_meta SET value=1 WHERE key='mapped'", [])
         .unwrap();
     assert!(mapped(&a));
-    assert_eq!(
-        load_frame_journal(&a.conn).unwrap(),
-        vec![("u1".to_owned(), unmapped_kinds)]
-    );
+    assert!(load_frame_journal(&a.conn).unwrap().is_empty());
+    crate::f33_review_tests::with(Some(crate::f33_review_tests::V53), || {
+        assert_eq!(
+            load_frame_journal(&a.conn).unwrap(),
+            vec![("u1".to_owned(), unmapped_kinds)]
+        );
+    });
     // An unmapped library keeps and reads everything.
     let plain = Store::open(&dir.path().join("plain.sqlite3")).unwrap();
     assert!(!mapped(&plain));
