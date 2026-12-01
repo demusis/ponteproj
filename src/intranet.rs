@@ -14514,6 +14514,11 @@ impl IntranetPanel {
         }
     }
 
+    /// Whether the panel runs no exchange and no main computer.
+    pub(crate) fn transport_is_off(&self) -> bool {
+        self.transport_off
+    }
+
     /// Tests: the passphrase the window holds for this session only.
     #[cfg(test)]
     pub(crate) fn draft_folder_key(&mut self) -> &mut String {

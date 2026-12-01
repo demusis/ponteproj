@@ -1191,6 +1191,10 @@ impl Store {
             }
             Err(error) => return Err(error),
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::BEFORE_JOURNAL.with(|h| h.borrow_mut().take()) {
+            pause();
+        }
         conn.execute_batch(if consult.is_some() {
             "PRAGMA synchronous=FULL;"
         } else {
@@ -1288,6 +1292,10 @@ impl Store {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap_or(0);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::BEFORE_STAMP.with(|h| h.borrow_mut().take()) {
+            pause();
+        }
         if (1..PRE_LIBRARY_SCHEMA).contains(&version) && consult.failures > 0 {
             let _ = self
                 .conn

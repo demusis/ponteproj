@@ -1810,6 +1810,12 @@ pub mod hooks {
         /// Runs once in `Store::open`, after the version was read and right
         /// before the transaction of the opening begins.
         pub static BEFORE_OPEN_TX: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once in `Store::open`, when a library whose update failed is
+        /// about to be stamped (before it reads the number it stamps over).
+        pub static BEFORE_STAMP: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once in `Store::open`, right before the journal is switched to
+        /// WAL (after the transaction of the opening).
+        pub static BEFORE_JOURNAL: RefCell<Option<Pause>> = RefCell::new(None);
         /// The wait for the lock (milliseconds) of the next opening on this
         /// thread, instead of five seconds.
         pub static OPEN_BUSY_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };

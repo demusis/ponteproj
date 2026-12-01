@@ -96,6 +96,13 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_init<'local>(
         let key = env
             .convert_byte_array(&library_key)
             .context("Chave do acervo inválida.")?;
+        init_core(dir, member, key)
+    })
+}
+
+/// The body of `init`, on plain values (no JVM needed, so tests run it).
+fn init_core(dir: PathBuf, member: String, key: Vec<u8>) -> Result<Value> {
+    {
         let mut notice: Option<String> = None;
         let mut guard = STORE
             .lock()
@@ -144,7 +151,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_init<'local>(
             Some(text) => json!({ "aviso": text }),
             None => json!({}),
         })
-    })
+    }
 }
 
 /// One exchange with the local copy of the transport file at
@@ -6552,6 +6559,37 @@ mod tests {
             ponteproj::idents::test_support::user_version(&path).unwrap(),
             22
         );
+    }
+
+    /// N3a, review (finding 9): the app may open the library first in a
+    /// process the alarm woke, and consume the notice there. Every `init`
+    /// while the library is open only for consulting tells it again, with the
+    /// state, so the screen never says "Pronto." over a library that refuses
+    /// to write.
+    #[test]
+    fn n3ar_phone_init_tells_the_consult_state_every_time() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        drop(open(&dir.0, "acervo.sqlite3", "Celular de teste"));
+        ponteproj::idents::test_support::downgrade_to_22(&dir.0.join("acervo.sqlite3")).unwrap();
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|_: &std::path::Path| {
+                anyhow::bail!("falha injetada (teste)")
+            }))
+        });
+        let first = init_core(dir.0.clone(), "Celular de teste".into(), vec![0; 32]).unwrap();
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| h.borrow_mut().take());
+        let second = init_core(dir.0.clone(), "Celular de teste".into(), vec![0; 32]).unwrap();
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for (which, answer) in [("primeiro", &first), ("segundo", &second)] {
+            assert_eq!(answer["consulta"], json!(true), "{which}: {answer}");
+            assert!(
+                answer["aviso"].as_str().unwrap_or("").contains("só para consulta"),
+                "{which}: {answer}"
+            );
+        }
     }
 
     // ---------------------------------------------------------- F2b --

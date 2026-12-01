@@ -12,15 +12,15 @@ use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const KEY: &str = "senha-de-teste-123";
-const GUARD_MESSAGE: &str = "Use a versão atual do Ponte para salvar alterações.";
+pub(crate) const KEY: &str = "senha-de-teste-123";
+pub(crate) const GUARD_MESSAGE: &str = "Use a versão atual do Ponte para salvar alterações.";
 /// What every refusal of a write in consult mode says.
-const CONSULT: &str = "só para consulta";
-const TOKEN: &str = "chave-do-gabinete-de-teste";
+pub(crate) const CONSULT: &str = "só para consulta";
+pub(crate) const TOKEN: &str = "chave-do-gabinete-de-teste";
 
 // ---------------------------------------------------------------- helpers --
 
-fn folder_config(member: &str, files: Vec<String>) -> IntranetConfig {
+pub(crate) fn folder_config(member: &str, files: Vec<String>) -> IntranetConfig {
     IntranetConfig {
         mode: IntranetMode::SharedFolder,
         member_name: member.into(),
@@ -30,7 +30,7 @@ fn folder_config(member: &str, files: Vec<String>) -> IntranetConfig {
     }
 }
 
-fn capture(number: &str, text: &str) -> crate::model::Capture {
+pub(crate) fn capture(number: &str, text: &str) -> crate::model::Capture {
     let mut c = crate::model::sample_capture();
     c.document_number = number.into();
     c.title = format!("Documento {number}");
@@ -43,7 +43,7 @@ fn capture(number: &str, text: &str) -> crate::model::Capture {
 }
 
 /// The copies the migration made beside the library at `db`.
-fn copies(db: &Path) -> Vec<PathBuf> {
+pub(crate) fn copies(db: &Path) -> Vec<PathBuf> {
     let folder = db.parent().unwrap().join("backups");
     let mut out: Vec<PathBuf> = std::fs::read_dir(&folder)
         .map(|entries| {
@@ -60,26 +60,27 @@ fn copies(db: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn fail_the_migration() {
+pub(crate) fn fail_the_migration() {
     hooks::BEFORE_MIGRATION_COMMIT.with(|h| {
         *h.borrow_mut() = Some(Box::new(|_: &Path| anyhow::bail!("falha injetada (teste)")))
     });
 }
 
-fn clear_the_hooks() {
+pub(crate) fn clear_the_hooks() {
     hooks::BEFORE_MIGRATION_COMMIT.with(|h| h.borrow_mut().take());
     hooks::BEFORE_OPEN_TX.with(|h| h.borrow_mut().take());
+    hooks::BEFORE_JOURNAL.with(|h| h.borrow_mut().take());
     hooks::OPEN_BUSY_MS.with(|h| h.set(None));
     hooks::FREE_SPACE.with(|h| h.borrow_mut().take());
     hooks::MIGRATION_STAMP.with(|h| h.borrow_mut().take());
 }
 
-fn version(path: &Path) -> i64 {
+pub(crate) fn version(path: &Path) -> i64 {
     test_support::user_version(path).unwrap()
 }
 
 /// A raw connection as a Ponte of schema `schema` has it.
-fn raw_as(path: &Path, schema: i64) -> Connection {
+pub(crate) fn raw_as(path: &Path, schema: i64) -> Connection {
     let conn = Connection::open(path).unwrap();
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .unwrap();
@@ -96,7 +97,7 @@ fn raw_as(path: &Path, schema: i64) -> Connection {
     conn
 }
 
-fn schema_rows(path: &Path) -> Vec<(String, String, Option<String>)> {
+pub(crate) fn schema_rows(path: &Path) -> Vec<(String, String, Option<String>)> {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(r"SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY type,name")
@@ -109,7 +110,7 @@ fn schema_rows(path: &Path) -> Vec<(String, String, Option<String>)> {
     rows
 }
 
-fn table_names(path: &Path) -> Vec<String> {
+pub(crate) fn table_names(path: &Path) -> Vec<String> {
     schema_rows(path)
         .into_iter()
         .filter(|(kind, _, _)| kind == "table")
@@ -118,7 +119,7 @@ fn table_names(path: &Path) -> Vec<String> {
 }
 
 /// Every row of every table, each as text, sorted.
-fn dump_all(path: &Path) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn dump_all(path: &Path) -> BTreeMap<String, Vec<String>> {
     let conn = Connection::open(path).unwrap();
     let mut all = BTreeMap::new();
     for table in table_names(path) {
@@ -143,7 +144,7 @@ fn dump_all(path: &Path) -> BTreeMap<String, Vec<String>> {
 
 /// (kind, item, document, deleted_at) of every row of the Lixeira: the four
 /// columns every schema has.
-fn trash_rows(path: &Path) -> Vec<(String, i64, Option<i64>, String)> {
+pub(crate) fn trash_rows(path: &Path) -> Vec<(String, i64, Option<i64>, String)> {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
         .prepare("SELECT kind,item_id,document_id,deleted_at FROM trash ORDER BY kind,item_id")
@@ -157,7 +158,7 @@ fn trash_rows(path: &Path) -> Vec<(String, i64, Option<i64>, String)> {
 }
 
 /// The passage of every row of the Lixeira, by (kind, item).
-fn passages(path: &Path) -> BTreeMap<(String, i64), String> {
+pub(crate) fn passages(path: &Path) -> BTreeMap<(String, i64), String> {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
         .prepare("SELECT kind,item_id,passage FROM trash")
@@ -170,7 +171,7 @@ fn passages(path: &Path) -> BTreeMap<(String, i64), String> {
     rows
 }
 
-fn ident_of(path: &Path, kind: &str, row: i64) -> String {
+pub(crate) fn ident_of(path: &Path, kind: &str, row: i64) -> String {
     let conn = Connection::open(path).unwrap();
     conn.query_row(
         "SELECT ident FROM item_ident WHERE kind=?1 AND row_id=?2",
@@ -180,7 +181,7 @@ fn ident_of(path: &Path, kind: &str, row: i64) -> String {
     .unwrap()
 }
 
-fn outbox_len(path: &Path) -> i64 {
+pub(crate) fn outbox_len(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
         .query_row("SELECT count(*) FROM offline_outbox", [], |r| r.get(0))
@@ -191,7 +192,7 @@ fn outbox_len(path: &Path) -> i64 {
 /// queued, an attachment, and one item of each of the four kinds the Lixeira
 /// had before the 0.54 in it, left at schema `at` (21 or 22). Returns the
 /// document that holds the note.
-fn library(path: &Path, at: i64) -> i64 {
+pub(crate) fn library(path: &Path, at: i64) -> i64 {
     let drive = path
         .parent()
         .unwrap()
@@ -262,7 +263,7 @@ fn library(path: &Path, at: i64) -> i64 {
     document
 }
 
-fn db_in(dir: &Path) -> PathBuf {
+pub(crate) fn db_in(dir: &Path) -> PathBuf {
     dir.join("acervo.sqlite3")
 }
 

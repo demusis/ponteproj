@@ -200,6 +200,23 @@ fn migration_copies(db: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The four columns every Lixeira has (kind, item, document, moment), as
+/// text, sorted.
+fn trash_four_columns(conn: &Connection) -> Vec<String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT kind||'|'||item_id||'|'||ifnull(document_id,'')||'|'||deleted_at FROM trash",
+        )
+        .unwrap();
+    let mut rows: Vec<String> = statement
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    rows.sort();
+    rows
+}
+
 /// A library (Local mode) with documents, versions, notes, an analysis, a
 /// task, an attachment and a document in the Lixeira; its path.
 fn library_with_content(dir: &Path, name: &str) -> PathBuf {
@@ -1070,6 +1087,8 @@ fn f2a_m4_copy_is_the_locked_state_and_restores_through_the_product() {
     test_support::downgrade_to_21(&path).unwrap();
     let before_conn = Connection::open(&path).unwrap();
     let before_counts = counts(&before_conn);
+    let trash_before = trash_four_columns(&before_conn);
+    assert!(!trash_before.is_empty());
     let before: BTreeMap<String, Vec<String>> = tables(&before_conn)
         .into_iter()
         .map(|t| {
@@ -1099,6 +1118,11 @@ fn f2a_m4_copy_is_the_locked_state_and_restores_through_the_product() {
     assert_eq!(copies.len(), 1, "{copies:?}");
     let copy_conn = Connection::open(&copies[0]).unwrap();
     assert_eq!(counts(&copy_conn), before_counts);
+    assert_eq!(
+        trash_four_columns(&copy_conn),
+        trash_before,
+        "a cópia bruta guarda a Lixeira como estava"
+    );
     drop(copy_conn);
     // Restored through "Restaurar cópia…".
     let home = path.parent().unwrap().to_path_buf();
@@ -1116,22 +1140,11 @@ fn f2a_m4_copy_is_the_locked_state_and_restores_through_the_product() {
     let mut differ = Vec::new();
     for (table, rows) in &before {
         // The restored library is opened (and updated to 23) by the product:
-        // the Lixeira has its new columns; what it had before stays.
+        // the Lixeira has its new columns; its four old columns are compared
+        // with what the library held BEFORE any update (`trash_before`), never
+        // with a library the update already went through.
         let same = if table == "trash" {
-            let old_columns = |conn: &Connection| -> Vec<String> {
-                let mut statement = conn
-                    .prepare("SELECT kind||'|'||item_id||'|'||ifnull(document_id,'')||'|'||deleted_at FROM trash")
-                    .unwrap();
-                let mut rows: Vec<String> = statement
-                    .query_map([], |r| r.get(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                rows.sort();
-                rows
-            };
-            let original = Connection::open(&path).unwrap();
-            old_columns(&restored) == old_columns(&original)
+            trash_four_columns(&restored) == trash_before
         } else {
             dump(&restored, table) == *rows
         };

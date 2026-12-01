@@ -1493,6 +1493,10 @@ struct PonteApp {
     exit_confirm: bool,
     allow_close: bool,
     notice: Option<Notice>,
+    /// What the band of a library open only for consulting says (set at the
+    /// opening and by "Tentar de novo"); the band stays while the library is.
+    #[allow(dead_code)]
+    consult_text: Option<String>,
     backup_path: Option<PathBuf>,
     /// The automatic copy of the day (Ajustes ▸ Cópia de segurança).
     auto_copy: backup::AutoCopy,
@@ -1615,6 +1619,7 @@ impl PonteApp {
             exit_confirm: false,
             allow_close: false,
             notice: None,
+            consult_text: None,
             backup_path: None,
             auto_copy: Default::default(),
             library: Default::default(),
@@ -1738,6 +1743,10 @@ impl PonteApp {
             action: Some((label.to_owned(), action)),
         });
     }
+
+    /// Takes the notice of the opening into the band of the consult mode.
+    #[allow(dead_code)]
+    fn note_consult_state(&mut self) {}
 
     fn error(&mut self, text: impl Into<String>) {
         let mut text = text.into();
@@ -5357,5 +5366,94 @@ mod idle_tests {
         // A search waiting for its pause.
         assert_eq!(idle_wait(MS(0), false, false, None, Some(MS(100))), MS(160));
         assert_eq!(idle_wait(MS(0), false, false, None, Some(MS(400))), MS(10));
+    }
+}
+
+/// N3a, review (`revisao-n3a.md`, findings 4 and 5): the window of a library
+/// open only for consulting.
+#[cfg(test)]
+mod n3ar_app_tests {
+    use super::PonteApp;
+    use crate::idents::test_support;
+    use crate::intranet::{IntranetConfig, IntranetMode};
+    use crate::n3a_tests::{
+        clear_the_hooks, db_in, fail_the_migration, folder_config, library, raw_as, version, KEY,
+    };
+    use crate::storage::Store;
+
+    /// A window over a library whose update to 23 failed (consult mode),
+    /// configured for a shared folder, with one item in the Lixeira that
+    /// outlived its retention.
+    fn consulting_window(dir: &tempfile::TempDir) -> PonteApp {
+        let path = db_in(dir.path());
+        library(&path, 22);
+        {
+            let mut store = Store::open(&path).unwrap();
+            let drive = dir.path().join("Drive").join("ponte-sync.ponte");
+            std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
+            store
+                .save_intranet_config(&folder_config("Casa", vec![drive.display().to_string()]))
+                .unwrap();
+            store.set_trash_retention_days(1).unwrap();
+        }
+        raw_as(&path, 99)
+            .execute("UPDATE trash SET deleted_at='2020-01-01T00:00:00Z'", [])
+            .unwrap();
+        test_support::downgrade_to_22(&path).unwrap();
+        fail_the_migration();
+        let store = Store::open(&path).unwrap();
+        clear_the_hooks();
+        assert!(store.consulta().is_some());
+        PonteApp::new(store, path)
+    }
+
+    /// Finding 4. In consult mode the window runs no synchronisation, lists no
+    /// folder and cleans no folder: its panel is turned off as the one of a
+    /// library that is only looked at; a second connection (the sync worker)
+    /// would update the library and send the queue under a window that says
+    /// "consulta".
+    #[test]
+    fn n3ar_the_window_in_consult_mode_runs_no_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = consulting_window(&dir);
+        app.apply_transport();
+        assert!(app.intranet.transport_is_off(), "o painel está desligado");
+        app.intranet.request_full_sync();
+        let db = app.db_path.clone();
+        app.intranet.refresh_client(&mut app.store, &db);
+        assert!(!app.intranet.syncing(), "nenhuma sincronização começou");
+        assert_eq!(version(&db), 22, "nenhuma outra conexão atualizou o acervo");
+        let _ = (KEY, IntranetConfig::default(), IntranetMode::Local);
+    }
+
+    /// Finding 5. The band of the consult mode (text and button) is not a
+    /// notice that anything replaces: other messages, the sweep of the Lixeira
+    /// and a failed try leave it where it is.
+    #[test]
+    fn n3ar_the_consult_band_survives_other_notices_the_sweep_and_a_failed_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = consulting_window(&dir);
+        app.note_consult_state();
+        assert!(app.consult_text.is_some(), "a faixa tem o texto do aviso");
+        app.error("outra coisa");
+        app.message("e outra");
+        assert!(app.consult_text.is_some());
+        // The sweep of the Lixeira (an item past its retention) does not even
+        // try: its refusal would be a notice of its own.
+        app.notice = None;
+        app.sweep_trash();
+        assert!(app.notice.is_none(), "a varredura não tenta em consulta");
+        // A try that fails again keeps the band, with the new text.
+        fail_the_migration();
+        app.retry_library_update();
+        clear_the_hooks();
+        assert!(app.store.consulta().is_some());
+        let text = app.consult_text.clone().expect("a faixa continua");
+        assert!(text.contains("falha injetada"), "{text}");
+        // A try that works takes the band away and the window works again.
+        app.retry_library_update();
+        assert!(app.store.consulta().is_none());
+        assert!(app.consult_text.is_none());
+        assert_eq!(version(&app.db_path), 23);
     }
 }
