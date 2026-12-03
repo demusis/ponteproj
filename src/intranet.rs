@@ -5463,6 +5463,7 @@ impl Store {
                                 .iter()
                                 .skip_while(|e| e.uid != entry.uid)
                                 .map(|e| (e.uid.as_str(), &e.mutation)),
+                            (&*self, None),
                         )?);
                         self.finish_outbox_entry(entry.id, &entry.uid, &learned, Some(&conflict))?;
                         pushed_offline = true;
@@ -7180,6 +7181,7 @@ impl Store {
                                     .iter()
                                     .skip_while(|e| e.uid != entry.uid)
                                     .map(|e| (e.uid.as_str(), &e.mutation)),
+                                (&store, Some(&source.payload.snapshot.requests)),
                             )?);
                         }
                         conflicts.push(conflict);
@@ -7529,6 +7531,7 @@ impl Store {
                                 .iter()
                                 .skip_while(|e| e.uid != entry.uid)
                                 .map(|e| (e.uid.as_str(), &e.mutation)),
+                            (&*self, None),
                         )?);
                         conflicts.push(conflict);
                         applied.insert(entry.uid.clone());

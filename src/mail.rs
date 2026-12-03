@@ -20,7 +20,7 @@
 use crate::{
     attachments::Owner,
     intranet::{
-        ConflictResolution, IntranetMode, IntranetMutation, MutationReply, OutboxEntry,
+        ConflictResolution, IntranetMode, IntranetMutation, MutationReply, OutboxEntry, RequestRow,
         SyncConflict,
     },
     manual::ManualFields,
@@ -1257,18 +1257,38 @@ pub(crate) fn question_of(card: &SyncConflict) -> Option<&Capture> {
 /// A queued creation became a question, or a queued confirmation was refused
 /// (its card then asks again): the files queued after it for it go into the
 /// card. Answers the uids of those changes, then done with.
+///
+/// A confirmation takes only the files of the record it confirmed, which
+/// `holder` has under its key; the queue numbers it as `rows` say (`None`: as
+/// `holder` does). Those the record already had go into the card too.
 pub(crate) fn gather_files<'a>(
     conn: &Connection,
     card: &mut SyncConflict,
     made: &IntranetMutation,
     created: &[crate::idmap::CreatedId],
     later: impl Iterator<Item = (&'a str, &'a IntranetMutation)>,
+    (holder, rows): (&Store, Option<&[RequestRow]>),
 ) -> Result<BTreeSet<String>> {
     let mut taken = BTreeSet::new();
-    // The files of a confirmation, by content.
+    // A confirmation: the contents of its files, and its record in `holder`
+    // and in the numbers of the queue.
     let mut confirmed = None;
-    if let IntranetMutation::ConfirmSameMail { capture, files, .. } = &card.mutation {
-        confirmed = Some(files.clone());
+    if let IntranetMutation::ConfirmSameMail {
+        capture,
+        record,
+        files,
+        ..
+    } = &card.mutation
+    {
+        let held = keyed_record(&holder.conn, record)?.map(|(document, ..)| document);
+        let numbered = match rows {
+            Some(rows) => rows
+                .iter()
+                .find(|r| r.request_id == *record)
+                .map(|r| r.document_id),
+            None => held,
+        };
+        confirmed = Some((files.clone(), held, numbered));
         card.reason = format!(
             "A confirmação de que um e-mail importado é o registro com o {SAME_MAIL_QUESTION} não pôde ser aplicada: {}",
             card.reason
@@ -1297,11 +1317,16 @@ pub(crate) fn gather_files<'a>(
         if owner_kind != "document" || !description.starts_with(MAIL_FILE) {
             continue;
         }
+        // Never a file of another record, whatever its bytes: one whose
+        // record cannot be told stays where it is.
         let its = match &confirmed {
-            Some(wanted) => wanted.contains(&format!(
-                "{:x}",
-                Sha256::digest(STANDARD.decode(data_base64.trim())?)
-            )),
+            Some((wanted, _, numbered)) => {
+                *numbered == Some(*owner_id)
+                    && wanted.contains(&format!(
+                        "{:x}",
+                        Sha256::digest(STANDARD.decode(data_base64.trim())?)
+                    ))
+            }
             None => record == Some(*owner_id),
         };
         if its {
@@ -1311,6 +1336,28 @@ pub(crate) fn gather_files<'a>(
                 data_base64: data_base64.clone(),
             });
             taken.insert(uid.to_owned());
+        }
+    }
+    if let Some((wanted, Some(document), _)) = confirmed {
+        let mut got = Vec::new();
+        for file in &files {
+            got.extend(file_digests(&STANDARD.decode(file.data_base64.trim())?));
+        }
+        let owner = Owner::Document(document);
+        for (id, _) in crate::attachments::contents_including_trash(&holder.conn, owner)? {
+            // A damaged one is left out rather than stopping the exchange.
+            let Ok((meta, data)) = holder.attachment_bytes(id) else {
+                continue;
+            };
+            let digests = file_digests(&data);
+            if digests.iter().any(|d| wanted.contains(d)) && !got.contains(&digests[0]) {
+                got.extend(digests);
+                files.push(MailFile {
+                    name: meta.name,
+                    description: meta.description,
+                    data_base64: STANDARD.encode(&data),
+                });
+            }
         }
     }
     card.mail = Some(asked(conn, capture, files)?);
@@ -1343,6 +1390,8 @@ impl Store {
         files: &[String],
     ) -> Result<()> {
         if let Some(cfg) = self.client_config()? {
+            let waiting =
+                !self.list_offline_outbox()?.is_empty() || crate::idmap::has_pending(&self.conn)?;
             let before = self.send_only;
             self.send_only |= cfg.mode == IntranetMode::Client;
             let sent = self.remote_mutate(
@@ -1357,6 +1406,9 @@ impl Store {
             self.send_only = before;
             return match sent {
                 Ok(_) => Ok(()),
+                Err(error) if error.is::<crate::intranet::WouldQueue>() && waiting => bail!(
+                    "Há alterações esperando para ir ao computador principal. Sincronize primeiro e escolha de novo; o aviso continua guardado."
+                ),
                 Err(error) if error.is::<crate::intranet::WouldQueue>() => bail!(
                     "Para confirmar, o computador principal precisa estar ao alcance e com o Ponte atualizado. O aviso continua guardado."
                 ),
