@@ -1244,6 +1244,10 @@ pub struct MailQuestion {
     pub seen: String,
     #[serde(default)]
     pub files: Vec<MailFile>,
+    /// Digests of the files of the message an earlier choice already left on
+    /// the record (the card keeps only those that did not fit).
+    #[serde(default)]
+    pub on_record: Vec<String>,
 }
 
 /// The envelope of a card that asks whether it is the same e-mail.
@@ -1371,7 +1375,11 @@ fn asked(conn: &Connection, capture: &Capture, files: Vec<MailFile>) -> Result<M
         Found::Question(candidate) => candidate.seen,
         _ => String::new(),
     };
-    Ok(MailQuestion { seen, files })
+    Ok(MailQuestion {
+        seen,
+        files,
+        ..MailQuestion::default()
+    })
 }
 
 fn file_description(attachment: &MailAttachment) -> String {
@@ -1519,29 +1527,42 @@ impl Store {
                 request = normalized(&apart.request_id);
                 store.import_capture(&apart)?.document_id
             };
-            // Each file the record never had, the Lixeira included. Those it
-            // has no room for stay in the card.
+            // Each file the record never had, the Lixeira included, and none
+            // deleted for good from the record asked about. Those it has no
+            // room for stay in the card.
             let owner = Owner::Document(record);
+            let had = if resolution == ConflictResolution::Merge {
+                crate::storage::mail_receipt_files(&store.conn, &request, record)?
+            } else {
+                Default::default()
+            };
             let mut left = Vec::new();
+            let mut on_record = asked.on_record.clone();
             for file in &asked.files {
                 let data = STANDARD.decode(file.data_base64.trim())?;
                 let present = crate::attachments::hashes_including_trash(&store.conn, owner)?;
-                if file_digests(&data).iter().any(|d| present.contains(d)) {
-                    continue;
-                }
-                match store.add_attachment(owner, &file.name, &file.description, &data) {
-                    Err(error) if crate::attachments::is_owner_full(&error) => {
-                        left.push(file.clone())
+                let digest = format!("{:x}", Sha256::digest(&data));
+                if !file_digests(&data)
+                    .iter()
+                    .any(|d| present.contains(d) || had.contains(d))
+                {
+                    match store.add_attachment(owner, &file.name, &file.description, &data) {
+                        Err(error) if crate::attachments::is_owner_full(&error) => {
+                            left.push(file.clone());
+                            continue;
+                        }
+                        added => {
+                            added?;
+                        }
                     }
-                    added => {
-                        added?;
-                    }
                 }
+                on_record.push(digest);
             }
             if left.is_empty() {
                 // The record has every file of the message now (F5b).
-                if !partial {
-                    crate::storage::write_mail_receipt(&store.conn, &request, contents.clone())?;
+                if !partial && store.nothing_waits()? {
+                    on_record.extend(had);
+                    crate::storage::write_mail_receipt(&store.conn, &request, record, on_record)?;
                 }
                 return crate::intranet::retire_conflict(&store.conn, card.id);
             }
@@ -1555,6 +1576,7 @@ impl Store {
             kept.mail = Some(MailQuestion {
                 seen: asked.seen.clone(),
                 files: left,
+                on_record,
             });
             crate::intranet::rewrite_conflict(&store.conn, &kept)
         };
@@ -1798,6 +1820,12 @@ impl Store {
                 "Já havia no acervo outro e-mail com o mesmo identificador (Message-ID) e conteúdo diferente; este foi guardado como registro separado. Confira a origem.".to_owned(),
             );
         }
+        if !stored.gone.is_empty() {
+            notes.push(format!(
+                "Anexos que este registro já teve e foram apagados de vez não voltaram: {}.",
+                stored.gone.join(", ")
+            ));
+        }
         if !stored.proved {
             notes.push(
                 "O registro já existente não pôde ser conferido neste computador; os anexos não foram acrescentados.".to_owned(),
@@ -1847,11 +1875,19 @@ impl Store {
         // what the person threw away.
         let mut present =
             crate::attachments::hashes_including_trash(&self.conn, owner).unwrap_or_default();
+        // What the receipt of the import says this record had, and is gone,
+        // was deleted for good. A new record takes all.
+        let had = crate::storage::mail_receipt_files(&self.conn, &request, receipt.document_id)?;
         let mut added = 0usize;
         let mut skipped = Vec::new();
+        let mut gone = Vec::new();
         for attachment in parsed.attachments.iter().filter(|_| proved) {
             let digests = file_digests(&attachment.data);
             if digests.iter().any(|d| present.contains(d)) {
+                continue;
+            }
+            if digests.iter().any(|d| had.contains(d)) {
+                gone.push(attachment.name.clone());
                 continue;
             }
             let name = sanitize_name(&attachment.name);
@@ -1881,13 +1917,25 @@ impl Store {
                 }
             }
         }
-        // Never a receipt of a record that lacks a file of the message.
-        if proved && skipped.is_empty() {
+        // Never a receipt of a record that never had a file of the message.
+        if proved && skipped.is_empty() && self.nothing_waits()? {
+            // The database may have undone the transaction under a step that
+            // swallowed the error: alone, the receipt would outlive it.
+            ensure!(
+                !atomic || !self.conn.is_autocommit(),
+                "{}",
+                crate::storage::TRANSACTION_LOST
+            );
             let files = parsed
                 .attachments
                 .iter()
                 .map(|a| format!("{:x}", Sha256::digest(&a.data)));
-            let written = crate::storage::write_mail_receipt(&self.conn, &request, files);
+            let written = crate::storage::write_mail_receipt(
+                &self.conn,
+                &request,
+                receipt.document_id,
+                files,
+            );
             if atomic {
                 written?;
             }
@@ -1898,7 +1946,15 @@ impl Store {
             proved,
             added,
             skipped,
+            gone,
         })
+    }
+
+    /// Whether no change of a computer connected to a main computer waits to
+    /// be sent: only then is what it just attached known to be on the record.
+    fn nothing_waits(&self) -> Result<bool> {
+        Ok(self.load_intranet_config()?.mode != IntranetMode::Client
+            || self.list_offline_outbox()?.is_empty())
     }
 
     fn add_mail_file(
@@ -1922,6 +1978,8 @@ struct StoredMail {
     proved: bool,
     added: usize,
     skipped: Vec<String>,
+    /// Files the record had and the person deleted for good.
+    gone: Vec<String>,
 }
 
 fn sanitize_name(name: &str) -> String {

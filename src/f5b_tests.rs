@@ -447,6 +447,24 @@ fn f5b_card_receipt_lists_every_file() {
     assert_manifest(&store, &three());
 }
 
+/// In the shared folder, where changes always wait, the card writes the
+/// receipt too; a connected computer with files still to send writes none.
+#[test]
+fn f5b_receipt_only_where_the_files_are_known_to_be_there() {
+    let (_dir, _path, mut a, _b) = two();
+    a.import_capture(&legacy_capture(&three(), false, true))
+        .unwrap();
+    a.import_eml_bytes(&three()).unwrap_err();
+    a.resolve_sync_conflict(question(&a).id, ConflictResolution::Merge)
+        .unwrap();
+    assert_manifest(&a, &three());
+
+    let mut t = Team::new();
+    t.offline();
+    t.client.import_eml_bytes(&three()).unwrap();
+    assert!(receipts(&t.client).is_empty(), "{:?}", receipts(&t.client));
+}
+
 /// The database undid the transaction under the import: nothing is written
 /// after it, the receipt least of all.
 #[test]

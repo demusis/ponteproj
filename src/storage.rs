@@ -3486,18 +3486,52 @@ pub(crate) fn write_import_receipt(
     put_done_receipt(conn, request_key, &manifest_of(hashes))
 }
 
-/// The receipt of an e-mail, whose manifest says its version and lists the
-/// files of the MESSAGE, never those the record happens to have. It holds no
-/// file back: a message proved to be the record's completes each one the
-/// record lacks (F5b).
+/// The receipt of an e-mail, whose manifest says its version, names the
+/// record (by identity) and lists the files of the MESSAGE, never those the
+/// record happens to have. Written only once that record had every one of
+/// them: one listed and no longer there was deleted for good, and does not
+/// come back (F5b).
 pub(crate) fn write_mail_receipt(
     conn: &rusqlite::Connection,
     request_key: &str,
+    document: i64,
     files: impl IntoIterator<Item = String>,
 ) -> Result<()> {
-    let manifest =
-        serde_json::json!({"v": 2, "anexos": files.into_iter().collect::<BTreeSet<_>>()});
+    let manifest = serde_json::json!({
+        "v": 2,
+        "registro": crate::idents::ident_of(conn, "document", document)?,
+        "anexos": files.into_iter().collect::<BTreeSet<_>>(),
+    });
     put_done_receipt(conn, request_key, &manifest.to_string())
+}
+
+/// The files the record `document` had, by the receipt of an e-mail (see
+/// [`write_mail_receipt`]); none without one, with a manifest of the old,
+/// unversioned form, or with one about another record (this computer's own,
+/// dropped when an exchange asked or joined, or one deleted since).
+pub(crate) fn mail_receipt_files(
+    conn: &rusqlite::Connection,
+    request_key: &str,
+    document: i64,
+) -> Result<BTreeSet<String>> {
+    let manifest: Option<String> = conn
+        .query_row(
+            "SELECT manifest FROM import_receipts WHERE request_id=?1 AND state='done'",
+            [request_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let manifest: serde_json::Value = match manifest {
+        Some(text) => serde_json::from_str(&text)?,
+        None => return Ok(BTreeSet::new()),
+    };
+    let ident = crate::idents::ident_of(conn, "document", document)?;
+    let versioned = manifest.get("v").and_then(|v| v.as_i64()) == Some(2);
+    let about_it = ident.is_some() && manifest["registro"].as_str() == ident.as_deref();
+    if !(versioned && about_it) {
+        return Ok(BTreeSet::new());
+    }
+    Ok(serde_json::from_value(manifest["anexos"].clone())?)
 }
 
 fn put_done_receipt(conn: &rusqlite::Connection, request_key: &str, manifest: &str) -> Result<()> {
