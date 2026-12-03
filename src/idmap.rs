@@ -507,6 +507,12 @@ impl IdMap {
         learned
     }
 
+    /// Keeps what was learned only as refusals: a change that needs one of
+    /// these numbers is a card.
+    pub(crate) fn refuse_learned(&mut self) {
+        self.entries.values_mut().for_each(|target| *target = None);
+    }
+
     /// Adds translations from `other` for numbers this map does not know.
     pub fn absorb(&mut self, other: IdMap) {
         for (key, value) in other.entries {

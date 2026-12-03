@@ -360,6 +360,7 @@ pub(crate) fn park(
             frame: crate::idrefs::frame_tag(tx)?,
             ..Refs::default()
         }),
+        proofs_required: true,
     };
     let card = crate::intranet::insert_conflict(tx, &conflict)?
         .context("O cartão do arquivo recusado não pôde ser guardado.")?;

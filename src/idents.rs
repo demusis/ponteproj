@@ -1990,6 +1990,23 @@ pub mod hooks {
     pub static WITHOUT_FRAME_CHECK: std::sync::Mutex<Vec<std::path::PathBuf>> =
         std::sync::Mutex::new(Vec::new());
 
+    /// The answer as the main computer of `db` serves it (see
+    /// [`WITHOUT_FRAME_CHECK`]).
+    pub(crate) fn as_served(
+        db: &std::path::Path,
+        mut answered: (u16, crate::intranet::RpcResponse),
+    ) -> (u16, crate::intranet::RpcResponse) {
+        let old = WITHOUT_FRAME_CHECK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|p| p == db);
+        if let crate::intranet::RpcResponse::Pong { checks_frames, .. } = &mut answered.1 {
+            *checks_frames &= !old;
+        }
+        answered
+    }
+
     type MutateHook = Box<dyn FnOnce(&mut crate::storage::Store) + Send>;
 
     /// Runs once on the main computer of that library file, when a change

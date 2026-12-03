@@ -222,6 +222,7 @@ fn late_card(
         mutation_uid: uid.into(),
         resolved_at: String::new(),
         refs: None,
+        proofs_required: true,
     };
     crate::intranet::insert_conflict(&store.conn, &conflict)
         .unwrap()

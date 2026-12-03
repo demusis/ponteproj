@@ -1700,6 +1700,7 @@ pub fn conflicts_scenario(store: &mut Store) -> Result<()> {
                 mutation_uid: String::new(),
                 resolved_at: String::new(),
                 refs: None,
+                proofs_required: true,
             }
         };
     let folder = r"[da pasta C:\Exemplo\Pasta\ponte-sync.ponte] ";

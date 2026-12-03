@@ -1188,6 +1188,10 @@ pub struct SyncConflict {
     /// frame (F3.0b, v2 §2.7); `None` on older cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<crate::idrefs::Refs>,
+    /// Made by a Ponte that applies no edit without proof of its record
+    /// (0.54 on); `false` on cards of earlier versions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proofs_required: bool,
 }
 
 /// How many resolved cards are remembered, and for how long.
@@ -1387,8 +1391,7 @@ impl MatchedFrame {
         generation: &str,
         revision: i64,
     ) -> Option<Self> {
-        let unproven = crate::renumber::is_manual_edit(mutation)
-            && refs.is_none_or(|r| r.manual_target.is_none());
+        let unproven = crate::renumber::names_no_record(mutation, refs);
         (unproven && !generation.is_empty()).then(|| Self {
             generation: generation.to_owned(),
             revision,
@@ -1495,6 +1498,10 @@ pub enum RpcResponse {
         /// The host's library schema; absent from a Ponte before the recursos.
         #[serde(default)]
         schema_version: i64,
+        /// Whether it checks the frame sent with an edit that names no
+        /// record (RF21); a Ponte before 0.54 ignores the frame.
+        #[serde(default)]
+        checks_frames: bool,
     },
     UpToDate {
         revision: i64,
@@ -6207,14 +6214,7 @@ impl Store {
             && crate::idents::has_idents(&self.conn)?
             && !cut_here;
         if p1 && !first_write && !joining && !pure {
-            let reason = self.promotion_obstacle(
-                key,
-                &report,
-                &nine_blocked,
-                &copies,
-                guard_header.as_ref().filter(|_| guard_trusted),
-                &entries,
-            )?;
+            let reason = self.promotion_obstacle(&report, &nine_blocked, &copies, &entries)?;
             match reason {
                 Some(reason) => report.promotion_wait = Some(promotion_wait_line(&reason)),
                 None => {
@@ -6402,11 +6402,9 @@ impl Store {
     /// the person; `None` when nothing stands in the way.
     fn promotion_obstacle(
         &self,
-        key: &str,
         report: &FolderSyncReport,
         nine_blocked: &[String],
         copies: &[crate::sharedfolder::Copy],
-        guard: Option<&crate::sharedfolder::Header>,
         entries: &[(PathBuf, PathBuf, bool)],
     ) -> Result<Option<String>> {
         if !report.unreachable.is_empty() {
@@ -6424,11 +6422,13 @@ impl Store {
             return Ok(Some(blocked.clone()));
         }
         if let Some(best) = copies.first() {
-            // No divergence: every other copy (the guard too, when it is not
-            // the very write read) holds the same content at the same
-            // revision, or is merely behind: older, with nothing the newest
-            // one never took. Nothing else can be evened out any more, since
-            // format 8 is not written again.
+            // No divergence between the folders: every other copy holds the
+            // same content at the same revision, or is merely behind: older,
+            // with nothing the newest one never took. Nothing else can be
+            // evened out any more, since format 8 is not written again. The
+            // guard copy of this computer is no folder and no obstacle: its
+            // changes the newest copy lacks are replayed into the result, as
+            // in any exchange (a refused one is a card).
             let identity = best.content_identity();
             let taken: std::collections::BTreeSet<&String> = best.payload.applied.iter().collect();
             if !copies.iter().skip(1).all(|c| {
@@ -6442,26 +6442,6 @@ impl Store {
                     "as cópias das pastas têm alterações diferentes; retire da lista a que está diferente, sincronize e inclua-a de novo"
                         .into(),
                 ));
-            }
-            if let Some(guard) = guard {
-                // The same write, an older one (checked above), or this
-                // computer's own copy of the very same content (written when
-                // it joined).
-                let same_content = || {
-                    self.guard_copy_path()
-                        .and_then(|path| crate::sharedfolder::read(&path, key).ok().flatten())
-                        .is_some_and(|copy| copy.content_identity() == identity)
-                };
-                let older = guard.revision < best.header.revision;
-                let same_write =
-                    guard.revision == best.header.revision && guard.writer == best.header.writer;
-                if guard.lineage != best.header.lineage || !(older || same_write || same_content())
-                {
-                    return Ok(Some(
-                        "a cópia de segurança deste computador tem outro conteúdo que a pasta; sincronize primeiro no computador que gravou a pasta por último"
-                            .into(),
-                    ));
-                }
             }
         }
         // P6: the same rule as the folder card of 0.51 (`folder_health`), for
@@ -7121,6 +7101,9 @@ impl Store {
             // being built diverged from that one, the items created there are
             // found through the journal kept from it.
             let mut ids = crate::idmap::load(&self.conn)?;
+            // Translations kept here were left by a queue sent halfway to a
+            // main computer: its numbers, not this folder's.
+            ids.refuse_learned();
             let frame = crate::idmap::load_frame_journal(&self.conn)?;
             ids.absorb(crate::idmap::IdMap::from_journal(
                 frame
@@ -7416,8 +7399,11 @@ impl Store {
             temp = Some(store);
         }
         // P5: a change of the queue refused here keeps the folder as it is:
-        // its card stays in this library and the next exchange goes on.
-        if promote.is_some() && report.conflicts > 0 {
+        // its card stays in this library and the next exchange goes on. A
+        // refused change of another copy is only a card, as always: it is in
+        // no queue, and waiting for it would never end.
+        let own_refused = |c: &SyncConflict| outbox.iter().any(|e| e.uid == c.mutation_uid);
+        if promote.is_some() && conflicts.iter().any(own_refused) {
             return self.card_refused_locally(&outbox, conflicts, report);
         }
         let nine_out = nine_mode || promote.is_some();
@@ -8163,23 +8149,24 @@ impl Store {
         let mut sent = Vec::new();
         report.conflicts = 0;
         for mut card in cards {
-            let entry = outbox
-                .iter()
-                .find(|e| e.uid == card.mutation_uid)
-                .with_context(|| {
-                    promotion_wait_line("uma alteração de outra cópia não pôde ser aplicada")
-                })?;
-            card.mutation = entry.mutation.clone();
-            card.base = entry.base.clone();
-            card.refs = entry.refs.clone();
-            // Without proofs its numbers hold only until the folder is
-            // adopted: it is never applied again by them.
-            card.unresolved |= entry.refs.is_none();
+            match outbox.iter().find(|e| e.uid == card.mutation_uid) {
+                Some(entry) => {
+                    card.mutation = entry.mutation.clone();
+                    card.base = entry.base.clone();
+                    card.refs = entry.refs.clone();
+                    // Without proofs its numbers hold only until the folder
+                    // is adopted: it is never applied again by them.
+                    card.unresolved |= entry.refs.is_none();
+                    sent.push((entry.id, entry.uid.clone()));
+                }
+                // Another copy's change, in the numbers of a result that is
+                // not adopted.
+                None => card.unresolved = true,
+            }
             if !carded.contains(&card.mutation_uid) {
                 insert_conflict(&tx, &card)?;
                 report.conflicts += 1;
             }
-            sent.push((entry.id, entry.uid.clone()));
         }
         delete_sent_outboxes(&tx, &sent)?;
         tx.commit()?;
@@ -13529,6 +13516,7 @@ pub(crate) fn build_sync_conflict(
         mutation_uid: entry.uid.clone(),
         resolved_at: String::new(),
         refs: entry.refs.clone(),
+        proofs_required: true,
     }
 }
 
@@ -13605,6 +13593,31 @@ fn send_rpc_tracked(
 ) -> std::result::Result<RpcResponse, RpcError> {
     let base = validate_host_url(&cfg.host_url).map_err(|e| RpcError::Rejected(e.to_string()))?;
     validate_token(&cfg.cabinet_token).map_err(|e| RpcError::Rejected(e.to_string()))?;
+    // An edit that names no record is only sent to a main computer that
+    // says it checks the frame it was made in: any other would apply it by
+    // its number. It becomes a card, as one refused there.
+    if let RpcRequest::Mutate {
+        mutation,
+        refs,
+        frame,
+        ..
+    } = request
+    {
+        if crate::renumber::names_no_record(mutation, refs.as_ref()) {
+            let checks = matches!(
+                send_rpc_classified(cfg, &RpcRequest::Ping)?,
+                RpcResponse::Pong {
+                    checks_frames: true,
+                    ..
+                }
+            );
+            if !checks || frame.is_none() {
+                return Ok(RpcResponse::ProofRefused {
+                    message: crate::renumber::unproven_edit(mutation, checks),
+                });
+            }
+        }
+    }
     // Reject unsupported task creates first so dependent queued changes become conflicts too.
     if let RpcRequest::Mutate {
         mutation: IntranetMutation::SaveTask { .. } | IntranetMutation::CreateTaskForSaiop { .. },
@@ -14140,6 +14153,8 @@ fn handle_connection(mut stream: TcpStream, db_lock: &Mutex<PathBuf>) -> Result<
             .lock()
             .map_err(|_| anyhow::anyhow!("O computador principal está ocupado. Tente de novo."))?;
         let answered = answer_rpc(&path_guard, &auth_token, &body);
+        #[cfg(any(test, feature = "test-support"))]
+        let answered = crate::idents::hooks::as_served(&path_guard, answered);
         // Tests: the answer to a change dropped on the way back.
         #[cfg(any(test, feature = "test-support"))]
         if matches!(
@@ -14341,6 +14356,7 @@ fn process_rpc_at(
                 documents,
                 tasks,
                 schema_version: crate::storage::FOLDER_CONTENT_SCHEMA,
+                checks_frames: true,
             })
         }
         RpcRequest::Sync {
@@ -14445,7 +14461,7 @@ fn process_rpc_at(
             // sender matched, checked inside its transaction (RF21).
             let unproven = target.is_none() && crate::renumber::is_manual_edit(&applied);
             let moved = || RpcResponse::ProofRefused {
-                message: crate::renumber::unproven_edit(&applied),
+                message: crate::renumber::unproven_edit(&applied, true),
             };
             if unproven && frame.is_none() {
                 return Ok(moved());
@@ -18903,6 +18919,7 @@ mod tests {
             mutation_uid: String::new(),
             resolved_at: String::new(),
             refs: None,
+            proofs_required: true,
         };
         let diffs = store.conflict_differences(&conflict);
         let by_label = |label: &str| {
@@ -19738,6 +19755,7 @@ mod conflict_card_tests {
             mutation_uid: String::new(),
             resolved_at: String::new(),
             refs: None,
+            proofs_required: true,
         }
     }
 
@@ -20742,6 +20760,7 @@ mod resources_sync_tests {
             mutation_uid: String::new(),
             resolved_at: String::new(),
             refs: None,
+            proofs_required: true,
         };
         let save_use = |item: &ResourceUse| {
             conflict(IntranetMutation::SaveResourceUse {
@@ -21917,6 +21936,7 @@ mod resources_sync_tests {
             mutation_uid: String::new(),
             resolved_at: String::new(),
             refs: None,
+            proofs_required: true,
         };
         // Same thing but for the kind: equal, with nothing to compare.
         let mut other_kind = held.clone();

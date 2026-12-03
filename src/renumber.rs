@@ -272,6 +272,7 @@ const CANNOT_TELL: &str = "não foi possível ter certeza de qual registro ela c
 /// without proofs is not its own any more (RF21).
 pub(crate) const FRAME_MOVED: &str = "O quadro desta edição mudou no computador principal.";
 const OLD_CARD: &str = "Este aviso é de uma versão anterior e não diz com certeza qual registro corrige. Copie o texto e refaça a edição no registro certo.";
+const UNNAMED_CARD: &str = "Este aviso não diz com certeza qual registro corrige. Copie o texto e refaça a edição no registro certo.";
 const DELETED_HERE: &str = "o registro foi excluído neste computador.";
 const DELETED_THERE: &str = "o registro foi excluído no computador de onde esta alteração veio.";
 const REFUSED: &str = "a criação desse registro foi recusada pela cópia compartilhada.";
@@ -295,12 +296,25 @@ fn not_applied(capture: &Capture, why: &str) -> String {
     )
 }
 
-/// The card of an edit without proofs that the main computer refuses (RF21).
-pub(crate) fn unproven_edit(mutation: &IntranetMutation) -> String {
-    manual_edit(mutation).map_or_else(
-        || CANNOT_TELL.to_owned(),
-        |capture| not_applied(capture, CANNOT_TELL),
-    )
+/// Whether `mutation` is the edit of a manual record that `refs` do not
+/// name.
+pub(crate) fn names_no_record(
+    mutation: &IntranetMutation,
+    refs: Option<&crate::idrefs::Refs>,
+) -> bool {
+    is_manual_edit(mutation) && refs.is_none_or(|r| r.manual_target.is_none())
+}
+
+/// The card of an edit without proofs that does not reach the main computer's
+/// library (RF21): refused there, or never sent because it does not check the
+/// frame (`checked` false).
+pub(crate) fn unproven_edit(mutation: &IntranetMutation, checked: bool) -> String {
+    let why = if checked {
+        CANNOT_TELL
+    } else {
+        "o computador principal ainda usa uma versão anterior do Ponte, que não confere a qual registro ela se refere. Atualize o Ponte nele."
+    };
+    manual_edit(mutation).map_or_else(|| why.to_owned(), |capture| not_applied(capture, why))
 }
 
 /// The record an edit was written against, in the library it comes from.
@@ -744,7 +758,12 @@ impl Store {
             return Ok((conflict.mutation.clone(), None));
         };
         let Some(refs) = conflict.refs.as_ref().filter(|r| r.manual_target.is_some()) else {
-            return Err(OLD_CARD.to_owned());
+            return Err(if conflict.proofs_required {
+                UNNAMED_CARD
+            } else {
+                OLD_CARD
+            }
+            .to_owned());
         };
         let cannot = not_applied(
             capture,
@@ -3168,6 +3187,7 @@ mod tests {
                 .unwrap()
                 .identity;
         card.refs = None;
+        card.proofs_required = false;
         crate::intranet::insert_conflict(&p.b.conn, &card).unwrap();
         let stored = p.b.list_sync_conflicts().unwrap().remove(0);
         assert!(p.b.conflict_info(&stored).reapply_unsafe);
