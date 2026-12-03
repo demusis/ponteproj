@@ -2267,6 +2267,7 @@ mod planning_tests {
                 send_only: false,
                 may_be_stored_there: false,
                 actor_override: String::new(),
+                expected_frame: None,
                 offline_queued: 0,
                 host_unreachable_until: None,
                 cascade_suppressed: false,

@@ -1136,6 +1136,7 @@ mod tests {
             idents: Vec::new(),
             refs: None,
             leaves: None,
+            frame: None,
         })
         .unwrap();
         json["Mutate"]
@@ -1225,6 +1226,7 @@ mod tests {
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             },
         )
         .unwrap();

@@ -782,6 +782,7 @@ fn old_request(mutation: IntranetMutation) -> RpcRequest {
         idents: Vec::new(),
         refs: None,
         leaves: None,
+        frame: None,
     }
 }
 
@@ -826,6 +827,7 @@ fn an_older_client_saving_a_task_keeps_the_project_it_cannot_see() {
             idents: Vec::new(),
             refs: None,
             leaves: None,
+            frame: None,
         },
     )
     .unwrap();
@@ -1360,6 +1362,7 @@ fn only_an_explicit_removal_takes_the_project_off_a_task_through_the_main_comput
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             },
         )
         .unwrap();

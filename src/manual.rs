@@ -281,8 +281,9 @@ impl Store {
         let target = crate::idrefs::ManualTarget::here(&self.conn, id)?;
         // A library whose identities were never shared sends its changes
         // without proofs (the legacy route): a main computer then imports
-        // the edit by the number, and only the receipt, in the numbers this
-        // library still shares with it, tells it reached another record.
+        // the edit by the number only in the very frame this computer
+        // matched (RF21), and the receipt, in the numbers it still shares
+        // with it, tells whether it reached the record opened.
         let proofless = crate::idrefs::proofless(&self.conn)?;
         let receipt = self.import_capture_to(&capture, Some(&target))?;
         ensure!(

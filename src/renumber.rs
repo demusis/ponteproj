@@ -219,6 +219,12 @@ pub(crate) struct EditSource<'a> {
     pub creations: &'a BTreeMap<i64, CreationOutcome>,
     /// The document the receipt of the edit itself named, in that library.
     pub receipt_doc: Option<i64>,
+    /// The library being written is the very frame the edit was made in: in
+    /// a folder, this computer's own queue on the very copy it last matched,
+    /// with nothing replayed yet in this exchange; in a team, the main
+    /// computer checks the frame sent with the edit (RF21). Never true for
+    /// a change of another copy.
+    pub unmoved: bool,
 }
 
 /// A manual record's numbered edit: a capture that carries the record's number
@@ -261,7 +267,11 @@ fn readdress(mutation: IntranetMutation, number: &str) -> IntranetMutation {
     }
 }
 
-const CANNOT_TELL: &str = "não foi possível ter certeza de qual registro da cópia compartilhada ela corrige, porque o número pode ter mudado ao sincronizar.";
+const CANNOT_TELL: &str = "não foi possível ter certeza de qual registro ela corrige, porque o número pode ter mudado ao sincronizar.";
+/// What the import on the main computer says when the frame sent with an edit
+/// without proofs is not its own any more (RF21).
+pub(crate) const FRAME_MOVED: &str = "O quadro desta edição mudou no computador principal.";
+const OLD_CARD: &str = "Este aviso é de uma versão anterior e não diz com certeza qual registro corrige. Copie o texto e refaça a edição no registro certo.";
 const DELETED_HERE: &str = "o registro foi excluído neste computador.";
 const DELETED_THERE: &str = "o registro foi excluído no computador de onde esta alteração veio.";
 const REFUSED: &str = "a criação desse registro foi recusada pela cópia compartilhada.";
@@ -282,6 +292,14 @@ fn not_applied(capture: &Capture, why: &str) -> String {
         "A edição do registro “{}” (número {} neste computador) não foi aplicada: {why} {tail}",
         short_title(&capture.title),
         capture.document_number
+    )
+}
+
+/// The card of an edit without proofs that the main computer refuses (RF21).
+pub(crate) fn unproven_edit(mutation: &IntranetMutation) -> String {
+    manual_edit(mutation).map_or_else(
+        || CANNOT_TELL.to_owned(),
+        |capture| not_applied(capture, CANNOT_TELL),
     )
 }
 
@@ -342,34 +360,74 @@ pub(crate) fn edit_identity(mutation: &IntranetMutation, source: &EditSource<'_>
     ids
 }
 
-/// An edit of a manual record is addressed by the record's number, and a
-/// creation made before the exchange is numbered again when it is replayed
-/// on the shared copy (another record may already hold its number). Replaying
-/// the edit as written would put it on that other record. This finds the
-/// record the edit was written against and re-addresses the edit to that same
-/// record's number in `target`, using only what already exists and travels:
+/// Where the creation of the record `local` went, when this replay (or an
+/// earlier, interrupted one, which kept it) made it.
+fn creation_of(
+    source: &EditSource<'_>,
+    ids: &crate::idmap::IdMap,
+    local: i64,
+) -> Option<CreationOutcome> {
+    source.creations.get(&local).copied().or_else(|| {
+        ids.learned_document(local)
+            .flatten()
+            .map(CreationOutcome::Applied)
+    })
+}
+
+/// Whether the edit is addressed through the creation of its record (and not
+/// by the frame it was made in).
+pub(crate) fn follows_creation(
+    mutation: &IntranetMutation,
+    source: &EditSource<'_>,
+    ids: &crate::idmap::IdMap,
+) -> bool {
+    manual_edit(mutation)
+        .and_then(|capture| written_against(source, capture).ok().flatten())
+        .is_some_and(|local| creation_of(source, ids, local).is_some())
+}
+
+/// Whether the holder of the edit's number in `target` can be the record
+/// `local`: there is one, and the request ids the two know do not tell them
+/// apart (a record this library still shows after the folder refused its
+/// creation holds a number that is another record's, or nobody's, there).
+fn holds_the_record(
+    source: &EditSource<'_>,
+    local: i64,
+    target: &dyn Records,
+    capture: &Capture,
+) -> Result<bool, String> {
+    let Some(holder) = target.doc_by_number(&capture.document_number)? else {
+        return Ok(false);
+    };
+    let own = normalized_request(&capture.request_id);
+    let mut mine = source.records.requests_of_doc(local)?;
+    mine.retain(|r| Some(r) != own.as_ref());
+    if mine.is_empty() || target.requests_of_doc(holder)?.is_empty() {
+        return Ok(true);
+    }
+    for request in &mine {
+        if target.doc_of_request(request)? == Some(holder) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An edit of a manual record that names no record (made without proofs) is
+/// addressed by the record's number, which another record may hold in the
+/// library being written. It is applied only where it is proved (F4a):
 ///
-/// 0. the edit is already in `target` (its answer was lost and it is sent
-///    again) and the record it was written against is confirmed to be the
-///    one it landed on (by the outcome of its creation, or by all its other
-///    request ids that resolve there agreeing on one record): it goes to
-///    that record. A request id alone proves nothing, and otherwise the
-///    capture goes as written, for the importer to check;
-/// 1. the record is gone from the library the edit comes from (the person
-///    deleted it): the edit is not applied, whatever else is true;
-/// 2. its creation was replayed in this exchange (or an earlier, interrupted
-///    one kept where it went): it follows the number the creation got, and a
-///    creation that was refused takes the edit with it;
-/// 3. otherwise the request ids of the record are looked up in `target`: the
-///    one record they lead to there is the same record, wherever its number
-///    is now (the edit moves when another record holds the old number);
-///    ids that lead to different records cannot be trusted;
-/// 4. no id in common, nothing known of the record, or a holder of the number
-///    with no ids: nothing contradicts the number, which is what it always
-///    was addressed by.
+/// - (a) its record was created by an earlier change of the same replay (or
+///   of an interrupted one, which kept where it went): it follows the number
+///   the creation got, and a creation that was refused takes the edit with
+///   it;
+/// - (b) the library being written is the very frame the edit was made in
+///   (see [`EditSource::unmoved`]): it goes as written.
 ///
-/// An `Err` is a refusal to apply it: the edit becomes a conflict to decide,
-/// never a change of another record.
+/// A record gone from the library the edit comes from (the person deleted
+/// it) is never edited. Anything else, however likely a deduction by request
+/// ids or by the number would be, is an `Err`: a card with the text, never a
+/// change of another record.
 pub(crate) fn retarget_manual_edit(
     mutation: IntranetMutation,
     source: &EditSource<'_>,
@@ -381,62 +439,14 @@ pub(crate) fn retarget_manual_edit(
     };
     let uncertain = |why: &str| not_applied(&capture, why);
     let unreadable = |_: String| uncertain(CANNOT_TELL);
-    let own_request = normalized_request(&capture.request_id);
-    let number = capture.document_number.clone();
-    let number_there = |t: &dyn Records, doc: i64| -> Result<String, String> {
-        t.number_of_doc(doc)
-            .map_err(unreadable)?
-            .ok_or_else(|| uncertain(CANNOT_TELL))
+
+    // The record the edit was written against.
+    let Some(local) = written_against(source, &capture).map_err(unreadable)? else {
+        return Err(uncertain(match source.written {
+            Written::Here => DELETED_HERE,
+            Written::InCopy => CANNOT_TELL,
+        }));
     };
-
-    // 1. The record the edit was written against.
-    let local = written_against(source, &capture).map_err(unreadable)?;
-    let Some(local) = local else {
-        return match source.written {
-            Written::Here => Err(uncertain(DELETED_HERE)),
-            Written::InCopy => Ok(mutation),
-        };
-    };
-    let creation =
-        source
-            .creations
-            .get(&local)
-            .copied()
-            .or_else(|| match ids.learned_document(local) {
-                Some(Some(there)) => Some(CreationOutcome::Applied(there)),
-                _ => None,
-            });
-
-    // 0. Already there: the edit was applied and its answer was lost. The
-    // request id alone proves nothing (two records may have been given the
-    // same one). A known creation outcome decides (step 2); without one, it
-    // is the record that edit landed on only when every other request id of
-    // the record that resolves there agrees on that one record. Otherwise
-    // the capture goes as it was written and the importer checks it as it
-    // always did.
-    if let (Some(t), Some(request), None) = (target, &own_request, creation) {
-        if let Some(doc) = t.doc_of_request(request).map_err(unreadable)? {
-            // The other request ids of the record that resolve there must all
-            // agree on that one record (and there must be one).
-            let mut others = BTreeSet::new();
-            for other in source
-                .records
-                .requests_of_doc(local)
-                .map_err(unreadable)?
-                .iter()
-                .filter(|r| Some(*r) != own_request.as_ref())
-            {
-                if let Some(found) = t.doc_of_request(other).map_err(unreadable)? {
-                    others.insert(found);
-                }
-            }
-            if others == BTreeSet::from([doc]) {
-                return Ok(readdress(mutation, &number_there(t, doc)?));
-            }
-        }
-    }
-
-    // The record is gone from the library the edit comes from.
     if source
         .records
         .number_of_doc(local)
@@ -449,46 +459,31 @@ pub(crate) fn retarget_manual_edit(
         }));
     }
 
-    // 2. Its creation.
-    match creation {
+    // (a) Its creation.
+    match creation_of(source, ids, local) {
         Some(CreationOutcome::Refused) => return Err(uncertain(REFUSED)),
         Some(CreationOutcome::Applied(there)) => {
-            let t = target.ok_or_else(|| uncertain(CANNOT_TELL))?;
-            return Ok(readdress(mutation, &number_there(t, there)?));
+            let number = target
+                .and_then(|t| t.number_of_doc(there).transpose())
+                .ok_or_else(|| uncertain(CANNOT_TELL))?
+                .map_err(unreadable)?;
+            return Ok(readdress(mutation, &number));
         }
         None => {}
     }
 
-    // 3. By identity.
-    let Some(t) = target else {
-        return Ok(mutation);
-    };
-    let mut same = BTreeSet::new();
-    for request in source
-        .records
-        .requests_of_doc(local)
-        .map_err(unreadable)?
-        .iter()
-        .filter(|r| Some(*r) != own_request.as_ref())
-    {
-        if let Some(doc) = t.doc_of_request(request).map_err(unreadable)? {
-            same.insert(doc);
+    // (b) The very frame. A record learned to have no number there never
+    // goes by the one it has here.
+    if source.unmoved && ids.learned_document(local) != Some(None) {
+        let here = match target {
+            Some(t) => holds_the_record(source, local, t, &capture).map_err(unreadable)?,
+            None => true,
+        };
+        if here {
+            return Ok(mutation);
         }
     }
-    match same.len() {
-        // 4. Nothing to compare, nothing that contradicts.
-        0 => Ok(mutation),
-        1 => {
-            let doc = *same.iter().next().expect("one element");
-            let holder = t.doc_by_number(&number).map_err(unreadable)?;
-            if holder == Some(doc) {
-                Ok(mutation)
-            } else {
-                Ok(readdress(mutation, &number_there(t, doc)?))
-            }
-        }
-        _ => Err(uncertain(CANNOT_TELL)),
-    }
+    Err(uncertain(CANNOT_TELL))
 }
 
 /// [`retarget_manual_edit`] for a routed change (F3.1b1). A numbered manual
@@ -505,8 +500,8 @@ pub(crate) fn retarget_manual_edit(
 ///   same exchange already resolves by identity (its row took the identity
 ///   the edit cites); a duplicate creation lends none (frozen rule 9).
 ///
-/// A change without proofs (legacy) keeps the steps 0-4 of
-/// [`retarget_manual_edit`].
+/// A change that names no record (legacy) is applied only where
+/// [`retarget_manual_edit`] proves it.
 pub(crate) fn route_manual_edit(
     (mutation, base, refs): crate::intranet::Routed,
     source: &EditSource<'_>,
@@ -624,24 +619,28 @@ pub(crate) fn creation_outcome(
 // ---------------------------------------------------------------------------
 // The record a form was opened on, and the conflict that is retried
 
-/// The record a form was opened on: its number and the request ids of its
-/// versions. A sync that runs while the form is open may give that row and
-/// number to another record; saving checks that it is still this one, and
-/// only asks for proof when something shows it may not be.
+/// The record a form was opened on. Saving goes only to that record, by its
+/// identity; in a library whose identities were never shared, only while the
+/// copy it last matched is still the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManualRecordRef {
     pub number: String,
-    /// Every request id the record had when the form opened.
+    /// Every request id the record had when the form opened (shown only).
     pub identity: Vec<String>,
-    /// The record was a creation still waiting to be sent: its number may
-    /// have been given again, so the same row and number prove nothing.
+    /// The record was a creation still waiting to be sent.
     pub provisional: bool,
-    /// When the record's first version was stored (what the ficha shows as
-    /// "added"): it travels unchanged through the adoption of a snapshot, so
-    /// when no id of the record resolves any more it tells whether the row
-    /// still holds the same record.
+    /// When the record's first version was stored (shown only).
     pub added_at: String,
+    /// The record's identity when the form opened.
+    ident: Option<String>,
+    /// The copy matched when the form opened, kept when the identity proves
+    /// nothing there (see [`Store::matched_copy`]).
+    frame: Option<Box<MatchedCopy>>,
 }
+
+/// The copy a library last matched: its revision, its content identity
+/// (folder) and the history of the main computer (team).
+type MatchedCopy = (i64, String, String);
 
 impl Store {
     /// The reference to remember when a form opens on a record.
@@ -652,12 +651,35 @@ impl Store {
         let identity = self.requests_of_doc(id).map_err(|e| anyhow::anyhow!(e))?;
         let provisional = self.provisional_documents()?.contains(&id);
         let added_at = self.document_added_at(id)?.unwrap_or_default();
+        let ident = self.ident_of_document(id)?;
+        let frame = (ident.is_none() || crate::idrefs::proofless(&self.conn)?)
+            .then(|| self.matched_copy().map(Box::new))
+            .transpose()?;
         Ok(ManualRecordRef {
             number,
             identity,
             provisional,
             added_at,
+            ident,
+            frame,
         })
+    }
+
+    fn ident_of_document(&self, id: i64) -> Result<Option<String>> {
+        crate::idents::ident_of(
+            &self.conn,
+            crate::idents::kind_of(crate::idmap::IdKind::Document),
+            id,
+        )
+    }
+
+    fn matched_copy(&self) -> Result<MatchedCopy> {
+        let cfg = self.load_intranet_config()?;
+        Ok((
+            cfg.synced_revision,
+            cfg.folder_identity,
+            cfg.host_generation,
+        ))
     }
 
     /// When the first version of a document was stored here.
@@ -672,9 +694,8 @@ impl Store {
     /// [`Store::update_manual_document`] for a form that was opened on a
     /// record (`opened`): the new version goes to that record, even when a
     /// synchronization meanwhile gave its row id and number to another one
-    /// (then to the number it has now). A record that cannot be found when
-    /// something shows it moved is refused, and the text stays with the
-    /// person.
+    /// (then to the number it has now). A record that cannot be proved is
+    /// refused, and the text stays with the person.
     pub fn update_manual_document_expecting(
         &mut self,
         id: i64,
@@ -688,115 +709,69 @@ impl Store {
         self.update_manual_document(target, fields)
     }
 
-    /// Where a form opened on `opened` saves. Where nothing shows that the
-    /// row changed hands, as always: by its id.
+    /// Where a form opened on `opened` saves: the row that holds the identity
+    /// it captured; where that proves nothing, the row it opened on while the
+    /// copy matched and the row's identity stand.
     fn form_target(&self, id: i64, opened: &ManualRecordRef) -> Result<i64> {
-        // Nothing to compare (a record that predates the requests): the
-        // save that always was.
-        if opened.identity.is_empty() {
-            return Ok(id);
-        }
-        // Where the ids the form knew lead now.
-        let mut leads = BTreeSet::new();
-        for request in &opened.identity {
-            if let Some(doc) = self
-                .doc_of_request(request)
-                .map_err(|e| anyhow::anyhow!(e))?
-            {
-                leads.insert(doc);
-            }
-        }
-        // Some id of the record resolves to this row: the same record.
-        if leads.contains(&id) {
-            return Ok(id);
-        }
-        // Some id resolves to another row: the record moved, and it is saved
-        // there (ids that lead to several rows prove nothing).
-        if leads.len() == 1 {
-            return Ok(leads.into_iter().next().expect("one element"));
-        }
-        // No id resolves anywhere. The same row and number can then be
-        // another record that took them, so it is saved here only when the
-        // record was stored at the very same moment as when the form opened
-        // (a creation that was waiting to be sent has no such proof).
-        if leads.is_empty() && !opened.provisional && !opened.added_at.is_empty() {
-            let number = self.document_number_by_id(id)?;
-            let same_number_now = number
-                .as_deref()
-                .is_some_and(|n| same_number(n, &opened.number));
-            if same_number_now
-                && self.document_added_at(id)?.as_deref() == Some(opened.added_at.as_str())
-            {
-                return Ok(id);
-            }
-        }
-        anyhow::bail!(
-            "O registro mudou ao sincronizar e não foi encontrado neste computador. O que você escreveu continua nesta janela: copie o texto, abra o registro de novo e confira o número antes de salvar."
-        )
+        use crate::idrefs::IdentFrame;
+        let found = match (&opened.frame, &opened.ident) {
+            (Some(frame), ident) => (**frame == self.matched_copy()?
+                && *ident == self.ident_of_document(id)?)
+            .then_some(id),
+            (None, Some(ident)) => self.conn.row_of(crate::idmap::IdKind::Document, ident)?,
+            (None, None) => None,
+        };
+        found.ok_or_else(|| {
+            anyhow::anyhow!(
+                "O registro mudou ao sincronizar e não foi encontrado neste computador. O que você escreveu continua nesta janela: copie o texto, abra o registro de novo e confira o número antes de salvar."
+            )
+        })
     }
 
-    /// The edit of a conflict, validated against this library as it is now:
-    /// the record it was written against, found by identity, is the one that
-    /// holds the number (or the edit goes to the number it has). `Err` when
-    /// that cannot be established: it is then never applied by number.
-    ///
+    /// The edit of a conflict, validated against this library as it is now.
     /// A card that keeps the record its edit names (F3.1b1) re-applies it
     /// to that record, by its identity here (adendo §9 rule 3), and answers
     /// it as the target the edit is written to. A record not held here by
     /// that identity is never looked for by its request ids or its number,
-    /// in this epoch of identities or in another (decision Q2).
+    /// in this epoch of identities or in another (decision Q2). A card that
+    /// names no record is never applied again (F4a).
     pub(crate) fn revalidated_manual_edit(
         &self,
         conflict: &crate::intranet::SyncConflict,
     ) -> Result<(IntranetMutation, Option<crate::idrefs::ManualTarget>), String> {
+        use crate::idrefs::IdentFrame;
         let Some(capture) = manual_edit(&conflict.mutation) else {
             return Ok((conflict.mutation.clone(), None));
+        };
+        let Some(refs) = conflict.refs.as_ref().filter(|r| r.manual_target.is_some()) else {
+            return Err(OLD_CARD.to_owned());
         };
         let cannot = not_applied(
             capture,
             "não foi possível confirmar que o registro que ela corrige ainda é o que tem esse número.",
         );
-        if let Some(refs) = conflict.refs.as_ref().filter(|r| r.manual_target.is_some()) {
-            use crate::idrefs::IdentFrame;
-            let found = match refs.manual_target.as_ref().map(|t| &t.proof) {
-                Some(crate::idrefs::Proof::Ident(ident)) => self
-                    .conn
-                    .row_of(crate::idmap::IdKind::Document, ident)
-                    .map_err(|e| e.to_string())?,
-                _ => None,
-            };
-            let Some(doc) = found else {
-                let epoch = crate::idents::origin(&self.conn)
-                    .map_err(|e| e.to_string())?
-                    .2
-                    .unwrap_or_default();
-                return Err(if refs.frame.epoch == epoch {
-                    cannot
-                } else {
-                    not_applied(capture, RENEWED)
-                });
-            };
-            let number = self.number_of_doc(doc)?.ok_or_else(|| cannot.clone())?;
-            let target =
-                crate::idrefs::ManualTarget::here(&self.conn, doc).map_err(|e| e.to_string())?;
-            return Ok((readdress(conflict.mutation.clone(), &number), Some(target)));
-        }
-        // A conflict stored by an earlier version (or of a record with no
-        // identity) has nothing to check: it behaves as it always did.
-        if conflict.identity.is_empty() {
-            return Ok((conflict.mutation.clone(), None));
-        }
-        let Ok(Some(doc)) = document_of_identity(&self.conn, &conflict.identity) else {
-            return Err(cannot);
+        let found = match refs.manual_target.as_ref().map(|t| &t.proof) {
+            Some(crate::idrefs::Proof::Ident(ident)) => self
+                .conn
+                .row_of(crate::idmap::IdKind::Document, ident)
+                .map_err(|e| e.to_string())?,
+            _ => None,
         };
-        let holder = self.doc_by_number(&capture.document_number)?;
-        if holder == Some(doc) {
-            return Ok((conflict.mutation.clone(), None));
-        }
-        match self.number_of_doc(doc)? {
-            Some(number) => Ok((readdress(conflict.mutation.clone(), &number), None)),
-            None => Err(cannot),
-        }
+        let Some(doc) = found else {
+            let epoch = crate::idents::origin(&self.conn)
+                .map_err(|e| e.to_string())?
+                .2
+                .unwrap_or_default();
+            return Err(if refs.frame.epoch == epoch {
+                cannot
+            } else {
+                not_applied(capture, RENEWED)
+            });
+        };
+        let number = self.number_of_doc(doc)?.ok_or(cannot)?;
+        let target =
+            crate::idrefs::ManualTarget::here(&self.conn, doc).map_err(|e| e.to_string())?;
+        Ok((readdress(conflict.mutation.clone(), &number), Some(target)))
     }
 }
 
@@ -1859,9 +1834,9 @@ mod tests {
     /// and its creation is lost because the copy's journal no longer has the
     /// creation (it was renumbered by A, who then published enough changes to
     /// compact its journal). The edit is addressed by the old number, which A's
-    /// own record holds now.
+    /// own record holds now: without proofs it is a card (F4a).
     #[test]
-    fn an_edit_whose_creation_left_the_journal_still_reaches_its_own_record() {
+    fn an_edit_whose_creation_left_the_journal_is_a_card_never_another_record() {
         let mut f = Folders::new();
         // A keeps X on the Drive, with more changes than B will make (so its
         // copy is the base); B publishes Y on the pen drive only.
@@ -1898,17 +1873,20 @@ mod tests {
             );
             assert_eq!(
                 text_of(store, &number_of(store, "Registro de B").unwrap()),
-                "Texto de B, editado"
+                "Texto de B"
             );
         }
+        assert_eq!(
+            card_texts(&f.b),
+            vec![("Texto de B, editado".to_owned(), true)]
+        );
     }
 
-    /// MAJOR 3 of the review: a record that came in the very first copy (no
-    /// creation in any journal) edited on another computer and read through
-    /// that computer's own folder copy must be edited, not refused as if its
-    /// creation had failed.
+    /// MAJOR 3 of the review, as F4a left it: an edit without proofs read
+    /// through another computer's folder copy is not placed by deduction; it
+    /// is a card with its text, and never says the creation had failed.
     #[test]
-    fn an_edit_of_a_record_from_the_first_copy_that_arrives_in_another_journal_is_applied() {
+    fn an_edit_from_another_journal_that_names_no_record_is_a_card() {
         let dir = tempfile::tempdir().unwrap();
         let drive = dir.path().join("Drive").join("ponte-sync.ponte");
         let pen = dir.path().join("Pendrive").join("ponte-sync.ponte");
@@ -1945,13 +1923,12 @@ mod tests {
         assert!(revision(&drive) > revision(&pen), "the Drive is the base");
 
         let report = sync_in(&mut a, both);
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(text_of(&a, &m_number), "Texto antigo");
         assert_eq!(
-            report.conflicts,
-            0,
-            "{:?}",
-            a.list_sync_conflicts().unwrap()
+            card_texts(&a),
+            vec![("Texto antigo, editado".to_owned(), true)]
         );
-        assert_eq!(text_of(&a, &m_number), "Texto antigo, editado");
     }
 
     /// MAJOR 6a of the review: the synchronization with the main computer
@@ -2115,7 +2092,12 @@ mod tests {
     /// of conflict.
     #[test]
     fn ordinary_edits_of_records_already_in_the_shared_copy_are_not_turned_into_conflicts() {
+        // With the proofs of format 9 (F4a: without them, a copy that moved
+        // makes every edit a card).
+        promotion(true);
         let mut p = pair();
+        sync(&mut p.a);
+        sync(&mut p.b);
         let (_, m_number) = create(&mut p.a, "Registro antigo", "Texto antigo");
         let mail = ManualFields {
             kind: "email".into(),
@@ -2255,15 +2237,18 @@ mod tests {
         );
         assert_eq!(holder.summary.document_number, y_number);
 
-        // Saving goes to the record the form was opened on, at its new number.
-        let receipt =
+        // At format 8 nothing proves the record once the copy moved (F4a):
+        // refused, with a message that keeps the text in the form (the caller
+        // leaves the form open on an error).
+        let error =
             p.b.update_manual_document_expecting(
                 y,
                 Some(&opened),
                 &fields("Registro de B", "Texto de B, editado"),
             )
-            .unwrap();
-        assert_ne!(receipt.document_id, y);
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("O registro mudou ao sincronizar"), "{error}");
         assert_eq!(
             text_of(&p.b, &x_number),
             "Texto de A",
@@ -2271,45 +2256,7 @@ mod tests {
         );
         let moved = number_of(&p.b, "Registro de B").unwrap();
         assert_ne!(moved, x_number);
-        assert_eq!(text_of(&p.b, &moved), "Texto de B, editado");
-
-        // A record that cannot be found is refused, with a message that keeps
-        // the text in the form (the caller leaves the form open on an error).
-        let lost = crate::renumber::ManualRecordRef {
-            number: "MANUAL-1999/0001".into(),
-            identity: vec![uuid::Uuid::new_v4().to_string()],
-            provisional: false,
-            added_at: String::new(),
-        };
-        let error =
-            p.b.update_manual_document_expecting(y, Some(&lost), &fields("Registro de B", "Outro"))
-                .unwrap_err()
-                .to_string();
-        assert!(error.contains("O registro mudou ao sincronizar"), "{error}");
-        assert_eq!(text_of(&p.b, &x_number), "Texto de A");
-        // Another record on the SAME row and the SAME number, and no id of the
-        // form resolves anywhere: never saved into it (a form on a creation
-        // that was waiting to be sent, or one opened at another moment).
-        for (provisional, added_at) in [
-            (true, String::new()),
-            (false, "2000-01-01T00:00:00.000Z".to_owned()),
-        ] {
-            let same_place = crate::renumber::ManualRecordRef {
-                number: x_number.clone(),
-                identity: vec![uuid::Uuid::new_v4().to_string()],
-                provisional,
-                added_at,
-            };
-            assert!(p
-                .b
-                .update_manual_document_expecting(
-                    y,
-                    Some(&same_place),
-                    &fields("Registro de B", "Outro")
-                )
-                .is_err());
-            assert_eq!(text_of(&p.b, &x_number), "Texto de A");
-        }
+        assert_eq!(text_of(&p.b, &moved), "Texto de B");
         // A form on a record that did not move saves as always.
         let still = p.b.manual_record_ref(id_of(&p.b, "Registro de A")).unwrap();
         p.b.update_manual_document_expecting(
@@ -2351,7 +2298,12 @@ mod tests {
     /// number to another record that took the number later.
     #[test]
     fn a_stored_manual_edit_is_not_reapplied_by_number_to_another_record() {
+        // With the proofs of format 9 (F4a: without them, a copy that moved
+        // makes every edit a card).
+        promotion(true);
         let mut p = pair();
+        sync(&mut p.a);
+        sync(&mut p.b);
         let (number, on_a) = conflict_on_a_trashed_record(&mut p);
         // A throws the record away for good and a new one takes its number.
         p.a.purge_trash_item(crate::trash::Target {
@@ -2386,7 +2338,10 @@ mod tests {
     /// reapplies the edit as before.
     #[test]
     fn a_stored_manual_edit_is_reapplied_when_it_is_still_the_same_record() {
+        promotion(true);
         let mut p = pair();
+        sync(&mut p.a);
+        sync(&mut p.b);
         let (number, on_a) = conflict_on_a_trashed_record(&mut p);
         p.a.restore_item(crate::trash::Target {
             kind: crate::trash::Kind::Document,
@@ -2400,6 +2355,7 @@ mod tests {
         p.b.resolve_sync_conflict(conflict.id, crate::intranet::ConflictResolution::KeepLocal)
             .unwrap();
         assert_eq!(text_of(&p.b, &number), "Texto editado por B");
+        promotion(false);
     }
 
     /// C: a manual numbered capture queued as an ImportBundle (no PDFs) is
@@ -2429,9 +2385,10 @@ mod tests {
 
     /// D, first half: a creation that was applied long ago (its result is
     /// gone from the journal of the copy being built) does not make a later
-    /// edit of the same record look like an edit of a refused creation.
+    /// edit of the same record look like an edit of a refused creation; read
+    /// from another journal and naming no record, it is a card (F4a).
     #[test]
-    fn an_edit_of_a_record_whose_creation_was_applied_and_compacted_is_applied() {
+    fn an_edit_of_a_compacted_creation_from_another_journal_is_a_card() {
         let mut f = Folders::new();
         crate::sharedfolder::set_journal_cap_for_test(6);
         // B creates Y and both computers learn it.
@@ -2447,13 +2404,12 @@ mod tests {
             .unwrap();
         f.sync_b(Where::Pen);
         let report = f.sync_a(Where::Both);
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(text_of(&f.a, &y_number), "Texto de B");
         assert_eq!(
-            report.conflicts,
-            0,
-            "{:?}",
-            f.a.list_sync_conflicts().unwrap()
+            card_texts(&f.a),
+            vec![("Texto de B, editado".to_owned(), true)]
         );
-        assert_eq!(text_of(&f.a, &y_number), "Texto de B, editado");
     }
 
     /// D, second half: when the creation really was refused (the same e-mail
@@ -2525,6 +2481,7 @@ mod tests {
                 written: Written::Here,
                 creations: &creations,
                 receipt_doc: Some(y),
+                unmoved: true,
             },
             &IdMap::default(),
             Some(&theirs),
@@ -2577,6 +2534,7 @@ mod tests {
                 written: Written::Here,
                 creations: &creations,
                 receipt_doc: Some(y),
+                unmoved: false,
             },
             &ids,
             Some(&theirs),
@@ -2586,55 +2544,6 @@ mod tests {
             panic!()
         };
         assert_eq!(capture.document_number, y_number_there);
-    }
-
-    /// E (iii): the edit was applied but its answer was lost, and the other
-    /// versions went away meanwhile: the retry is recognised as applied, not
-    /// refused.
-    #[test]
-    fn the_retry_of_an_edit_that_was_already_applied_is_not_a_conflict() {
-        use crate::idmap::IdMap;
-        use crate::intranet::IntranetMutation;
-        use crate::renumber::{retarget_manual_edit, EditSource, Written};
-        let dir = tempfile::tempdir().unwrap();
-        let mut mine = Store::open(&dir.path().join("mine.sqlite3")).unwrap();
-        let (y, number) = create(&mut mine, "Registro de B", "Texto de B");
-        mine.update_manual_document(y, &fields("Registro de B", "Texto de B, editado"))
-            .unwrap();
-        // The main computer has the edit (and only it): the original version
-        // was purged there.
-        let copy = mine.export_snapshot().unwrap();
-        let mut theirs = Store::open(&dir.path().join("theirs.sqlite3")).unwrap();
-        theirs
-            .apply_snapshot(&copy, |_, _| unreachable!(), |_| unreachable!())
-            .unwrap();
-        let edit_request: String = mine
-            .conn
-            .query_row(
-                "SELECT r.request_id FROM requests r JOIN captures c ON c.id=r.capture_id WHERE r.document_id=?1 ORDER BY c.id DESC LIMIT 1",
-                [y],
-                |r| r.get(0),
-            )
-            .unwrap();
-        theirs
-            .conn
-            .execute("DELETE FROM requests WHERE request_id<>?1", [&edit_request])
-            .unwrap();
-        let mut capture = fields("Registro de B", "Texto de B, editado").capture(&number, "Teste");
-        capture.request_id = edit_request;
-        let creations = std::collections::BTreeMap::new();
-        let retried = retarget_manual_edit(
-            IntranetMutation::ImportCapture { capture },
-            &EditSource {
-                records: &mine,
-                written: Written::Here,
-                creations: &creations,
-                receipt_doc: Some(y),
-            },
-            &IdMap::default(),
-            Some(&theirs),
-        );
-        assert!(retried.is_ok(), "{retried:?}");
     }
 
     /// F: every request id of the record is kept, so the alias and the button
@@ -2747,12 +2656,11 @@ mod tests {
         assert_eq!(text_of(&p.b, &x_number), "Texto repetido", "A's edit of X");
     }
 
-    /// 1 (decision table, non-provisional form, same row and number):
-    /// some id resolves to this row → saved; no id resolves anywhere → saved
-    /// only when the record was stored at the very same moment as when the
-    /// form opened; otherwise refused, with the text kept in the window.
+    /// A form of a library whose identities were never shared: refused once
+    /// the copy moved, with the text kept in the window; while the copy and
+    /// the row's identity stand, saved, whatever the request ids say.
     #[test]
-    fn a_form_whose_ids_resolve_nowhere_saves_only_with_the_same_timestamp() {
+    fn a_form_whose_ids_resolve_nowhere_saves_only_in_the_same_frame() {
         let mut p = pair();
         let (_, number) = create(&mut p.a, "Registro compartilhado", "Texto compartilhado");
         sync(&mut p.a);
@@ -2803,8 +2711,7 @@ mod tests {
         .unwrap();
         assert_eq!(text_of(&p.b, &number), "Texto de B");
 
-        // No id resolves, but the record was stored at the same moment: the
-        // same record.
+        // No id resolves, and nothing else moved: the same record.
         let kept = p.b.manual_record_ref(on_b).unwrap();
         p.b.conn.execute("DELETE FROM requests", []).unwrap();
         let receipt =
@@ -2815,19 +2722,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(receipt.document_id, on_b);
-        // A form with no identity at all is the save that always was.
-        let blank = crate::renumber::ManualRecordRef {
-            number: "MANUAL-1999/0001".into(),
-            identity: Vec::new(),
-            provisional: false,
-            added_at: String::new(),
-        };
-        p.b.update_manual_document_expecting(
-            on_b,
-            Some(&blank),
-            &fields("Registro compartilhado", "Texto de B, de novo"),
-        )
-        .unwrap();
     }
 
     /// 1 (the review's sequence): a non-provisional form on Y; X is adopted on
@@ -2908,40 +2802,6 @@ mod tests {
         assert_eq!(report.conflicts, 2, "an edit disappeared: {cards:?}");
         assert!(p.b.list_offline_outbox().unwrap().is_empty());
         assert_eq!(text_of(&p.b, &y_number), "Texto de Y", "Y is untouched");
-    }
-
-    /// 3: a conflict stored by the current release has no `identity`: it keeps
-    /// the options it had ("Manter a minha" reapplies it).
-    #[test]
-    fn a_conflict_stored_without_identity_keeps_its_options() {
-        let mut p = pair();
-        let (number, on_a) = conflict_on_a_trashed_record(&mut p);
-        // The shape the previous release stored: no `identity`.
-        let card = p.b.list_sync_conflicts().unwrap().remove(0);
-        let mut old_shape = serde_json::to_value(&card).unwrap();
-        old_shape.as_object_mut().unwrap().remove("identity");
-        p.b.conn
-            .execute(
-                "UPDATE offline_conflicts SET payload=?1 WHERE id=?2",
-                rusqlite::params![
-                    crate::protection::seal(&serde_json::to_vec(&old_shape).unwrap()).unwrap(),
-                    card.id
-                ],
-            )
-            .unwrap();
-        p.a.restore_item(crate::trash::Target {
-            kind: crate::trash::Kind::Document,
-            id: on_a,
-        })
-        .unwrap();
-        sync(&mut p.a);
-        sync(&mut p.b);
-        let stored = p.b.list_sync_conflicts().unwrap().remove(0);
-        assert!(stored.identity.is_empty(), "read from the old shape");
-        assert!(!p.b.conflict_info(&stored).reapply_unsafe);
-        p.b.resolve_sync_conflict(stored.id, crate::intranet::ConflictResolution::KeepLocal)
-            .unwrap();
-        assert_eq!(text_of(&p.b, &number), "Texto editado por B");
     }
 
     // ---- F4a: an edit goes only where it is proved to belong ---------------
@@ -3101,7 +2961,15 @@ mod tests {
         edit(&mut p.b, "Registro compartilhado", "Texto de B");
         create(&mut p.a, "Registro novo de A", "Texto novo");
         sync(&mut p.a);
-        sync(&mut p.b);
+        for e in p.b.list_offline_outbox().unwrap() {
+            eprintln!("QUEUE {e:?}");
+        }
+        eprintln!(
+            "B {:?} {:?}",
+            crate::idents::origin(&p.b.conn),
+            p.b.load_intranet_config().unwrap()
+        );
+        eprintln!("R {:?}", sync(&mut p.b));
         assert_eq!(card_texts(&p.b), vec![("Texto de B".to_owned(), true)]);
         let n = number_of(&p.b, "Registro compartilhado").unwrap();
         assert_eq!(text_of(&p.b, &n), "Texto compartilhado");
@@ -3445,7 +3313,7 @@ mod tests {
     /// nothing, neither the folder nor its guard; the next exchange promotes.
     #[test]
     fn f4a_joining_a_format_8_folder_writes_nothing() {
-        let mut p = pair_with(&["Registro compartilhado"]);
+        let p = pair_with(&["Registro compartilhado"]);
         let drive = drive_of(&p.a);
         let before = bytes_of(&drive);
         let dir = tempfile::tempdir().unwrap();

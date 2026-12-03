@@ -1368,6 +1368,45 @@ enum RpcError {
     Rejected(String),
 }
 
+/// The frame of the main computer a client matched: its history
+/// (`generation`) and revision. Sent with an edit that carries no proof of
+/// its record, which the main computer applies only while it is still its
+/// own (RF21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedFrame {
+    pub generation: String,
+    pub revision: i64,
+}
+
+impl MatchedFrame {
+    /// The frame to send with `mutation`: only for a numbered manual edit
+    /// that names no record, and only when there is a history to match.
+    fn of_edit(
+        mutation: &IntranetMutation,
+        refs: Option<&crate::idrefs::Refs>,
+        generation: &str,
+        revision: i64,
+    ) -> Option<Self> {
+        let unproven = crate::renumber::is_manual_edit(mutation)
+            && refs.is_none_or(|r| r.manual_target.is_none());
+        (unproven && !generation.is_empty()).then(|| Self {
+            generation: generation.to_owned(),
+            revision,
+        })
+    }
+
+    /// Whether the library on `conn` is still this frame.
+    pub(crate) fn holds(&self, conn: &Connection) -> Result<bool> {
+        let generation: Option<String> = conn
+            .query_row("SELECT value FROM host_generation WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(generation.as_deref() == Some(self.generation.as_str())
+            && read_version_tx(conn, "cabinet", 1)?.version == self.revision)
+    }
+}
+
 // A request carries a whole change; it is built and sent once.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1419,6 +1458,10 @@ pub enum RpcRequest {
         /// [`OutboxEntry::leaves`]); `None` from a Ponte that does not send it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leaves: Option<i64>,
+        /// With an edit that names no record, the frame the sender matched
+        /// (RF21); without it the main computer refuses the edit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<MatchedFrame>,
     },
     /// Whether the change sent under this identity was applied (level 2,
     /// adendo §6): asked before a change that may already be there is
@@ -5085,8 +5128,27 @@ impl Store {
                     written: crate::renumber::Written::Here,
                     creations: &creation_results,
                     receipt_doc: crate::renumber::receipt_document(&entry.created),
+                    // The main computer checks the frame sent with it.
+                    unmoved: true,
                 };
                 let identity = crate::renumber::edit_identity(&entry.mutation, &edit_source);
+                // The frame an edit without proofs is addressed in: the one
+                // its record's creation was answered with, else the one this
+                // computer matched last.
+                let (generation, revision) =
+                    if crate::renumber::follows_creation(&entry.mutation, &edit_source, &ids) {
+                        host_frame
+                            .as_deref()
+                            .map_or(("", 0), |h| (h.generation.as_str(), h.revision))
+                    } else {
+                        (cfg.host_generation.as_str(), cfg.synced_revision)
+                    };
+                let frame = MatchedFrame::of_edit(
+                    &entry.mutation,
+                    entry.refs.as_ref(),
+                    generation,
+                    revision,
+                );
                 // An earlier entry of the same item became a card here: this
                 // one expects the version that entry would have left.
                 if let Some(unresolved) = item.as_ref().and_then(|i| carded.get(i)).copied() {
@@ -5218,6 +5280,7 @@ impl Store {
                         // Several saves merged into it: the main computer
                         // leaves the item at the version they left here.
                         leaves: sent.leaves,
+                        frame,
                     },
                     &mut reached,
                 ) {
@@ -6013,7 +6076,7 @@ impl Store {
                 && sharedfolder::schema_readable(h)
                 && (h.format >= sharedfolder::FORMAT_9) == nine_mode
         });
-        if guard_header.is_some() && !guard_trusted && !nine_mode {
+        if guard_header.is_some() && !guard_trusted && !nine_mode && !promotion_on() {
             if let Some(path) = &guard_path {
                 let _ = std::fs::remove_file(path);
             }
@@ -6149,7 +6212,7 @@ impl Store {
                 &report,
                 &nine_blocked,
                 &copies,
-                guard_header.as_ref(),
+                guard_header.as_ref().filter(|_| guard_trusted),
                 &entries,
             )?;
             match reason {
@@ -6286,6 +6349,16 @@ impl Store {
             report.revision = cfg.synced_revision;
             return Ok(report);
         }
+        // Format 8 is only read, to be promoted (F4a): an exchange with
+        // something to do that cannot promote stops before writing anything.
+        // A computer joining takes the folder in without writing it, and the
+        // first copy of a new folder is written as before.
+        if promotion_on() && !nine_mode && !first_write && !joining && promote.is_none() {
+            match &report.promotion_wait {
+                Some(wait) => bail!("{wait}"),
+                None => bail!("O arquivo desta pasta ainda é do formato anterior do Ponte, que esta versão não grava mais. Sincronize num computador que possa atualizá-lo (no celular, escolha depois o arquivo novo). Nada foi gravado na pasta; o trabalho deste aparelho continua guardado aqui."),
+            }
+        }
 
         let temp_dir = crate::paths::data_dir()?.join("temp");
         std::fs::create_dir_all(&temp_dir)?;
@@ -6351,42 +6424,45 @@ impl Store {
             return Ok(Some(blocked.clone()));
         }
         if let Some(best) = copies.first() {
-            // No divergence: every copy at the same revision with the same
-            // content (a mirror rewritten by a later exchange carries
-            // another moment, never other content).
+            // No divergence: every other copy (the guard too, when it is not
+            // the very write read) holds the same content at the same
+            // revision, or is merely behind: older, with nothing the newest
+            // one never took. Nothing else can be evened out any more, since
+            // format 8 is not written again.
             let identity = best.content_identity();
+            let taken: std::collections::BTreeSet<&String> = best.payload.applied.iter().collect();
             if !copies.iter().skip(1).all(|c| {
-                c.header.revision == best.header.revision && c.content_identity() == identity
+                if c.header.revision < best.header.revision {
+                    c.payload.applied.iter().all(|uid| taken.contains(uid))
+                } else {
+                    c.content_identity() == identity
+                }
             }) {
                 return Ok(Some(
-                    "as cópias das pastas ainda não estão iguais; a próxima sincronização as iguala"
+                    "as cópias das pastas têm alterações diferentes; retire da lista a que está diferente, sincronize e inclua-a de novo"
                         .into(),
                 ));
             }
             if let Some(guard) = guard {
-                // The same write, or this computer's own copy of the very
-                // same content (written when it joined).
+                // The same write, an older one (checked above), or this
+                // computer's own copy of the very same content (written when
+                // it joined).
                 let same_content = || {
                     self.guard_copy_path()
                         .and_then(|path| crate::sharedfolder::read(&path, key).ok().flatten())
                         .is_some_and(|copy| copy.content_identity() == identity)
                 };
-                if guard.lineage != best.header.lineage
-                    || guard.revision != best.header.revision
-                    || (guard.writer != best.header.writer && !same_content())
+                let older = guard.revision < best.header.revision;
+                let same_write =
+                    guard.revision == best.header.revision && guard.writer == best.header.writer;
+                if guard.lineage != best.header.lineage || !(older || same_write || same_content())
                 {
                     return Ok(Some(
-                        "a cópia de segurança deste computador não é a mesma da pasta; a próxima sincronização as iguala"
+                        "a cópia de segurança deste computador tem outro conteúdo que a pasta; sincronize primeiro no computador que gravou a pasta por último"
                             .into(),
                     ));
                 }
             }
-        }
-        if crate::idmap::has_pending(&self.conn)? {
-            return Ok(Some(
-                "há itens criados neste computador que ainda não receberam o número da pasta"
-                    .into(),
-            ));
         }
         // P6: the same rule as the folder card of 0.51 (`folder_health`), for
         // the old name and for its file of format 9.
@@ -6430,7 +6506,7 @@ impl Store {
             nine: nine_mode,
             donors,
             stub_targets,
-            mut promote,
+            promote,
             expected,
         } = plan;
         // Where this device keeps the floor of the folders: read again
@@ -6447,6 +6523,11 @@ impl Store {
         let mut applied: std::collections::BTreeSet<String> = Default::default();
         let mut journal: Vec<JournalEntry> = Vec::new();
         let mut processed_outbox: Vec<(i64, String)> = Vec::new();
+        // A folder still at format 8 is never written again (F4a): only a
+        // computer joining it gets here without promoting it; it takes the
+        // folder in and leaves what it would send queued.
+        let read_only = promotion_on() && !nine_mode && !first_write && promote.is_none();
+        let mut waiting: Vec<(i64, String)> = Vec::new();
         // Recorded only once the exchange succeeds: until then they refer to
         // a copy that may never be written.
         let mut conflicts: Vec<SyncConflict> = Vec::new();
@@ -6769,6 +6850,10 @@ impl Store {
                     .payload
                     .journal
                     .iter()
+                    // Only those replayed in this exchange: what the base
+                    // already had is no proof for an edit that names no
+                    // record (F4a).
+                    .filter(|e| best.payload.journal.iter().all(|b| b.uid != e.uid))
                     .filter_map(|e| {
                         let doc = crate::renumber::creation_document(&e.mutation, &e.created)?;
                         let known = resolved.get(&e.uid)?;
@@ -6780,6 +6865,7 @@ impl Store {
                     written: crate::renumber::Written::InCopy,
                     creations: &creations,
                     receipt_doc: crate::renumber::receipt_document(&entry.created),
+                    unmoved: false,
                 };
                 let identity = crate::renumber::edit_identity(&entry.mutation, &edit_source);
                 let item = mutation_target_key(&entry.mutation).map(|k| (Some(index), k));
@@ -6842,7 +6928,9 @@ impl Store {
                     crate::renumber::route_manual_edit(
                         routed,
                         &edit_source,
-                        &ids,
+                        // Only the creations replayed in this exchange
+                        // (`edit_source`), never what journals imply.
+                        &crate::idmap::IdMap::default(),
                         Some(&store),
                         // The epoch of the copy being built (its base),
                         // never the temporary library's, which has none.
@@ -7052,6 +7140,11 @@ impl Store {
             };
             let own_frame = store.cabinet_revision()? == own_tag.revision
                 && best.content_identity() == cfg.folder_identity;
+            // An edit without proofs goes by its number only there, on the
+            // copy of the same lineage and revision (F4a).
+            let own_copy = own_frame
+                && cfg.folder_lineage == lineage
+                && best.header.revision == cfg.synced_revision;
             for entry in &outbox {
                 processed_outbox.push((entry.id, entry.uid.clone()));
                 if applied.contains(&entry.uid) {
@@ -7091,6 +7184,10 @@ impl Store {
                         // library) for a key the folder has no value for:
                         // it is kept and goes to the folder from here.
                         if *seed && !pure && store.library_setting(key)?.is_none() {
+                            if read_only {
+                                waiting.extend(processed_outbox.pop());
+                                continue;
+                            }
                             store.execute_mutation(&entry.actor, entry.mutation.clone())?;
                             report.pushed += 1;
                             let revision = store.cabinet_revision()?;
@@ -7132,6 +7229,8 @@ impl Store {
                     written: crate::renumber::Written::Here,
                     creations: &creation_results,
                     receipt_doc: crate::renumber::receipt_document(&entry.created),
+                    // Nothing replayed before it in this exchange.
+                    unmoved: own_copy && store.cabinet_revision()? == own_tag.revision,
                 };
                 let identity = crate::renumber::edit_identity(&entry.mutation, &edit_source);
                 let item = mutation_target_key(&entry.mutation).map(|k| (None, k));
@@ -7170,7 +7269,9 @@ impl Store {
                     crate::renumber::route_manual_edit(
                         routed,
                         &edit_source,
-                        &ids,
+                        // Only the creations replayed in this exchange
+                        // (`edit_source`), never what journals imply.
+                        &crate::idmap::IdMap::default(),
                         Some(&store),
                         // The epoch of the copy being built (its base),
                         // never the temporary library's, which has none.
@@ -7314,17 +7415,15 @@ impl Store {
             }
             temp = Some(store);
         }
-        // P5: every change of the queue replayed without a refusal.
+        // P5: a change of the queue refused here keeps the folder as it is:
+        // its card stays in this library and the next exchange goes on.
         if promote.is_some() && report.conflicts > 0 {
-            promote = None;
-            report.promotion_wait = Some(promotion_wait_line(
-                "uma alteração deste computador não pôde ser aplicada; resolva o aviso dela",
-            ));
+            return self.card_refused_locally(&outbox, conflicts, report);
         }
-        let mut nine_out = nine_mode || promote.is_some();
+        let nine_out = nine_mode || promote.is_some();
 
         reporter.step("Reunindo PDFs e anexos…");
-        let (mut final_snapshot, source): (_, &Store) = match &temp {
+        let (final_snapshot, source): (_, &Store) = match &temp {
             Some(store) => {
                 #[cfg(any(test, feature = "test-support"))]
                 crate::idents::hooks::PEEK_TEMP.with(|h| {
@@ -7381,8 +7480,8 @@ impl Store {
         for entry in &journal {
             removed.note(&entry.mutation, entry.refs.as_ref());
         }
-        let mut result_index = crate::coverage::ResultIndex::of(&final_snapshot);
-        let mut final_identity = sharedfolder::snapshot_identity(&final_snapshot);
+        let result_index = crate::coverage::ResultIndex::of(&final_snapshot);
+        let final_identity = sharedfolder::snapshot_identity(&final_snapshot);
         // The identity of each copy's content, computed once.
         let identities: BTreeMap<PathBuf, String> = copies
             .iter()
@@ -7406,7 +7505,7 @@ impl Store {
                 .min()
                 .unwrap_or(revision)
         });
-        let mut payload = Payload {
+        let payload = Payload {
             snapshot: final_snapshot.clone(),
             applied: applied.into_iter().collect(),
             journal,
@@ -7415,12 +7514,12 @@ impl Store {
         // One moment for every file this exchange writes: copies written
         // together say so (the same revision, writer and moment).
         let written_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let mut format = if nine_out {
+        let format = if nine_out {
             sharedfolder::FORMAT_9
         } else {
             sharedfolder::FORMAT
         };
-        let mut request = WriteRequest {
+        let request = WriteRequest {
             lineage,
             revision,
             writer: &cfg.folder_writer,
@@ -7453,43 +7552,25 @@ impl Store {
         // the blobs alone left standing (the library's own data, the framing
         // and the seal can still push it over) is refused here, so that no
         // copy is kept aside for a rewrite that is not going to happen.
+        let mut size = bound;
         if too_big_early.is_none() {
-            let mut exact = sharedfolder::exact_len(&request, format, &payload, &blobs)?;
-            if exact > sharedfolder::write_limit() && promote.is_some() {
-                // The promotion would write a file that does not fit (the
-                // file of format 9 carries the identities and the level): it
-                // waits, like any other unmet condition, and this exchange
-                // goes on in format 8, which may still fit. Nothing of the
-                // cut leaves the temporary library: the result of format 8
-                // carries no identity, epoch or highest numbers, its journal
-                // no proof, and its index and identity are taken again.
-                promote = None;
-                nine_out = false;
-                report.promotion_wait = Some(promotion_wait_line(&format!(
+            size = sharedfolder::exact_len(&request, format, &payload, &blobs)?;
+            if size > sharedfolder::write_limit() {
+                too_big_early = Some(crate::folder_health::too_big_message(Some(size)));
+            }
+        }
+        // A promotion that does not fit stops here: nothing is written, in
+        // format 8 either.
+        if promote.is_some() && too_big_early.is_some() {
+            bail!(
+                "{}",
+                promotion_wait_line(&format!(
                     "o acervo não cabe no arquivo novo da pasta (daria {}; o limite é {}). {}",
-                    crate::folder_health::format_size(exact),
+                    crate::folder_health::format_size(size),
                     crate::folder_health::format_size(sharedfolder::MAX_FILE_BYTES),
                     crate::folder_health::ADVICE.trim_end_matches('.')
-                )));
-                final_snapshot.idents.clear();
-                final_snapshot.ident_epoch.clear();
-                final_snapshot.id_high.clear();
-                for entry in payload.journal.iter_mut() {
-                    entry.idents.clear();
-                    entry.refs = None;
-                    entry.legacy = false;
-                }
-                payload.snapshot = final_snapshot.clone();
-                payload.refs_since = None;
-                result_index = crate::coverage::ResultIndex::of(&final_snapshot);
-                final_identity = sharedfolder::snapshot_identity(&final_snapshot);
-                format = sharedfolder::FORMAT;
-                request.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
-                exact = sharedfolder::exact_len(&request, format, &payload, &blobs)?;
-            }
-            if exact > sharedfolder::write_limit() {
-                too_big_early = Some(crate::folder_health::too_big_message(Some(exact)));
-            }
+                ))
+            );
         }
         let changed_content = first_write
             || carried_old_fields
@@ -7519,6 +7600,9 @@ impl Store {
         }
         if let Some(entries) = &promote {
             targets = entries.iter().map(|(_, nine)| nine.clone()).collect();
+        }
+        if read_only {
+            targets.clear();
         }
         if !targets.is_empty() {
             reporter.step(format!(
@@ -7749,7 +7833,7 @@ impl Store {
                 failures.join("; ").trim_end_matches('.')
             );
         }
-        if changed_content {
+        if changed_content && !read_only {
             ensure!(
                 !report.written_to.is_empty(),
                 "Nenhuma pasta pôde ser gravada: {}. As alterações continuam guardadas neste computador.",
@@ -7896,7 +7980,8 @@ impl Store {
         // what the folders hold (it would raise the floor alone).
         // (A library that does not fit has no guard copy either.)
         let unconfirmed = nine_out && self.floor(lineage)?.level < sharedfolder::LEVEL;
-        if let Some(path) = guard_path.filter(|_| !unconfirmed && too_big_early.is_none()) {
+        let no_guard = read_only || unconfirmed || too_big_early.is_some();
+        if let Some(path) = guard_path.filter(|_| !no_guard) {
             let old = guard_demoted
                 || sharedfolder::read_header(path)
                     .ok()
@@ -7946,6 +8031,11 @@ impl Store {
         updated.last_sync_at = now_iso();
         updated.folder_lineage = lineage.to_owned();
         updated.folder_identity = sharedfolder::snapshot_identity(&final_snapshot);
+        if read_only {
+            // What this computer matched is the copy it read.
+            updated.synced_revision = copies[0].header.revision;
+            updated.folder_identity = copies[0].content_identity();
+        }
         // The level of what the folders hold now: this build's, once a 9 of
         // it was read back; otherwise (every rewrite failed, nothing new)
         // the one of the base still there.
@@ -7988,7 +8078,7 @@ impl Store {
             for conflict in &conflicts {
                 insert_conflict(tx, conflict)?;
             }
-            ensure_queue_settled(tx, &processed_outbox)?;
+            ensure_queue_settled(tx, &[&processed_outbox[..], &waiting[..]].concat())?;
             delete_sent_outboxes(tx, &processed_outbox)?;
             write_intranet_config(tx, &updated)?;
             if !replaced {
@@ -8050,10 +8140,55 @@ impl Store {
         if report.promoted {
             report.promotion_wait = None;
         } else if promoted {
-            report.promotion_wait = Some(promotion_wait_line(
-                "nem todas as pastas receberam o aviso do formato novo; a próxima sincronização termina a atualização",
-            ));
+            report.promotion_wait = Some(
+                "A atualização do arquivo da pasta ainda não terminou: nem todas as pastas receberam o aviso do formato novo; a próxima sincronização a termina.".into(),
+            );
         }
+        Ok(report)
+    }
+
+    /// A promotion stopped by refused changes of the queue (P5): their cards,
+    /// with the changes as they were made (in the numbers of this library,
+    /// which stays as it is), are recorded and they leave the queue, in one
+    /// transaction. Nothing goes to the folder; the next exchange replays the
+    /// rest and promotes it.
+    fn card_refused_locally(
+        &mut self,
+        outbox: &[OutboxEntry],
+        cards: Vec<SyncConflict>,
+        mut report: FolderSyncReport,
+    ) -> Result<FolderSyncReport> {
+        let carded = carded_uids(&self.conn)?;
+        let tx = self.conn.transaction()?;
+        let mut sent = Vec::new();
+        report.conflicts = 0;
+        for mut card in cards {
+            let entry = outbox
+                .iter()
+                .find(|e| e.uid == card.mutation_uid)
+                .with_context(|| {
+                    promotion_wait_line("uma alteração de outra cópia não pôde ser aplicada")
+                })?;
+            card.mutation = entry.mutation.clone();
+            card.base = entry.base.clone();
+            card.refs = entry.refs.clone();
+            // Without proofs its numbers hold only until the folder is
+            // adopted: it is never applied again by them.
+            card.unresolved |= entry.refs.is_none();
+            if !carded.contains(&card.mutation_uid) {
+                insert_conflict(&tx, &card)?;
+                report.conflicts += 1;
+            }
+            sent.push((entry.id, entry.uid.clone()));
+        }
+        delete_sent_outboxes(&tx, &sent)?;
+        tx.commit()?;
+        report.changed = true;
+        report.pushed = 0;
+        report.merged_foreign = 0;
+        report.promotion_wait = Some(promotion_wait_line(
+            "uma alteração deste computador não pôde ser aplicada e ficou em Conflitos de edição; sincronize de novo",
+        ));
         Ok(report)
     }
 
@@ -8536,6 +8671,12 @@ impl Store {
                 .map(|refs| with_target(refs, &mutation, target));
             (mutation, refs)
         };
+        let frame = MatchedFrame::of_edit(
+            &mutation,
+            refs.as_ref(),
+            &cfg.host_generation,
+            cfg.synced_revision,
+        );
         let mut reached = false;
         let attempt = if self.host_known_unreachable() {
             Err(RpcError::Unreachable(
@@ -8553,6 +8694,7 @@ impl Store {
                     idents: Vec::new(),
                     refs: refs.clone(),
                     leaves: None,
+                    frame,
                 },
                 &mut reached,
             )
@@ -12800,7 +12942,7 @@ pub(crate) fn folder_pill(
 /// format 9.
 fn promotion_wait_line(reason: &str) -> String {
     format!(
-        "Sincronize antes de atualizar o arquivo da pasta: {reason}. Até lá o Ponte continua sincronizando no formato anterior."
+        "Sincronize antes de atualizar o arquivo da pasta: {reason}. Enquanto isso nada foi gravado na pasta; o trabalho deste computador continua guardado aqui."
     )
 }
 
@@ -14247,6 +14389,7 @@ fn process_rpc_at(
             idents,
             refs,
             leaves,
+            frame,
         } => {
             ensure!(
                 !actor.trim().is_empty()
@@ -14298,6 +14441,15 @@ fn process_rpc_at(
             };
             let mutation = store.keep_unseen_fields(mutation, client_schema)?;
             let applied = mutation.clone();
+            // An edit that names no record is applied only in the frame its
+            // sender matched, checked inside its transaction (RF21).
+            let unproven = target.is_none() && crate::renumber::is_manual_edit(&applied);
+            let moved = || RpcResponse::ProofRefused {
+                message: crate::renumber::unproven_edit(&applied),
+            };
+            if unproven && frame.is_none() {
+                return Ok(moved());
+            }
             // The rows it inserts here take the identities they have on the
             // client (V2), through a log that survives a crash after the
             // change's own effect (adendo §5).
@@ -14305,6 +14457,7 @@ fn process_rpc_at(
             if durable {
                 crate::idents::open_carry(&store.conn, &mutation_uid, &idents)?;
             }
+            store.expected_frame = frame.filter(|_| unproven);
             let logged = replaying_to(&applied, leaves, || {
                 store.run_logged(|store| {
                     if idents.is_empty() {
@@ -14314,6 +14467,7 @@ fn process_rpc_at(
                     }
                 })
             });
+            store.expected_frame = None;
             let carry_closed = crate::idents::close_carry(&store.conn);
             let logged = logged?;
             let reply = match logged.result {
@@ -14322,6 +14476,9 @@ fn process_rpc_at(
                     logged.closed?;
                     carry_closed?;
                     crate::idents::end_carry(&store.conn, &mutation_uid)?;
+                    if error.to_string() == crate::renumber::FRAME_MOVED {
+                        return Ok(moved());
+                    }
                     return Err(error);
                 }
             };
@@ -21062,6 +21219,7 @@ mod resources_sync_tests {
             idents: Vec::new(),
             refs: None,
             leaves: None,
+            frame: None,
         };
         assert!(matches!(
             send_rpc_classified(&cfg, &request),
@@ -21169,6 +21327,7 @@ mod resources_sync_tests {
             idents: Vec::new(),
             refs: None,
             leaves: None,
+            frame: None,
         };
         assert!(
             matches!(send_rpc_classified(&cfg, &request), Err(RpcError::Rejected(message)) if message.contains("Atualize o Ponte"))
@@ -21268,6 +21427,7 @@ mod resources_sync_tests {
                     idents: Vec::new(),
                     refs: None,
                     leaves: None,
+                    frame: None,
                 },
             );
             assert!(
@@ -21292,6 +21452,7 @@ mod resources_sync_tests {
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             },
         );
         assert!(matches!(in_project, Err(RpcError::Rejected(_))));
@@ -21310,6 +21471,7 @@ mod resources_sync_tests {
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             },
         );
         assert!(matches!(ordinary, Err(RpcError::Rejected(_))));
@@ -21414,6 +21576,7 @@ mod resources_sync_tests {
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             },
         );
         assert!(
@@ -21436,6 +21599,7 @@ mod resources_sync_tests {
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             },
         );
         // Since F2b, what an older main computer cannot read waits too
@@ -21552,6 +21716,7 @@ mod resources_sync_tests {
                     idents: Vec::new(),
                     refs: None,
                     leaves: None,
+                    frame: None,
                 },
             )
         };
@@ -22235,6 +22400,7 @@ mod host_history_tests {
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             },
         )
         .unwrap();
@@ -22766,6 +22932,7 @@ Connection: close
             idents: Vec::new(),
             refs: None,
             leaves: None,
+            frame: None,
         };
         let created_of = |response: RpcResponse| match response {
             RpcResponse::Mutated {
@@ -22950,6 +23117,7 @@ Connection: close
                 idents: Vec::new(),
                 refs: None,
                 leaves: None,
+                frame: None,
             }
         };
         let id_of = |response: RpcResponse| match response {

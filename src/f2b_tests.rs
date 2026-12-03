@@ -1080,55 +1080,78 @@ fn f2b_b21_juntada_at_open_does_not_block_promotion() {
     assert!(report.promoted, "{:?}", report.promotion_wait);
 }
 
-/// B22. Copies that diverged (a mirror lagging behind) or a guard newer
-/// than the base: an ordinary 8 exchange with the reason, then the next
-/// exchange promotes.
+/// B22. A mirror that is merely behind is brought up by the promotion
+/// itself; copies with different changes stop the exchange, with the reason
+/// and nothing written (F4a), until the different one leaves the list.
 #[test]
-fn f2b_b22_divergent_copies_or_newer_guard_refuse_with_reason() {
-    on();
-    let dir = tempfile::tempdir().unwrap();
-    let drive = dir.path().join("Drive").join("ponte-sync.ponte");
-    let pen = dir.path().join("Pendrive").join("ponte-sync.ponte");
-    std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(pen.parent().unwrap()).unwrap();
-    let both = vec![drive.display().to_string(), pen.display().to_string()];
-    let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
-    a.save_intranet_config(&folder_config("Casa", vec![drive.display().to_string()]))
-        .unwrap();
-    a.import_capture(&crate::model::sample_capture()).unwrap();
-    hooks::PROMOTION.with(|c| c.set(false));
-    sync(&mut a);
-    let mut cfg = a.load_intranet_config().unwrap();
-    cfg.folder_files = both.clone();
-    a.save_intranet_config(&cfg).unwrap();
-    sync(&mut a);
-    // The pen drive lags behind the Drive.
-    cfg.folder_files = vec![drive.display().to_string()];
-    a.save_intranet_config(&cfg).unwrap();
-    a.save_note(a.list_documents("").unwrap()[0].id, "Só no Drive")
-        .unwrap();
-    sync(&mut a);
-    cfg.folder_files = both.clone();
-    a.save_intranet_config(&cfg).unwrap();
-    on();
-    let report = sync(&mut a);
-    assert!(!report.promoted);
-    let wait = report.promotion_wait.unwrap_or_default();
-    assert!(
-        wait.starts_with("Sincronize antes de atualizar o arquivo da pasta:")
-            && wait.ends_with("Até lá o Ponte continua sincronizando no formato anterior."),
-        "{wait}"
-    );
-    assert_eq!(sharedfolder::read_header(&pen).unwrap().unwrap().format, 8);
-    let next = sync(&mut a);
-    assert!(next.promoted, "{:?}", next.promotion_wait);
-    assert!(is_stub(&drive) && is_stub(&pen));
+fn f2b_b22_a_lagging_mirror_promotes_and_a_divergent_one_stops() {
+    for diverged in [false, true] {
+        on();
+        let dir = tempfile::tempdir().unwrap();
+        let drive = dir.path().join("Drive").join("ponte-sync.ponte");
+        let pen = dir.path().join("Pendrive").join("ponte-sync.ponte");
+        std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(pen.parent().unwrap()).unwrap();
+        let both = vec![drive.display().to_string(), pen.display().to_string()];
+        let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+        a.save_intranet_config(&folder_config("Casa", vec![drive.display().to_string()]))
+            .unwrap();
+        a.import_capture(&crate::model::sample_capture()).unwrap();
+        hooks::PROMOTION.with(|c| c.set(false));
+        sync(&mut a);
+        let mut cfg = a.load_intranet_config().unwrap();
+        cfg.folder_files = both.clone();
+        a.save_intranet_config(&cfg).unwrap();
+        sync(&mut a);
+        // The pen drive lags behind the Drive.
+        cfg.folder_files = vec![drive.display().to_string()];
+        a.save_intranet_config(&cfg).unwrap();
+        a.save_note(a.list_documents("").unwrap()[0].id, "Só no Drive")
+            .unwrap();
+        sync(&mut a);
+        if diverged {
+            // Another computer writes to the pen drive alone.
+            let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
+            b.save_intranet_config(&folder_config("Trabalho", vec![pen.display().to_string()]))
+                .unwrap();
+            sync(&mut b);
+            b.save_note(b.list_documents("").unwrap()[0].id, "Só no pendrive")
+                .unwrap();
+            sync(&mut b);
+        }
+        cfg = a.load_intranet_config().unwrap();
+        cfg.folder_files = both.clone();
+        a.save_intranet_config(&cfg).unwrap();
+        on();
+        if !diverged {
+            let report = sync(&mut a);
+            assert!(report.promoted, "{:?}", report.promotion_wait);
+            assert!(is_stub(&drive) && is_stub(&pen));
+            continue;
+        }
+        let before = (std::fs::read(&drive).unwrap(), std::fs::read(&pen).unwrap());
+        let error = try_sync(&mut a).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Sincronize antes de atualizar o arquivo da pasta:")
+                && error.contains("nada foi gravado na pasta"),
+            "{error}"
+        );
+        assert_eq!(
+            (std::fs::read(&drive).unwrap(), std::fs::read(&pen).unwrap()),
+            before
+        );
+        cfg = a.load_intranet_config().unwrap();
+        cfg.folder_files = vec![drive.display().to_string()];
+        a.save_intranet_config(&cfg).unwrap();
+        let next = sync(&mut a);
+        assert!(next.promoted, "{:?}", next.promotion_wait);
+    }
 }
 
-/// B24. A configured folder out of reach: the promotion waits, and the
-/// reason names the folder.
+/// B24. A configured folder out of reach: the exchange stops, writes
+/// nothing, and the reason names the folder.
 #[test]
-fn f2b_b24_unreachable_folder_waits() {
+fn f2b_b24_unreachable_folder_stops() {
     on();
     let dir = tempfile::tempdir().unwrap();
     let drive = dir.path().join("Drive").join("ponte-sync.ponte");
@@ -1141,10 +1164,14 @@ fn f2b_b24_unreachable_folder_waits() {
         .unwrap();
     sync(&mut a);
     std::fs::remove_dir_all(pen.parent().unwrap()).unwrap();
-    let report = sync(&mut a);
-    assert!(!report.promoted);
-    let wait = report.promotion_wait.unwrap_or_default();
+    let before = std::fs::read(&drive).unwrap();
+    // Nothing to do: the exchange ends well and says why the folder waits.
+    let wait = sync(&mut a).promotion_wait.unwrap_or_default();
     assert!(wait.contains("Pendrive"), "{wait}");
+    a.import_capture(&crate::model::sample_capture()).unwrap();
+    let error = try_sync(&mut a).unwrap_err().to_string();
+    assert!(error.contains("Pendrive"), "{error}");
+    assert_eq!(std::fs::read(&drive).unwrap(), before);
     assert!(!sharedfolder::nine_path(&drive).exists(), "the 9 waits");
 }
 

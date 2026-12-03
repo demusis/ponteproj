@@ -727,13 +727,11 @@ fn rev_f31b1_3_import_bundle_edit_is_bound_by_identity() {
 // ---------------------------------------------------- findings 4-6 --
 
 /// Finding 4. A team client whose identities are still provisional (just
-/// updated) edits X online; its change goes without proofs and the main
-/// computer imports it by the number, which there is now Y's (X was
-/// deleted for good and its number given again). The person is told: the
-/// edit is not reported as saved on the record opened.
-///
-/// Red on `77e24b7`: the check of the receipt was removed, and the edit
-/// is reported as saved.
+/// updated) edits X online; its change goes without proofs and its number
+/// is now Y's on the main computer (X was deleted for good and its number
+/// given again). The frame it matched is not the main computer's any more,
+/// so Y is never written (F4a, RF21) and the person is told: the edit is
+/// not reported as saved.
 #[test]
 fn rev_f31b1_4_provisional_edit_written_elsewhere_is_reported() {
     let mut t = Team::new();
@@ -764,9 +762,11 @@ fn rev_f31b1_4_provisional_edit_written_elsewhere_is_reported() {
         .client
         .update_manual_document(x, &manual(MX, "Texto de X, editado"));
     let said = saved.expect_err("not reported as saved").to_string();
-    assert!(
-        said.contains("não corresponde ao documento aberto"),
-        "{said}"
+    assert!(said.contains("não foi possível ter certeza"), "{said}");
+    assert_eq!(
+        t.host.load_document(y_host).unwrap().capture.text,
+        "Texto de Y",
+        "Y untouched"
     );
 }
 

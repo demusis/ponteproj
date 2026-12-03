@@ -371,14 +371,12 @@ fn a_healthy_folder_after_a_synced_change_is_never_shown_as_behind() {
     );
 }
 
-/// Revisão do pacote, achado 4: a library that fits in a file of format 8
-/// and not in one of format 9 does not stop syncing. The promotion waits
-/// (the line says why and what to do), the folder stays at format 8 with
-/// nothing of format 9 written and the floor where it was, this computer's
-/// changes are sent in format 8 and the other computer's are received; with
-/// room, the promotion goes on.
+/// Revisão do pacote, achado 4, as F4a left it: a library that fits in a
+/// file of format 8 and not in one of format 9 stops without writing (the
+/// message says why and what to do), the folder stays as it was and this
+/// computer's changes stay queued; with room, the promotion goes on.
 #[test]
-fn a_library_that_fits_in_format_8_but_not_in_9_keeps_syncing_in_8() {
+fn a_library_that_fits_in_format_8_but_not_in_9_stops_without_writing() {
     use crate::sharedfolder;
     let AtEight {
         drive,
@@ -421,59 +419,30 @@ fn a_library_that_fits_in_format_8_but_not_in_9_keeps_syncing_in_8() {
         assert_eq!(header.format, sharedfolder::FORMAT);
         assert!(a.floor(&lineage).unwrap().format < sharedfolder::FORMAT_9);
     };
-    let waits = |report: &crate::intranet::FolderSyncReport| {
-        assert!(!report.promoted, "{report:?}");
-        let wait = report.promotion_wait.clone().unwrap_or_default();
-        assert!(wait.contains("não cabe no arquivo novo"), "{wait}");
-        assert!(wait.contains("esvazie a Lixeira"), "{wait}");
-        assert!(
-            wait.contains("continua sincronizando no formato anterior"),
-            "{wait}"
-        );
-        assert!(report.summary().contains(&wait));
+    let stops = |a: &mut Store, extra: u64| {
+        let before = std::fs::read(&drive).unwrap();
+        limit(extra);
+        let result = try_sync(a);
+        sharedfolder::set_write_limit_for_test(sharedfolder::MAX_FILE_BYTES);
+        let error = result.map(|_| ()).unwrap_err().to_string();
+        for part in [
+            "não cabe no arquivo novo",
+            "esvazie a Lixeira",
+            "nada foi gravado na pasta",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert_eq!(std::fs::read(&drive).unwrap(), before);
+        still_eight(a);
     };
-    // Nothing to send: the exchange ends well, in format 8.
-    limit(16);
-    let report = try_sync(&mut a);
-    sharedfolder::set_write_limit_for_test(sharedfolder::MAX_FILE_BYTES);
-    waits(&report.expect("A keeps syncing in format 8"));
-    still_eight(&a);
-    // A change of A that fits in format 8 is sent in format 8.
+    stops(&mut a, 16);
     a.save_note(document, "Nota de A").unwrap();
-    limit(1500);
-    let report = try_sync(&mut a);
-    sharedfolder::set_write_limit_for_test(sharedfolder::MAX_FILE_BYTES);
-    let report = report.expect("A sends in format 8");
-    waits(&report);
-    assert!(!report.written_to.is_empty(), "{report:?}");
-    assert!(a.list_offline_outbox().unwrap().is_empty());
-    still_eight(&a);
-    // B is a computer of this version too, with the same library: it does
-    // not fit either, receives and sends in format 8.
-    limit(1500);
-    let report = try_sync(&mut b);
-    sharedfolder::set_write_limit_for_test(sharedfolder::MAX_FILE_BYTES);
-    report.expect("B receives");
-    assert_eq!(b.load_document(document).unwrap().note, "Nota de A");
-    b.save_note(document, "Outra nota de B").unwrap();
-    limit(1500);
-    let report = try_sync(&mut b);
-    sharedfolder::set_write_limit_for_test(sharedfolder::MAX_FILE_BYTES);
-    waits(&report.expect("B sends in format 8"));
-    still_eight(&b);
-    // And A receives what B sent.
-    limit(16);
-    let report = try_sync(&mut a);
-    sharedfolder::set_write_limit_for_test(sharedfolder::MAX_FILE_BYTES);
-    report.expect("A receives");
-    assert_eq!(a.load_document(document).unwrap().note, "Outra nota de B");
-    still_eight(&a);
+    stops(&mut a, 1500);
+    assert_eq!(a.list_offline_outbox().unwrap().len(), 1, "kept");
     // With room, the folder moves to format 9.
-    let mut promoted = false;
-    for _ in 0..2 {
-        promoted |= sync(&mut a).promoted;
-    }
-    assert!(promoted);
+    assert!(sync(&mut a).promoted);
+    sync(&mut b);
+    assert_eq!(b.load_document(document).unwrap().note, "Nota de A");
 }
 
 /// Revisão do pacote, achado 5: the promotion waits while the folder has a
@@ -497,10 +466,10 @@ fn the_promotion_waits_for_a_conflict_copy_the_folder_card_warns_about() {
         "the card warns about it: {scan:?}"
     );
     on();
-    let report = sync(&mut a);
-    assert!(!report.promoted, "{report:?}");
-    let wait = report.promotion_wait.unwrap_or_default();
-    assert!(wait.contains("ponte-sync-NOTEBOOK-01.ponte"), "{wait}");
+    a.save_note(a.list_documents("").unwrap()[0].id, "Nota de A")
+        .unwrap();
+    let error = try_sync(&mut a).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("ponte-sync-NOTEBOOK-01.ponte"), "{error}");
     assert!(!crate::sharedfolder::nine_path(&drive).exists());
     std::fs::remove_file(&copy).unwrap();
     assert!(sync(&mut a).promoted);

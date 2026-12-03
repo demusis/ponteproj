@@ -1070,6 +1070,7 @@ fn n3a_every_writing_entry_refuses_in_consult() {
             idents: Vec::new(),
             refs: None,
             leaves: None,
+            frame: None,
         },
         RpcRequest::ReceiptOf {
             mutation_uid: "uid-de-teste".into(),

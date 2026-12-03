@@ -576,6 +576,7 @@ fn f2b_r08_a_main_computer_still_at_21_changes_nothing() {
             idents: Vec::new(),
             refs: None,
             leaves: None,
+            frame: None,
         }),
     };
     let answer = crate::intranet::process_rpc(&mut host, &cfg, mutate);
@@ -597,10 +598,10 @@ fn f2b_r08_a_main_computer_still_at_21_changes_nothing() {
 // ---------------------------------------------------------------- F2B-10 --
 
 /// F2B-10. The name reserved for the file of format 9 holds a 9 of another
-/// library: the exchange goes on in 8, and the promotion waits, naming the
-/// file to rename.
+/// library: the exchange stops, naming the file to rename, writes nothing
+/// and keeps what it would send (F4a).
 #[test]
-fn f2b_r10_a_reserved_name_of_another_library_only_postpones() {
+fn f2b_r10_a_reserved_name_of_another_library_stops() {
     let mut t = two_named("registro.ponte");
     // Another library, same password, promoted in another folder.
     let other = tempfile::tempdir().unwrap();
@@ -615,20 +616,16 @@ fn f2b_r10_a_reserved_name_of_another_library_only_postpones() {
     sync(&mut x);
     assert!(sync(&mut x).promoted);
     std::fs::copy(sharedfolder::nine_path(&elsewhere), nine(&t)).unwrap();
-    t.a.save_note(t.a.list_documents("").unwrap()[0].id, "Nota que vai no 8")
+    t.a.save_note(t.a.list_documents("").unwrap()[0].id, "Nota que espera")
         .unwrap();
-    let report = sync(&mut t.a);
-    assert!(!report.promoted);
-    let wait = report.promotion_wait.unwrap_or_default();
+    let before = std::fs::read(&t.drive).unwrap();
+    let error = try_sync(&mut t.a).unwrap_err().to_string();
     assert!(
-        wait.contains("registro-formato9.ponte") && wait.contains("renomeie-o"),
-        "{wait}"
+        error.contains("registro-formato9.ponte") && error.contains("renomeie-o"),
+        "{error}"
     );
-    assert_eq!(format_of(&t.drive), 8);
-    assert!(
-        t.a.list_offline_outbox().unwrap().is_empty(),
-        "the 8 exchange went on"
-    );
+    assert_eq!(std::fs::read(&t.drive).unwrap(), before);
+    assert_eq!(t.a.list_offline_outbox().unwrap().len(), 1, "kept");
 }
 
 // ---------------------------------------------------------------- F2B-11 --

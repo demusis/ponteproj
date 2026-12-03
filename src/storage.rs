@@ -355,6 +355,10 @@ pub struct Store {
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) may_be_stored_there: bool,
     pub(crate) actor_override: String,
+    /// On the main computer, while it applies an edit without proofs: the
+    /// frame its sender matched, checked inside that change's transaction
+    /// (RF21).
+    pub(crate) expected_frame: Option<crate::intranet::MatchedFrame>,
     /// Mutations applied locally and queued because the host was unreachable,
     /// not yet reported to the person. Saves in shared-folder mode are never
     /// counted: queueing is how that mode works. The UI drains it with
@@ -1219,6 +1223,7 @@ impl Store {
             send_only: false,
             may_be_stored_there: false,
             actor_override: String::new(),
+            expected_frame: None,
             offline_queued: 0,
             host_unreachable_until: None,
             cascade_suppressed: false,
@@ -1376,6 +1381,7 @@ impl Store {
             send_only: false,
             may_be_stored_there: false,
             actor_override: String::new(),
+            expected_frame: None,
             offline_queued: 0,
             host_unreachable_until: None,
             cascade_suppressed: false,
@@ -1920,6 +1926,11 @@ impl Store {
             hook(&self.conn);
         }
         let tx = crate::storage::write_tx(&self.conn)?;
+        if let Some(frame) = &self.expected_frame {
+            if target.is_none() && capture.is_numbered_manual() {
+                ensure!(frame.holds(&tx)?, crate::renumber::FRAME_MOVED);
+            }
+        }
         // Queued inside this transaction (shared-folder mode): the queue
         // entries carry the identities of the rows it inserts. A rollback
         // closes the log again.
