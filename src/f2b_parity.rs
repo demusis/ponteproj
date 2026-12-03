@@ -205,7 +205,7 @@ fn f2b_a_library_migrated_through_f2b_exchanges_every_variant_with_another() {
         .map(|e| crate::f2a_parity::variant_name(&e.mutation))
         .collect();
     assert!(
-        variants.len() + 1 >= crate::f2a_parity::enum_variant_count(),
+        variants.len() + 1 >= crate::f2a_parity::scripted_variant_count(),
         "{variants:?}"
     );
     sync(&mut b);
@@ -234,7 +234,7 @@ fn f2b_a_library_migrated_through_f2b_exchanges_every_variant_with_another() {
         .collect();
     assert_eq!(
         journaled.len(),
-        crate::f2a_parity::enum_variant_count(),
+        crate::f2a_parity::scripted_variant_count(),
         "{journaled:?}"
     );
     // Each library numbers the records on its own (F3.1a): the same items
