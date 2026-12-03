@@ -508,6 +508,316 @@ fn f5a_team_question_and_confirmation_reach_the_main_computer() {
     }
 }
 
+/// The team variants of "the existing record prevails": the client imports,
+/// from a mailbox, the message the main computer already holds.
+#[test]
+fn f5a_team_equal_mime_digest_existing_record_prevails() {
+    for offline in [false, true] {
+        let mut t = Team::new();
+        let id = t.host.import_eml_bytes(&m2()).unwrap().receipt.document_id;
+        // A file that never arrived there.
+        let gone = attachment(&t.host, id, "b.pdf");
+        t.host
+            .conn
+            .execute("DELETE FROM attachments WHERE id=?1", [gone])
+            .unwrap();
+        let mut fields = t.host.manual_fields_of(id);
+        fields.title = "Título do principal".into();
+        t.host.update_manual_document(id, &fields).unwrap();
+        team_import(&mut t, &m2(), offline);
+        let all = mails(&t.host);
+        assert_eq!(all, [(id, "Título do principal".to_owned())], "{offline}");
+        assert_eq!(files(&t.host, id), ["a.pdf", "b.pdf"], "{offline}");
+        assert!(
+            cards(&t.client).is_empty(),
+            "{offline}: {:?}",
+            reasons(&t.client)
+        );
+        assert!(
+            t.client.list_offline_outbox().unwrap().is_empty(),
+            "{offline}"
+        );
+        let mine = mails(&t.client);
+        assert_eq!(mine.len(), 1, "{offline}: {mine:?}");
+        assert_eq!(files(&t.client, mine[0].0), ["a.pdf", "b.pdf"], "{offline}");
+    }
+}
+
+#[test]
+fn f5a_team_join_never_brings_back_a_file_in_the_trash() {
+    for offline in [false, true] {
+        let mut t = Team::new();
+        let id = t.host.import_eml_bytes(&m2()).unwrap().receipt.document_id;
+        let gone = attachment(&t.host, id, "b.pdf");
+        trash_attachment(&mut t.host, gone);
+        team_import(&mut t, &m2(), offline);
+        assert_eq!(mails(&t.host).len(), 1, "{offline}");
+        assert_eq!(files(&t.host, id), ["a.pdf"], "{offline}");
+        assert!(
+            cards(&t.client).is_empty(),
+            "{offline}: {:?}",
+            reasons(&t.client)
+        );
+        assert!(
+            t.client.list_offline_outbox().unwrap().is_empty(),
+            "{offline}"
+        );
+    }
+}
+
+/// A client whose cache does not hold the record imports it while the main
+/// computer can be asked.
+#[test]
+fn f5a_team_join_with_a_stale_cache() {
+    let mut t = Team::new();
+    let id = t.host.import_eml_bytes(&m2()).unwrap().receipt.document_id;
+    let gone = attachment(&t.host, id, "b.pdf");
+    trash_attachment(&mut t.host, gone);
+    // No synchronization since: the answer of the creation brings the record.
+    t.client.import_eml_bytes(&m2()).unwrap();
+    assert_eq!(files(&t.host, id), ["a.pdf"]);
+    assert!(cards(&t.client).is_empty(), "{:?}", reasons(&t.client));
+}
+
+/// An e-mail creation refused because the candidate is in the Lixeira, and
+/// one an older Ponte carded for its request: both can still be kept.
+#[test]
+fn f5a_a_refused_mail_creation_can_be_kept() {
+    let (_dir, _path, mut a, mut b) = two();
+    let old = legacy_import(&mut a, &m1(), false, true);
+    a.trash_item(crate::trash::Target {
+        kind: crate::trash::Kind::Document,
+        id: old,
+    })
+    .unwrap();
+    fsync(&mut a);
+    b.import_eml_bytes(&eml("Texto comum", "dois", &[("a.pdf", "anexo a")]))
+        .unwrap();
+    fsync(&mut b);
+    let all = cards(&b);
+    assert_eq!(all.len(), 1, "{:?}", reasons(&b));
+    b.resolve_sync_conflict(all[0].id, ConflictResolution::KeepLocal)
+        .unwrap();
+    assert!(cards(&b).is_empty(), "{:?}", reasons(&b));
+    let kept = mails(&b);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(files(&b, kept[0].0), ["a.pdf"]);
+
+    // The card a 0.53 made for a request of another record, the same text.
+    let (_dir, mut store) = local();
+    legacy_import(&mut store, &m1(), false, true);
+    let other = legacy_capture(&eml("Texto comum", "um", &[]), false, false);
+    let card = insert_card(&store, other, crate::storage::REQUEST_OF_ANOTHER_RECORD);
+    store
+        .resolve_sync_conflict(card, ConflictResolution::KeepLocal)
+        .unwrap();
+    assert_eq!(mails(&store).len(), 2);
+    assert!(cards(&store).is_empty(), "{:?}", reasons(&store));
+}
+
+/// "É a mesma" goes only to a main computer that answers: nothing is queued
+/// that an older one could not read.
+#[test]
+fn f5a_team_confirmation_is_never_queued() {
+    let mut t = Team::new();
+    t.host
+        .import_capture(&legacy_capture(&m2(), false, true))
+        .unwrap();
+    t.client.sync_from_host(true).unwrap();
+    t.client.import_eml_bytes(&m2()).unwrap_err();
+    let card = question(&t.client);
+    t.offline();
+    t.client
+        .resolve_sync_conflict(card.id, ConflictResolution::Merge)
+        .unwrap_err();
+    assert!(t.client.list_offline_outbox().unwrap().is_empty());
+    assert_eq!(question(&t.client).id, card.id);
+    t.online();
+    t.client
+        .resolve_sync_conflict(card.id, ConflictResolution::Merge)
+        .unwrap();
+    assert!(cards(&t.client).is_empty(), "{:?}", reasons(&t.client));
+}
+
+/// A confirmation refused on replay (another device kept the message apart
+/// first): its files go to no record, they wait in the card.
+#[test]
+fn f5a_files_of_a_refused_confirmation_stay_in_its_card() {
+    let (_dir, _path, mut a, mut b) = two();
+    let old = a
+        .import_capture(&legacy_capture(&m2(), false, true))
+        .unwrap()
+        .document_id;
+    fsync(&mut a);
+    fsync(&mut b);
+    let ident = |s: &Store| {
+        s.load_document(mails(s)[0].0)
+            .unwrap()
+            .capture
+            .document_number
+    };
+    let number = ident(&b);
+    assert_eq!(
+        number,
+        a.load_document(old).unwrap().capture.document_number
+    );
+    for (store, choice) in [
+        (&mut a, ConflictResolution::KeepLocal),
+        (&mut b, ConflictResolution::Merge),
+    ] {
+        store.import_eml_bytes(&m2()).unwrap_err();
+        let card = question(store);
+        store.resolve_sync_conflict(card.id, choice).unwrap();
+    }
+    fsync(&mut a);
+    fsync(&mut b);
+    fsync(&mut a);
+    for (who, store) in [("A", &a), ("B", &b)] {
+        let first = mails(store)
+            .into_iter()
+            .find(|m| store.load_document(m.0).unwrap().capture.document_number == number)
+            .unwrap();
+        assert!(files(store, first.0).is_empty(), "{who}");
+    }
+    let card = question(&b);
+    b.resolve_sync_conflict(card.id, ConflictResolution::Merge)
+        .unwrap();
+    assert!(cards(&b).is_empty(), "{:?}", reasons(&b));
+    assert_eq!(mails(&b).len(), 2);
+}
+
+/// Parts that are not base64 travel with either line end.
+#[test]
+fn f5a_digest_ignores_line_ends_of_parts_sent_as_text() {
+    let (_dir, mut store) = local();
+    let dos = format!(
+        "From: servidor.a@exemplo.org\r\nSubject: Linhas\r\nMessage-ID: <{MID}>\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\num\r\n--m\r\nContent-Type: message/rfc822\r\n\r\nSubject: dentro\r\n\r\ncorpo\r\n--m\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"t.csv\"\r\n\r\na;b\r\n1;2\r\n--m\r\nContent-Type: application/ics\r\nContent-Disposition: attachment; filename=\"c.txt\"\r\n\r\nBEGIN\r\nEND\r\n--m--\r\n"
+    );
+    let unix = dos.replace("\r\n", "\n");
+    let first = store.import_eml_bytes(dos.as_bytes()).unwrap();
+    let id = first.receipt.document_id;
+    let had = files(&store, id);
+    assert!(had.contains(&"t.csv".to_owned()), "{had:?}");
+    let again = store.import_eml_bytes(unix.as_bytes()).unwrap();
+    assert!(again.already_imported, "{:?}", mails(&store));
+    assert_eq!(again.attachments_added, 0);
+    assert_eq!(files(&store, id), had);
+}
+
+#[test]
+fn f5a_question_names_the_files_it_could_not_keep() {
+    let other = String::from_utf8(m1()).unwrap().replace(
+        "--m--",
+        "--m\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"programa.exe\"\r\n\r\nMZ\r\n--m--",
+    );
+    // A record of a 0.53 with the same text.
+    let old = legacy_capture(other.as_bytes(), false, false);
+    let (_dir, mut store) = local();
+    store.import_capture(&old).unwrap();
+    let told = store
+        .import_eml_bytes(other.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(told.contains("programa.exe"), "{told}");
+    assert!(question(&store).reason.contains("programa.exe"));
+}
+
+/// A record with no room for every file: what fits goes in, the rest stays
+/// in the card until there is room.
+#[test]
+fn f5a_confirmation_on_a_full_record_loses_no_file() {
+    let (_dir, mut store) = local();
+    let id = store
+        .import_capture(&legacy_capture(&m2(), false, true))
+        .unwrap()
+        .document_id;
+    for n in 1..crate::attachments::MAX_PER_OWNER {
+        store
+            .add_attachment(
+                Owner::Document(id),
+                &format!("x{n}.txt"),
+                "",
+                format!("arquivo {n}").as_bytes(),
+            )
+            .unwrap();
+    }
+    store.import_eml_bytes(&m2()).unwrap_err();
+    let card = question(&store);
+    store
+        .resolve_sync_conflict(card.id, ConflictResolution::Merge)
+        .unwrap();
+    assert!(files(&store, id).contains(&"a.pdf".to_owned()));
+    let left = question(&store);
+    assert!(left.reason.contains("b.pdf"), "{}", left.reason);
+    let spare = attachment(&store, id, "x1.txt");
+    trash_attachment(&mut store, spare);
+    store
+        .resolve_sync_conflict(left.id, ConflictResolution::Merge)
+        .unwrap();
+    assert!(files(&store, id).contains(&"b.pdf".to_owned()));
+    assert!(cards(&store).is_empty(), "{:?}", reasons(&store));
+    assert_eq!(mails(&store).len(), 1);
+}
+
+fn attachment(store: &Store, document: i64, name: &str) -> i64 {
+    store
+        .list_attachments(Owner::Document(document))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == name)
+        .unwrap()
+        .id
+}
+
+fn trash_attachment(store: &mut Store, id: i64) {
+    store
+        .trash_item(crate::trash::Target {
+            kind: crate::trash::Kind::Attachment,
+            id,
+        })
+        .unwrap();
+}
+
+/// The client imports a message from a mailbox: connected, or offline before
+/// it ever saw what the main computer holds.
+fn team_import(t: &mut Team, bytes: &[u8], offline: bool) {
+    let source = MailSource::Account {
+        name: "Conta B".into(),
+        address: "servidor.b@exemplo.org".into(),
+    };
+    if offline {
+        t.offline();
+        t.client.import_mail_bytes(bytes, &source).unwrap();
+        t.online();
+    } else {
+        t.client.sync_from_host(true).unwrap();
+        t.client.import_mail_bytes(bytes, &source).unwrap();
+    }
+    t.client.sync_from_host(false).unwrap();
+    t.client.sync_from_host(true).unwrap();
+}
+
+fn insert_card(store: &Store, capture: Capture, reason: &str) -> i64 {
+    let entry = crate::intranet::OutboxEntry {
+        id: 0,
+        created_at: "2026-11-01T00:00:00.000Z".into(),
+        actor: "Teste".into(),
+        label: "E-mail".into(),
+        mutation: crate::intranet::IntranetMutation::ImportCapture { capture },
+        base: None,
+        uid: uuid::Uuid::new_v4().simple().to_string(),
+        created: Vec::new(),
+        attempted: false,
+        idents: Vec::new(),
+        refs: None,
+        leaves: None,
+    };
+    let card =
+        crate::intranet::build_sync_conflict(&entry, reason, None, crate::intranet::Named::Gone);
+    crate::intranet::insert_conflict(&store.conn, &card).unwrap();
+    cards(store)[0].id
+}
+
 /// Removes a file from a record and from the queue, as one that could not be
 /// attached.
 fn drop_unsent_file(store: &Store, name: &str) {
