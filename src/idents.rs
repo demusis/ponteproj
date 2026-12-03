@@ -1792,6 +1792,9 @@ pub mod hooks {
         pub static FAIL_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The next rekey fails once.
         pub static FAIL_REKEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The next e-mail import finds its transaction undone by the
+        /// database right after the record was written.
+        pub static LOSE_MAIL_TX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Counts down the files of the e-mail being imported: attaching
         /// the one that takes it from 1 fails.
         pub static FAIL_MAIL_FILE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

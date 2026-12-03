@@ -110,7 +110,13 @@ pub(crate) fn applied_by_an_older_host(t: &mut Team) {
         .host
         .run_logged(|store| store.execute_replayed(&entry.actor, entry.mutation.clone(), None))
         .unwrap();
-    logged.result.unwrap();
+    // A creation that landed on a version already there left its mark.
+    let mark = String::new();
+    let duplicate = matches!(
+        logged.result.unwrap(),
+        crate::intranet::MutationReply::Receipt(r) if r.duplicate
+    )
+    .then(|| ("duplicate".to_owned(), -1, &mark));
     let made = logged.inserted.unwrap();
     let carried = entry.idents.iter().map(|s| (s.kind.clone(), 0, &s.ident));
     let rows = made
@@ -120,7 +126,7 @@ pub(crate) fn applied_by_an_older_host(t: &mut Team) {
         .conn
         .execute_batch(crate::storage::CARRY_LOG_SQL)
         .unwrap();
-    for (kind, row, ident) in carried.chain(rows) {
+    for (kind, row, ident) in carried.chain(rows).chain(duplicate) {
         t.host
             .conn
             .execute(
@@ -894,15 +900,29 @@ fn f3_0a2r_late_receipt_binds_the_dependents_without_rekey() {
 /// unlink lands.
 #[test]
 fn f3_0a2r_duplicate_import_lends_no_identity() {
-    duplicate_import_case(false);
+    duplicate_import_case(Fall::None);
 }
 
 #[test]
 fn f3_0a2r_duplicate_import_lends_no_identity_after_a_fall() {
-    duplicate_import_case(true);
+    duplicate_import_case(Fall::BeforeTheRekey);
 }
 
-fn duplicate_import_case(fall: bool) {
+/// The same for what a 0.53 main computer left pending: its duplicate mark
+/// in the log gives no identity to what the duplicate inserted.
+#[test]
+fn f5b_duplicate_left_pending_by_0_53_lends_no_identity() {
+    duplicate_import_case(Fall::AnOlderHost);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fall {
+    None,
+    BeforeTheRekey,
+    AnOlderHost,
+}
+
+fn duplicate_import_case(fall: Fall) {
     let mut t = Team::new();
     let number = "SEFAZ-PRO-2026/00960";
     let older = capture(number, "Primeira versão.");
@@ -929,8 +949,11 @@ fn duplicate_import_case(fall: bool) {
         .id;
     let triage_ident = ident(&t.client, "task", triage);
     t.client.relink_task(triage, None, None).unwrap();
+    if fall == Fall::AnOlderHost {
+        applied_by_an_older_host(&mut t);
+    }
     t.online();
-    if fall {
+    if fall == Fall::BeforeTheRekey {
         hooks::CRASH_BEFORE_REKEY.arm(&t.db);
         assert!(t.client.sync_from_host(false).is_err());
         assert!(!hooks::CRASH_BEFORE_REKEY.disarm(&t.db), "fell");
@@ -957,6 +980,11 @@ fn duplicate_import_case(fall: bool) {
         )
         .unwrap();
     assert_eq!(held, 0, "C's triage identity is on no row");
+    assert_eq!(
+        crate::idents::alias_of(&t.host.conn, "task", &triage_ident).unwrap(),
+        None,
+        "nor bound to one"
+    );
     let cards = t.client.list_sync_conflicts().unwrap();
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert!(matches!(

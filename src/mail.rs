@@ -1824,6 +1824,10 @@ impl Store {
         atomic: bool,
     ) -> Result<StoredMail> {
         let receipt = self.import_capture(capture)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::idents::hooks::LOSE_MAIL_TX.with(|h| h.replace(false)) {
+            self.conn.execute_batch("ROLLBACK")?;
+        }
         let request = normalized(&capture.request_id);
         // Another record holds the Message-ID: this message is one of its
         // own.
@@ -2246,7 +2250,7 @@ iVBORw0KGgo=\r\n\
                 .len(),
             1
         );
-        // A re-import completes what was not attached before.
+        // Deleted for good, it does not come back with a re-import.
         store
             .delete_attachment(attachments[0].id)
             .or_else(|_| {
@@ -2260,10 +2264,18 @@ iVBORw0KGgo=\r\n\
             .unwrap();
         let third = store.import_eml_bytes(SAMPLE.as_bytes()).unwrap();
         assert!(third.already_imported);
+        assert_eq!(third.attachments_added, 0);
+        // Without the receipt of the import (a record of an older Ponte), the
+        // re-import completes what is not attached.
+        store
+            .conn
+            .execute("DELETE FROM import_receipts", [])
+            .unwrap();
+        let fourth = store.import_eml_bytes(SAMPLE.as_bytes()).unwrap();
         assert_eq!(
-            third.attachments_added, 1,
+            fourth.attachments_added, 1,
             "{:?}",
-            third.attachments_skipped
+            fourth.attachments_skipped
         );
         // The example text leaves the addresses out.
         let text = example_text(SAMPLE.as_bytes()).unwrap();

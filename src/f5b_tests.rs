@@ -351,6 +351,115 @@ fn f5b_refused_file_does_not_block_the_message() {
     assert!(receipts(&store).is_empty(), "{:?}", receipts(&store));
 }
 
+fn id_of(store: &Store, record: i64, name: &str) -> i64 {
+    store
+        .list_attachments(Owner::Document(record))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == name)
+        .unwrap()
+        .id
+}
+
+/// What the receipt of the import lists, the person deleted for good: it does
+/// not come back, and the import says so. A file the receipt does not list,
+/// or any file of a new record, goes in.
+#[test]
+fn f5b_deleted_for_good_never_comes_back() {
+    let (_dir, mut store) = local();
+    let id = store
+        .import_eml_bytes(&three())
+        .unwrap()
+        .receipt
+        .document_id;
+    store.delete_attachment(id_of(&store, id, "b.pdf")).unwrap();
+    for _ in 0..2 {
+        let again = store.import_eml_bytes(&three()).unwrap();
+        assert_eq!(again.attachments_added, 0);
+        assert_eq!(files(&store, id), ["a.pdf", "c.pdf"]);
+        assert!(
+            again.notes.iter().any(|n| n.contains("b.pdf")),
+            "{:?}",
+            again.notes
+        );
+        assert_manifest(&store, &three());
+    }
+    // A receipt that never listed it holds nothing back.
+    let listed: Vec<String> = shas(&three())
+        .into_iter()
+        .filter(|s| {
+            *s != format!(
+                "{:x}",
+                Sha256::digest(&parse(&three()).unwrap().attachments[1].data)
+            )
+        })
+        .collect();
+    store
+        .conn
+        .execute(
+            "UPDATE import_receipts SET manifest=?1",
+            [serde_json::json!({"v": 2, "anexos": listed}).to_string()],
+        )
+        .unwrap();
+    assert_eq!(
+        store.import_eml_bytes(&three()).unwrap().attachments_added,
+        1
+    );
+    // The whole record deleted for good: the message imported again is a new
+    // record, with every file.
+    store.delete_document(id).unwrap();
+    let new = store.import_eml_bytes(&three()).unwrap();
+    assert_eq!(new.attachments_added, 3, "{:?}", new.notes);
+}
+
+/// A card resolved in two goes: the receipt lists every file of the message,
+/// not only those left for the second.
+#[test]
+fn f5b_card_receipt_lists_every_file() {
+    let (_dir, mut store) = local();
+    let id = store
+        .import_capture(&legacy_capture(&three(), false, true))
+        .unwrap()
+        .document_id;
+    for n in 1..crate::attachments::MAX_PER_OWNER {
+        store
+            .add_attachment(
+                Owner::Document(id),
+                &format!("x{n}.txt"),
+                "",
+                format!("arquivo {n}").as_bytes(),
+            )
+            .unwrap();
+    }
+    store.import_eml_bytes(&three()).unwrap_err();
+    store
+        .resolve_sync_conflict(question(&store).id, ConflictResolution::Merge)
+        .unwrap();
+    assert!(receipts(&store).is_empty(), "two files wait in the card");
+    for n in 1..3 {
+        let spare = id_of(&store, id, &format!("x{n}.txt"));
+        store.delete_attachment(spare).unwrap();
+    }
+    store
+        .resolve_sync_conflict(question(&store).id, ConflictResolution::Merge)
+        .unwrap();
+    assert!(cards(&store).is_empty(), "{:?}", reasons(&store));
+    assert_manifest(&store, &three());
+}
+
+/// The database undid the transaction under the import: nothing is written
+/// after it, the receipt least of all.
+#[test]
+fn f5b_lost_transaction_writes_no_receipt() {
+    let (_dir, mut store) = local();
+    hooks::LOSE_MAIL_TX.with(|h| h.set(true));
+    store
+        .import_eml_bytes(&eml("Texto comum", "um", &[]))
+        .unwrap_err();
+    assert!(receipts(&store).is_empty(), "{:?}", receipts(&store));
+    assert!(mails(&store).is_empty());
+}
+
 /// A proved message on a record with no room: what does not fit is said, the
 /// rest of the import stands and no receipt calls the record complete.
 #[test]
