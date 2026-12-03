@@ -125,7 +125,9 @@ fn n3a1_lists_read_on_a_21_library() {
     library(&path, 21);
     let store = in_consult(&path);
     read_every_list(&store);
-    assert!(shown_passages(&store.conn).values().all(Option::is_none));
+    assert!(shown_passages(&store.conn)
+        .values()
+        .all(|passage| passage.as_deref() == Some("")));
 }
 
 /// Every table and column of a new library of 23 is seen on the connection,
@@ -221,4 +223,42 @@ fn n3a1_shadows_take_nothing_from_the_caller() {
     assert!(crate::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| h.borrow().is_some()));
     clear_the_hooks();
     assert!(!Path::new(":memory:").exists());
+}
+
+/// RF20: shadows that fail never keep the library closed; and the failure is
+/// not remembered.
+#[test]
+fn n3a1_failing_shadows_still_open_in_consult() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_in(dir.path());
+    library(&path, 22);
+    fail_the_migration();
+    crate::idents::hooks::BEFORE_SHADOWS.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|_: &Path| {
+            anyhow::bail!("sombra injetada (teste)")
+        }))
+    });
+    let mut store = Store::open(&path).expect("abre em consulta mesmo assim");
+    clear_the_hooks();
+    assert!(store.consulta().is_some());
+    let notice = store.take_upgrade_notice().unwrap();
+    assert!(notice.contains("sombra injetada"), "{notice}");
+    store.list_documents("").expect("as listas de hoje abrem");
+    drop(store);
+    assert!(!shown_passages(&Store::open_read_only(&path).unwrap().conn).is_empty());
+}
+
+/// A new library in memory that cannot reach 23 is an error: never a consult
+/// opening (which would ask for the shadows, and so for itself), and nothing
+/// written in the working folder.
+#[test]
+fn n3a1_a_library_in_memory_is_whole_or_nothing() {
+    let note = Path::new("falhas-da-atualizacao.json");
+    let before = note.exists();
+    fail_the_migration();
+    let opened = Store::open_service(Path::new(":memory:"));
+    clear_the_hooks();
+    let error = opened.map(|_| ()).expect_err("não abre em consulta");
+    assert!(format!("{error:#}").contains("falha injetada"), "{error:#}");
+    assert_eq!(note.exists(), before);
 }

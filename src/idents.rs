@@ -1814,6 +1814,9 @@ pub mod hooks {
         /// Runs once inside the 21→22 transaction, after the guards were
         /// rewritten and before the commit; an error aborts the migration.
         pub static BEFORE_MIGRATION_COMMIT: RefCell<Option<Fault>> = RefCell::new(None);
+        /// Runs once before the shadows of the consult mode are made; an
+        /// error makes them fail.
+        pub static BEFORE_SHADOWS: RefCell<Option<Fault>> = RefCell::new(None);
         /// Sees the temporary library of a folder exchange right before it
         /// is exported.
         pub static PEEK_TEMP: RefCell<Option<Peek>> = RefCell::new(None);

@@ -10,8 +10,8 @@
 //! [`CONSULT_DERIVED`] says. A name without a schema is looked for in `temp`
 //! first, so the reads run unchanged. The order on every connection is: the
 //! SQL functions, the shadows, `query_only` (which would refuse them).
-use crate::storage::Store;
-use anyhow::{anyhow, ensure, Context, Result};
+use crate::storage::{Store, LIBRARY_SCHEMA};
+use anyhow::{anyhow, Context, Result};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -19,7 +19,8 @@ use std::sync::OnceLock;
 
 /// A column whose value over an older library has its own rule: the table,
 /// the column, the table of the file the rule reads (when it is missing the
-/// value cannot be known and is NULL) and the expression over the row `t`.
+/// value cannot be known and is empty, never made up) and the expression over
+/// the row `t`.
 const CONSULT_DERIVED: &[(&str, &str, Option<&str>, &str)] = &[
     ("trash", "uid", None, "NULL"),
     ("trash", "aliases", None, "''"),
@@ -77,30 +78,36 @@ fn schema_of(conn: &Connection) -> Result<Schema> {
     Ok(schema)
 }
 
-/// The schema of a new library of this build, made once, by the same path
-/// that creates one. On a thread of its own: nothing of the caller's (the
-/// failure hooks of the tests are per thread) reaches it.
+/// The schema of a new library of this build, made by the same path that
+/// creates one and kept once it worked (a failure is tried again). On a
+/// thread of its own: nothing of the caller's (the failure hooks of the
+/// tests are per thread) reaches it. A library in memory is never opened
+/// for consulting, so this cannot come back here.
 fn new_library() -> Result<&'static Schema> {
-    static SCHEMA: OnceLock<Result<Schema, String>> = OnceLock::new();
-    SCHEMA
-        .get_or_init(|| {
-            std::thread::spawn(|| -> Result<Schema> {
-                let store = Store::open_service(Path::new(":memory:"))?;
-                ensure!(store.consulta().is_none(), "o acervo novo não chegou a 23");
-                schema_of(&store.conn)
-            })
-            .join()
-            .map_err(|_| anyhow!("a montagem do acervo novo foi interrompida"))
-            .and_then(|made| made)
-            .map_err(|error| format!("{error:#}"))
-        })
-        .as_ref()
-        .map_err(|error| anyhow!("Não foi possível preparar a consulta do acervo: {error}"))
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    if let Some(schema) = SCHEMA.get() {
+        return Ok(schema);
+    }
+    let made = std::thread::spawn(|| -> Result<Schema> {
+        let store = Store::open_service(Path::new(":memory:"))?;
+        schema_of(&store.conn)
+    })
+    .join()
+    .map_err(|_| anyhow!("a montagem do acervo novo foi interrompida"))??;
+    Ok(SCHEMA.get_or_init(|| made))
 }
 
 /// Makes the shadows on `conn`, which must already have `legacy_passage` and
 /// not yet `query_only`. A library already at 23 gets none.
 pub(crate) fn install(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version >= LIBRARY_SCHEMA {
+        return Ok(());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(fault) = crate::idents::hooks::BEFORE_SHADOWS.with(|h| h.borrow_mut().take()) {
+        fault(Path::new(""))?;
+    }
     let wanted = new_library()?;
     let have = schema_of(conn)?;
     for (table, columns) in wanted {
@@ -134,7 +141,7 @@ pub(crate) fn install(conn: &Connection) -> Result<()> {
                             if needs.is_none_or(|needed| have.contains_key(needed)) {
                                 (*expression).to_owned()
                             } else {
-                                "NULL".to_owned()
+                                "''".to_owned()
                             }
                         }
                         (None, Some(default)) => default.clone(),

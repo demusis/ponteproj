@@ -189,6 +189,12 @@ fn consult_cause(error: &anyhow::Error) -> Option<bool> {
     None
 }
 
+/// A library in memory has no file: nothing is written beside it (the names
+/// would be looked for in the working folder).
+fn in_memory(db: &Path) -> bool {
+    db == Path::new(":memory:")
+}
+
 fn failures_path(db: &Path) -> PathBuf {
     db.with_file_name(FAILURES_FILE)
 }
@@ -196,6 +202,9 @@ fn failures_path(db: &Path) -> PathBuf {
 /// Writes down a failure of the update and says how many in a row had this
 /// reason. A failure to write the note counts as a first failure.
 fn note_failure(db: &Path, reason: &str) -> u32 {
+    if in_memory(db) {
+        return 0;
+    }
     let path = failures_path(db);
     let before: UpdateFailure = std::fs::read(&path)
         .ok()
@@ -219,9 +228,7 @@ fn note_failure(db: &Path, reason: &str) -> u32 {
 
 /// The update worked: the count of failures goes away.
 fn forget_failures(db: &Path) {
-    // A library in memory has no note beside it (and the name would be
-    // looked for in the working folder).
-    if db == Path::new(":memory:") {
+    if in_memory(db) {
         return;
     }
     let _ = std::fs::remove_file(failures_path(db));
@@ -1141,9 +1148,7 @@ impl Store {
         // In this order: the functions, the shadows of what an older library
         // lacks, `query_only` (which would refuse them).
         register_passage_function(&conn)?;
-        if version < LIBRARY_SCHEMA {
-            crate::consult_shadows::install(&conn)?;
-        }
+        crate::consult_shadows::install(&conn)?;
         conn.pragma_update(None, "query_only", "ON")?;
         Ok(Self {
             conn,
@@ -1354,6 +1359,9 @@ impl Store {
             }
         }
         if let Some(consult) = consult {
+            // The new library made in memory (for the shadows) is whole or
+            // nothing.
+            ensure!(!in_memory(path), "{}", consult.reason);
             return store.into_consult(path, consult);
         }
         let library_schema = store
@@ -1414,8 +1422,15 @@ impl Store {
         if consult.failures > 0 {
             let _ = self.stamp_pre_library();
         }
-        self.upgrade_notice = Some(consult.notice(path));
-        crate::consult_shadows::install(&self.conn)?;
+        let mut notice = consult.notice(path);
+        // A failure here never keeps the library closed (RF20): it opens
+        // without the shadows and says so.
+        if let Err(error) = crate::consult_shadows::install(&self.conn) {
+            notice.push_str(&format!(
+                " Algumas listas podem não abrir até a atualização terminar ({error:#})."
+            ));
+        }
+        self.upgrade_notice = Some(notice);
         self.conn.pragma_update(None, "query_only", "ON")?;
         self.consulta = Some(consult);
         Ok(self)

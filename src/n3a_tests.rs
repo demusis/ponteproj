@@ -68,6 +68,7 @@ pub(crate) fn fail_the_migration() {
 
 pub(crate) fn clear_the_hooks() {
     hooks::BEFORE_MIGRATION_COMMIT.with(|h| h.borrow_mut().take());
+    hooks::BEFORE_SHADOWS.with(|h| h.borrow_mut().take());
     hooks::BEFORE_OPEN_TX.with(|h| h.borrow_mut().take());
     hooks::BEFORE_JOURNAL.with(|h| h.borrow_mut().take());
     hooks::OPEN_BUSY_MS.with(|h| h.set(None));
