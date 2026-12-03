@@ -1981,7 +1981,11 @@ impl Store {
         let same_mail = match mail {
             crate::mail::Found::Same { document, capture } => Some((document, capture)),
             crate::mail::Found::Question(candidate) => {
-                crate::trash::require_active_capture(&tx, candidate.capture)?;
+                // Replayed, it is asked even with the candidate in the
+                // Lixeira: the card then keeps the files with it.
+                if !replayed_creation {
+                    crate::trash::require_active_capture(&tx, candidate.capture)?;
+                }
                 anyhow::bail!("{}", candidate.reason);
             }
             crate::mail::Found::Nothing => None,

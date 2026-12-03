@@ -1601,7 +1601,7 @@ impl Store {
         let applied = mutation.clone();
         // A file of an e-mail joined to the record already there, which the
         // record has (the Lixeira too): nothing is stored again.
-        if let Some(id) = self.file_of_joined_mail(&applied)? {
+        if let Some(id) = self.file_of_mail(&applied, true)? {
             let bound = bind_carried(&self.conn, carried, "attachment", "", id)?;
             return Ok(Carried::Applied(
                 MutationReply::Id(id),

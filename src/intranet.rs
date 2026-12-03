@@ -736,12 +736,17 @@ pub enum IntranetMutation {
     ImportCapture {
         capture: Capture,
     },
-    /// "É a mesma" of the question "Mesmo e-mail?" (F5a). An older Ponte does
-    /// not read this change, so nothing acts there.
+    /// "É a mesma" of the question "Mesmo e-mail?" (F5a); `files` are the
+    /// contents of the files the same choice adds. NOT readable by a 0.53: it
+    /// cannot read a shared journal of level 2 that holds it, and a main
+    /// computer answers 400. N3b2 must put it behind the gate of new variants
+    /// (RF2), and 0.54 is not published before N3b2. Until then a client never
+    /// queues it for a main computer that did not take it.
     ConfirmSameMail {
         capture: Capture,
         record: String,
         seen: String,
+        files: Vec<String>,
     },
     ImportBundle {
         capture: Capture,
@@ -1283,6 +1288,15 @@ pub(crate) fn retire_conflict(conn: &Connection, id: i64) -> Result<()> {
             conn.execute("DELETE FROM offline_conflicts WHERE id=?1", [id])?;
         }
     }
+    Ok(())
+}
+
+/// Stores a card again, changed.
+pub(crate) fn rewrite_conflict(conn: &Connection, card: &SyncConflict) -> Result<()> {
+    conn.execute(
+        "UPDATE offline_conflicts SET payload=?1 WHERE id=?2",
+        params![seal(&serde_json::to_vec(card)?)?, card.id],
+    )?;
     Ok(())
 }
 
@@ -4331,9 +4345,14 @@ impl Store {
         self.execute_prepared(actor, mutation, target, None, false)
     }
 
-    /// The file of an e-mail that a record joined in this exchange already
-    /// has, one in the Lixeira too.
-    pub(crate) fn file_of_joined_mail(&self, mutation: &IntranetMutation) -> Result<Option<i64>> {
+    /// The file of an e-mail that its record already has, one in the Lixeira
+    /// too: the record prevails, nothing is stored again. With `joined_only`,
+    /// only on a record joined in this exchange.
+    pub(crate) fn file_of_mail(
+        &self,
+        mutation: &IntranetMutation,
+        joined_only: bool,
+    ) -> Result<Option<i64>> {
         let IntranetMutation::AddAttachment {
             owner_kind,
             owner_id,
@@ -4346,14 +4365,17 @@ impl Store {
         };
         if owner_kind != "document"
             || !description.starts_with(crate::mail::MAIL_FILE)
-            || !crate::idents::joined_record(&self.conn, *owner_id)?
+            || (joined_only && !crate::idents::joined_record(&self.conn, *owner_id)?)
         {
             return Ok(None);
         }
-        let sha256 = format!("{:x}", Sha256::digest(STANDARD.decode(data_base64.trim())?));
+        let digests = crate::mail::file_digests(&STANDARD.decode(data_base64.trim())?);
         let owner = crate::attachments::Owner::Document(*owner_id);
         let all = crate::attachments::contents_including_trash(&self.conn, owner)?;
-        Ok(all.into_iter().find(|a| a.1 == sha256).map(|a| a.0))
+        Ok(all
+            .into_iter()
+            .find(|a| digests.contains(&a.1))
+            .map(|a| a.0))
     }
 
     /// An attachment already present on the record joined in this exchange.
@@ -4419,8 +4441,9 @@ impl Store {
                 capture,
                 record,
                 seen,
+                files,
             } => self
-                .confirm_same_mail(&capture, &record, &seen)
+                .confirm_same_mail(&capture, &record, &seen, &files)
                 .map(|()| MutationReply::Unit),
             IntranetMutation::ImportBundle { capture, files } => match prepared {
                 Some(Prepared::Bundle(bundle)) => {
@@ -5148,7 +5171,10 @@ impl Store {
                             // depends here on the ones they had here follows
                             // them (review F3.0a2, finding 3); a duplicate
                             // import inserted none.
-                            if idents.is_empty() && !duplicate_import(&reply) {
+                            if idents.is_empty()
+                                && (!duplicate_import(&reply)
+                                    || crate::mail::joined_by(&entry.mutation, &reply))
+                            {
                                 crate::idents::learn_bindings(
                                     &self.conn,
                                     &entry.idents,
@@ -5347,6 +5373,7 @@ impl Store {
                         reply,
                         snapshot,
                         created,
+                        proof,
                         ..
                     }) => {
                         // The answer is used only once its snapshot checks:
@@ -5361,6 +5388,16 @@ impl Store {
                             Some(there) => there,
                             None => crate::idmap::created_ids(&*snapshot, &sent.mutation, &reply)?,
                         };
+                        // A message joined to the record there: what depends
+                        // on it here follows that record.
+                        if crate::mail::joined_by(&sent.mutation, &reply) {
+                            crate::idents::learn_bindings(
+                                &self.conn,
+                                &entry.idents,
+                                &there,
+                                &proof,
+                            )?;
+                        }
                         let learned = ids.learn(&entry.created, Some(&there));
                         if let (Some(doc), Some(outcome)) =
                             (creation, crate::renumber::creation_outcome(Some(&there)))
@@ -5416,11 +5453,16 @@ impl Store {
                         );
                         conflict.identity = identity;
                         carded_now(&mut carded, &conflict);
+                        let queue = self.list_offline_outbox()?;
                         gathered.extend(crate::mail::gather_files(
                             &self.conn,
                             &mut conflict,
-                            &entry,
-                            &self.list_offline_outbox()?,
+                            &entry.mutation,
+                            &entry.created,
+                            queue
+                                .iter()
+                                .skip_while(|e| e.uid != entry.uid)
+                                .map(|e| (e.uid.as_str(), &e.mutation)),
                         )?);
                         self.finish_outbox_entry(entry.id, &entry.uid, &learned, Some(&conflict))?;
                         pushed_offline = true;
@@ -6852,7 +6894,15 @@ impl Store {
                     plural(foreign.len(), "alteração", "alterações")
                 ));
             }
+            // Files that went into the card of a refused confirmation.
+            let mut held = std::collections::BTreeSet::new();
             for (entry, index) in foreign {
+                if held.contains(&entry.uid) {
+                    // Not incorporated, as the confirmation: its author
+                    // replays both.
+                    resolved.insert(entry.uid.clone(), None);
+                    continue;
+                }
                 if applied.contains(&entry.uid) {
                     continue;
                 }
@@ -7118,6 +7168,20 @@ impl Store {
                             named,
                         );
                         conflict.identity = identity;
+                        if matches!(entry.mutation, IntranetMutation::ConfirmSameMail { .. }) {
+                            held.extend(crate::mail::gather_files(
+                                &store.conn,
+                                &mut conflict,
+                                &entry.mutation,
+                                &entry.created,
+                                source
+                                    .payload
+                                    .journal
+                                    .iter()
+                                    .skip_while(|e| e.uid != entry.uid)
+                                    .map(|e| (e.uid.as_str(), &e.mutation)),
+                            )?);
+                        }
                         conflicts.push(conflict);
                         // Refused here: NOT marked as incorporated. The
                         // computer that made the change keeps, in its guard
@@ -7459,8 +7523,12 @@ impl Store {
                         gathered.extend(crate::mail::gather_files(
                             &store.conn,
                             &mut conflict,
-                            entry,
-                            &outbox,
+                            &entry.mutation,
+                            &entry.created,
+                            outbox
+                                .iter()
+                                .skip_while(|e| e.uid != entry.uid)
+                                .map(|e| (e.uid.as_str(), &e.mutation)),
                         )?);
                         conflicts.push(conflict);
                         applied.insert(entry.uid.clone());
@@ -9973,12 +10041,18 @@ impl Store {
                     .map_err(anyhow::Error::msg)?;
                 let rebased = match mutation {
                     IntranetMutation::ImportCapture { mut capture }
-                        if capture.is_pending_manual()
-                            && (conflict
+                        if capture.is_pending_manual() && {
+                            use crate::storage::CreationHere as Here;
+                            let here = crate::storage::creation_here(&self.conn, &capture)?;
+                            // An e-mail not proved to be there is kept apart:
+                            // its old keys may name the record that refused it.
+                            conflict
                                 .reason
                                 .contains(crate::storage::REQUEST_OF_ANOTHER_RECORD)
-                                || crate::storage::creation_here(&self.conn, &capture)?
-                                    == crate::storage::CreationHere::Other) =>
+                                || here == Here::Other
+                                || (crate::mail::is_mail(&capture)
+                                    && !matches!(here, Here::Same { .. }))
+                        } =>
                     {
                         // A retry after the principal applied the resolution but
                         // before this card was retired must find that same copy.
@@ -9993,6 +10067,7 @@ impl Store {
                         capture.request_id = uuid::Builder::from_custom_bytes(bytes)
                             .into_uuid()
                             .to_string();
+                        crate::mail::keep_apart(&mut capture);
                         IntranetMutation::ImportCapture { capture }
                     }
                     other => self.rebase_mutation_to_current(other)?,
@@ -14574,9 +14649,13 @@ fn process_rpc_at(
                 crate::idents::open_carry(&store.conn, &mutation_uid, &idents)?;
             }
             store.expected_frame = frame.filter(|_| unproven);
+            // A file of a message its record already has (the Lixeira too).
+            let had = store.file_of_mail(&mutation, false)?;
             let logged = replaying_to(&applied, leaves, || {
                 store.run_logged(|store| {
-                    if idents.is_empty() {
+                    if let Some(id) = had {
+                        Ok(MutationReply::Id(id))
+                    } else if idents.is_empty() {
                         store.execute_bound(&actor, mutation, target.as_ref())
                     } else {
                         store.execute_replayed(&actor, mutation, target.as_ref())
@@ -14635,6 +14714,12 @@ fn process_rpc_at(
                         .map(|(slot, _)| slot)
                         .collect();
                 let proof = crate::idrefs::prove(&tx, sites.clone(), true)?;
+                // A message joined to the record here: the sender's later
+                // changes of its own copy resolve to this record.
+                if crate::mail::joined_by(&applied, &reply) {
+                    let made = created.as_deref().unwrap_or_default();
+                    crate::idents::bind_inserted(&tx, &idents, made, &proof)?;
+                }
                 if receipted {
                     store.record_mutation_receipt(
                         &mutation_uid,

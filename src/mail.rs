@@ -19,7 +19,10 @@
 //! that could not be attached the first time are attached on a re-import.
 use crate::{
     attachments::Owner,
-    intranet::{ConflictResolution, IntranetMode, IntranetMutation, OutboxEntry, SyncConflict},
+    intranet::{
+        ConflictResolution, IntranetMode, IntranetMutation, MutationReply, OutboxEntry,
+        SyncConflict,
+    },
     manual::ManualFields,
     model::{Capture, ImportOutcome, ImportReceipt, MANUAL_PENDING, MAX_CAPTURE_TEXT_BYTES},
     storage::Store,
@@ -682,7 +685,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedMail> {
 /// The digest of what the message is: the headers that tell it apart (not
 /// those of the transport) and every leaf part with its type and its decoded
 /// bytes, each field with its length. The same for a `.eml` and the mailbox:
-/// the CR of the line ends of texts does not count.
+/// the CR of line ends does not count in texts nor in parts sent as they are.
 fn mime_digest(root: &Part<'_>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ponte-mail-mime:");
@@ -727,16 +730,38 @@ fn digest_leaves(part: &Part<'_>, depth: usize, count: &mut usize, hasher: &mut 
             return;
         }
     }
+    let base64 = header(&part.headers, "Content-Transfer-Encoding")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("base64"));
     let mut data = decode_body(part);
     // What cannot be decoded still tells two messages apart.
-    if data.is_empty() {
+    let raw = data.is_empty();
+    if raw {
         data = part.body.to_vec();
     }
-    if mime.starts_with("text/") {
+    if raw || !base64 || mime.starts_with("text/") {
         data.retain(|byte| *byte != b'\r');
     }
     frame(hasher, mime.as_bytes());
     frame(hasher, &data);
+}
+
+/// The digests a file of a message is known by: of its bytes and, when it may
+/// be a text, of the same with either line end (the same message saved to a
+/// file or fetched from the mailbox).
+pub(crate) fn file_digests(data: &[u8]) -> Vec<String> {
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let mut out = vec![digest(data)];
+    if !data.contains(&0) {
+        let mut unix = data.to_vec();
+        unix.retain(|byte| *byte != b'\r');
+        let dos: Vec<u8> = unix
+            .split(|byte| *byte == b'\n')
+            .collect::<Vec<_>>()
+            .join(&b"\r\n"[..]);
+        out.push(digest(&unix));
+        out.push(digest(&dos));
+    }
+    out
 }
 
 /// Header text as a single line without control characters.
@@ -969,7 +994,8 @@ fn record_text(parsed: &ParsedMail) -> (String, Option<String>) {
 
 /// The source of a record: the digest of the whole message.
 pub(crate) const MIME_DIGEST: &str = "mail_mime_digest";
-/// Kept as a record of its own, by choice: no old record is asked about.
+/// Kept as a record of its own, by choice: no old record is asked about
+/// (see [`keep_apart`]).
 const KEPT_APART: &str = "mail_apart";
 /// What every question "Mesmo e-mail?" says, and how its card is known.
 pub(crate) const SAME_MAIL_QUESTION: &str =
@@ -980,8 +1006,25 @@ const CANDIDATE_CHANGED: &str =
     "O registro desta pergunta mudou desde que ela foi feita. Crie outro registro, ou descarte o aviso e importe o e-mail de novo.";
 const CANDIDATE_GONE: &str = "O registro desta pergunta não pode ser reconhecido no acervo (foi excluído, ou ainda não chegou aqui). Sincronize e tente de novo, ou escolha criar outro registro.";
 
+/// Marks an e-mail the person chose to keep as a record of its own.
+pub(crate) fn keep_apart(capture: &mut Capture) {
+    if is_mail(capture) {
+        capture.metadata.insert(KEPT_APART.into(), "sim".into());
+    }
+}
+
+/// Whether the creation `mutation` was answered with the record already there,
+/// proved to be this message: what depends on it here follows that record.
+pub(crate) fn joined_by(mutation: &IntranetMutation, reply: &MutationReply) -> bool {
+    matches!(
+        (mutation, reply),
+        (IntranetMutation::ImportCapture { capture }, MutationReply::Receipt(r))
+            if r.duplicate && capture.metadata.contains_key(MIME_DIGEST)
+    )
+}
+
 /// Whether a capture is the record of an e-mail message.
-fn is_mail(capture: &Capture) -> bool {
+pub(crate) fn is_mail(capture: &Capture) -> bool {
     capture.is_manual()
         && capture.metadata.get("manual_kind").map(String::as_str) == Some("email")
         && ["mail_message_id", "mail_digest", MIME_DIGEST]
@@ -1211,42 +1254,63 @@ pub(crate) fn question_of(card: &SyncConflict) -> Option<&Capture> {
     }
 }
 
-/// A queued creation became a question: the files queued after it go into
-/// its card. Answers the uids of those changes, then done with.
-pub(crate) fn gather_files(
+/// A queued creation became a question, or a queued confirmation was refused
+/// (its card then asks again): the files queued after it for it go into the
+/// card. Answers the uids of those changes, then done with.
+pub(crate) fn gather_files<'a>(
     conn: &Connection,
     card: &mut SyncConflict,
-    creation: &OutboxEntry,
-    queue: &[OutboxEntry],
+    made: &IntranetMutation,
+    created: &[crate::idmap::CreatedId],
+    later: impl Iterator<Item = (&'a str, &'a IntranetMutation)>,
 ) -> Result<BTreeSet<String>> {
     let mut taken = BTreeSet::new();
+    // The files of a confirmation, by content.
+    let mut confirmed = None;
+    if let IntranetMutation::ConfirmSameMail { capture, files, .. } = &card.mutation {
+        confirmed = Some(files.clone());
+        card.reason = format!(
+            "A confirmação de que um e-mail importado é o registro com o {SAME_MAIL_QUESTION} não pôde ser aplicada: {}",
+            card.reason
+        );
+        card.mutation = IntranetMutation::ImportCapture {
+            capture: capture.clone(),
+        };
+        card.unresolved = false;
+    }
     let Some(capture) = question_of(card) else {
         return Ok(taken);
     };
+    let record = crate::renumber::creation_document(made, created);
     let mut files = Vec::new();
-    if let Some(record) = crate::renumber::creation_document(&creation.mutation, &creation.created)
-    {
-        for entry in queue {
-            if let IntranetMutation::AddAttachment {
-                owner_kind,
-                owner_id,
-                name,
-                description,
-                data_base64,
-            } = &entry.mutation
-            {
-                if owner_kind == "document"
-                    && *owner_id == record
-                    && description.starts_with(MAIL_FILE)
-                {
-                    files.push(MailFile {
-                        name: name.clone(),
-                        description: description.clone(),
-                        data_base64: data_base64.clone(),
-                    });
-                    taken.insert(entry.uid.clone());
-                }
-            }
+    for (uid, mutation) in later {
+        let IntranetMutation::AddAttachment {
+            owner_kind,
+            owner_id,
+            name,
+            description,
+            data_base64,
+        } = mutation
+        else {
+            continue;
+        };
+        if owner_kind != "document" || !description.starts_with(MAIL_FILE) {
+            continue;
+        }
+        let its = match &confirmed {
+            Some(wanted) => wanted.contains(&format!(
+                "{:x}",
+                Sha256::digest(STANDARD.decode(data_base64.trim())?)
+            )),
+            None => record == Some(*owner_id),
+        };
+        if its {
+            files.push(MailFile {
+                name: name.clone(),
+                description: description.clone(),
+                data_base64: data_base64.clone(),
+            });
+            taken.insert(uid.to_owned());
         }
     }
     card.mail = Some(asked(conn, capture, files)?);
@@ -1267,23 +1331,37 @@ fn file_description(attachment: &MailAttachment) -> String {
 
 impl Store {
     /// "É a mesma": the record of the key `record` (in the version captured at
-    /// `seen`) also answers to the keys of this message.
+    /// `seen`) also answers to the keys of this message. `files` are the
+    /// contents of the files the same choice adds. A client sends it only to a
+    /// main computer that takes it now: an older one could not read it, and
+    /// would hold the queue.
     pub(crate) fn confirm_same_mail(
         &mut self,
         capture: &Capture,
         record: &str,
         seen: &str,
+        files: &[String],
     ) -> Result<()> {
         if let Some(cfg) = self.client_config()? {
-            self.remote_mutate(
+            let before = self.send_only;
+            self.send_only |= cfg.mode == IntranetMode::Client;
+            let sent = self.remote_mutate(
                 &cfg,
                 IntranetMutation::ConfirmSameMail {
                     capture: capture.clone(),
                     record: record.to_owned(),
                     seen: seen.to_owned(),
+                    files: files.to_vec(),
                 },
-            )?;
-            return Ok(());
+            );
+            self.send_only = before;
+            return match sent {
+                Ok(_) => Ok(()),
+                Err(error) if error.is::<crate::intranet::WouldQueue>() => bail!(
+                    "Para confirmar, o computador principal precisa estar ao alcance e com o Ponte atualizado. O aviso continua guardado."
+                ),
+                Err(error) => Err(error),
+            };
         }
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
@@ -1352,12 +1430,17 @@ impl Store {
                 ensure!(now.seen == asked.seen, CANDIDATE_CHANGED);
             }
         }
+        let mut contents = Vec::new();
+        for file in &asked.files {
+            let data = STANDARD.decode(file.data_base64.trim())?;
+            contents.push(format!("{:x}", Sha256::digest(data)));
+        }
         let apply = |store: &mut Store| -> Result<()> {
             let record = if resolution == ConflictResolution::Merge {
                 match find_record(&store.conn, &capture)? {
                     Found::Same { document, .. } => document,
                     Found::Question(c) => {
-                        store.confirm_same_mail(&capture, &c.key, &c.seen)?;
+                        store.confirm_same_mail(&capture, &c.key, &c.seen, &contents)?;
                         keyed_record(&store.conn, &c.key)?
                             .context(CANDIDATE_GONE)?
                             .0
@@ -1366,7 +1449,7 @@ impl Store {
                 }
             } else {
                 let mut apart = capture.clone();
-                apart.metadata.insert(KEPT_APART.into(), "sim".into());
+                keep_apart(&mut apart);
                 // An envelope of the old rules has no request of its own:
                 // one that follows from the card.
                 if !apart.metadata.contains_key(MIME_DIGEST) {
@@ -1378,16 +1461,40 @@ impl Store {
                 }
                 store.import_capture(&apart)?.document_id
             };
-            // Each file the record never had, the Lixeira included.
+            // Each file the record never had, the Lixeira included. Those it
+            // has no room for stay in the card.
             let owner = Owner::Document(record);
+            let mut left = Vec::new();
             for file in &asked.files {
                 let data = STANDARD.decode(file.data_base64.trim())?;
                 let present = crate::attachments::hashes_including_trash(&store.conn, owner)?;
-                if !present.contains(&format!("{:x}", Sha256::digest(&data))) {
-                    store.add_attachment(owner, &file.name, &file.description, &data)?;
+                if file_digests(&data).iter().any(|d| present.contains(d)) {
+                    continue;
+                }
+                match store.add_attachment(owner, &file.name, &file.description, &data) {
+                    Err(error) if crate::attachments::is_owner_full(&error) => {
+                        left.push(file.clone())
+                    }
+                    added => {
+                        added?;
+                    }
                 }
             }
-            crate::intranet::retire_conflict(&store.conn, card.id)
+            if left.is_empty() {
+                return crate::intranet::retire_conflict(&store.conn, card.id);
+            }
+            let names: Vec<_> = left.iter().map(|f| f.name.as_str()).collect();
+            let mut kept = card.clone();
+            kept.reason = format!(
+                "{} Não couberam no registro e continuam neste aviso: {}. Abra espaço no registro e escolha “É a mesma” de novo.",
+                card.reason.split(" Não couberam").next().unwrap_or_default(),
+                names.join(", ")
+            );
+            kept.mail = Some(MailQuestion {
+                seen: asked.seen.clone(),
+                files: left,
+            });
+            crate::intranet::rewrite_conflict(&store.conn, &kept)
         };
         // On a client each step is a request to the main computer.
         if self.load_intranet_config()?.mode == IntranetMode::Client {
@@ -1411,8 +1518,21 @@ impl Store {
                 "{reason} Nada foi gravado; importe este e-mail no computador para escolher."
             ));
         }
+        let (kept, refused): (Vec<_>, Vec<_>) = parsed
+            .attachments
+            .iter()
+            .map(|a| (sanitize_name(&a.name), a))
+            .partition(|(name, a)| crate::attachments::validate_file(name, &a.data).is_ok());
+        let mut reason = reason.to_owned();
+        if !refused.is_empty() {
+            let names: Vec<_> = refused.iter().map(|(name, _)| name.as_str()).collect();
+            reason = format!(
+                "{reason} Não puderam ser guardados no aviso (tipo ou tamanho não aceito) e continuam só no e-mail original: {}.",
+                names.join(", ")
+            );
+        }
         let told = anyhow::anyhow!(
-            "{reason} O e-mail e os anexos ficaram guardados em Conflitos de edição, para você escolher."
+            "{reason} O e-mail e os demais anexos ficaram guardados em Conflitos de edição, para você escolher."
         );
         if self
             .list_sync_conflicts()?
@@ -1421,11 +1541,8 @@ impl Store {
         {
             return Ok(told);
         }
-        let files = parsed
-            .attachments
-            .iter()
-            .map(|a| (sanitize_name(&a.name), a))
-            .filter(|(name, a)| crate::attachments::validate_file(name, &a.data).is_ok())
+        let files = kept
+            .into_iter()
             .map(|(name, a)| MailFile {
                 name,
                 description: file_description(a),
@@ -1450,7 +1567,7 @@ impl Store {
         };
         let mut card = crate::intranet::build_sync_conflict(
             &entry,
-            reason,
+            &reason,
             None,
             crate::intranet::Named::Gone,
         );
@@ -1635,8 +1752,10 @@ impl Store {
         let mut added = 0usize;
         let mut skipped = Vec::new();
         for attachment in parsed.attachments.iter().filter(|_| may_attach) {
-            let sha256 = format!("{:x}", Sha256::digest(&attachment.data));
-            if present.contains(&sha256) {
+            if file_digests(&attachment.data)
+                .iter()
+                .any(|d| present.contains(d))
+            {
                 continue;
             }
             let description = file_description(attachment);

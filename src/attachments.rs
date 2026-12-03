@@ -997,6 +997,14 @@ pub(crate) fn contents_including_trash(
         .collect()
 }
 
+/// Whether a file was refused because the item has the most it may (said
+/// here or by the main computer).
+pub(crate) fn is_owner_full(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .contains(&format!("já tem {MAX_PER_OWNER} anexos"))
+}
+
 /// How the refusal of a content already attached to the item starts, here
 /// and as the main computer sends it back (the same words).
 pub(crate) const SAME_CONTENT: &str = "Este arquivo já está anexado como";

@@ -633,6 +633,7 @@ fn f5a_team_confirmation_is_never_queued() {
     assert!(t.client.list_offline_outbox().unwrap().is_empty());
     assert_eq!(question(&t.client).id, card.id);
     t.online();
+    t.client.sync_from_host(false).unwrap();
     t.client
         .resolve_sync_conflict(card.id, ConflictResolution::Merge)
         .unwrap();
