@@ -680,10 +680,13 @@ fn fake_host(db: PathBuf, token: String) -> Fake {
                 )
             } else {
                 let (status, mut answer) = crate::intranet::answer_rpc(&db, &token, &body);
-                if level_three.load(Ordering::SeqCst) {
-                    if let RpcResponse::UpToDate { level, .. } = &mut answer {
-                        *level = 3;
-                    }
+                // Sem `level_three`, as respostas são as de um principal de
+                // nível 2: `UpToDate` de nível 2 e o retrato do esquema 21.
+                let three = level_three.load(Ordering::SeqCst);
+                match &mut answer {
+                    RpcResponse::UpToDate { level, .. } => *level = if three { 3 } else { 2 },
+                    RpcResponse::Snapshot(snapshot) if !three => snapshot.schema_version = 21,
+                    _ => {}
                 }
                 (status, answer)
             };
@@ -752,6 +755,21 @@ fn notes_are_new(mutation: &IntranetMutation) -> bool {
 #[test]
 fn n3b_client_never_sends_new_variant_before_level_3_sync() {
     let mut p = pair();
+    // F5a: "É a mesma" é variante nova. O principal de nível 2 respondeu um
+    // retrato (o primeiro `Sync` do par): nada sai, e a escolha pede o
+    // principal atualizado.
+    let error = p
+        .client
+        .confirm_same_mail(
+            &crate::model::sample_capture(),
+            "chave-de-teste",
+            "2026-01-01T00:00:00Z",
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("com o Ponte atualizado"), "{error}");
+    assert_eq!(p.fake.mutates.load(Ordering::SeqCst), 0);
     hooks::NEW_VARIANT.with(|h| h.set(Some(notes_are_new)));
     p.client.save_note(p.document, "primeira").unwrap();
     assert_eq!(p.client.list_offline_outbox().unwrap().len(), 1);
