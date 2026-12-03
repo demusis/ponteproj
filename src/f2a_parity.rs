@@ -244,12 +244,20 @@ pub(crate) fn every_variant(store: &mut Store, tag: &str) {
     store.delete_document(gone).unwrap();
 }
 
+/// The variants the script makes: those of 0.51, whose published content it
+/// is compared with. The newer ones have tests of their own
+/// (`ConfirmSameMail`: `f5a_tests.rs`).
+pub(crate) fn scripted_variant_count() -> usize {
+    enum_variant_count() - 1
+}
+
 /// The name of each variant, by an exhaustive match: a variant added to
 /// the enum fails to compile here until it is named.
 pub(crate) fn variant_name(mutation: &IntranetMutation) -> &'static str {
     use IntranetMutation as M;
     match mutation {
         M::ImportCapture { .. } => "ImportCapture",
+        M::ConfirmSameMail { .. } => "ConfirmSameMail",
         M::ImportBundle { .. } => "ImportBundle",
         M::SaveNote { .. } => "SaveNote",
         M::SaveDraft { .. } => "SaveDraft",
@@ -760,6 +768,6 @@ fn f2a_08_the_script_makes_every_variant() {
         .iter()
         .map(|entry| variant_name(&entry.mutation))
         .collect();
-    assert_eq!(enum_variant_count(), 43);
-    assert_eq!(made.len(), enum_variant_count(), "{made:?}");
+    assert_eq!(scripted_variant_count(), 43);
+    assert_eq!(made.len(), scripted_variant_count(), "{made:?}");
 }

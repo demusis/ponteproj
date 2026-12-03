@@ -19,13 +19,17 @@
 //! that could not be attached the first time are attached on a re-import.
 use crate::{
     attachments::Owner,
+    intranet::{ConflictResolution, IntranetMode, IntranetMutation, OutboxEntry, SyncConflict},
     manual::ManualFields,
-    model::{ImportOutcome, ImportReceipt, MANUAL_PENDING, MAX_CAPTURE_TEXT_BYTES},
+    model::{Capture, ImportOutcome, ImportReceipt, MANUAL_PENDING, MAX_CAPTURE_TEXT_BYTES},
     storage::Store,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_EML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PARTS: usize = 200;
@@ -59,6 +63,8 @@ pub struct ParsedMail {
     pub attachments: Vec<MailAttachment>,
     /// What could not be read or was left out.
     pub notes: Vec<String>,
+    /// The digest of the whole message (see [`mime_digest`]).
+    pub mime_digest: String,
 }
 
 struct Part<'a> {
@@ -636,6 +642,8 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedMail> {
             .filter(|c| !c.is_control())
             .take(500)
             .collect(),
+        // Before anything is chosen or cut.
+        mime_digest: mime_digest(&root),
         ..Default::default()
     };
     if let Ok(date) = chrono::DateTime::parse_from_rfc2822(&parsed.date_raw) {
@@ -669,6 +677,66 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedMail> {
             .push("A mensagem não tem texto legível nem anexos.".into());
     }
     Ok(parsed)
+}
+
+/// The digest of what the message is: the headers that tell it apart (not
+/// those of the transport) and every leaf part with its type and its decoded
+/// bytes, each field with its length. The same for a `.eml` and the mailbox:
+/// the CR of the line ends of texts does not count.
+fn mime_digest(root: &Part<'_>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ponte-mail-mime:");
+    for name in ["From", "To", "Cc", "Date", "Subject", "Message-ID"] {
+        for (_, value) in root
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            frame(&mut hasher, name.as_bytes());
+            frame(&mut hasher, value.as_bytes());
+        }
+    }
+    digest_leaves(root, 0, &mut 0, &mut hasher);
+    format!("{:x}", hasher.finalize())
+}
+
+fn frame(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// The leaves of the tree, within the limits [`walk`] refuses beyond.
+fn digest_leaves(part: &Part<'_>, depth: usize, count: &mut usize, hasher: &mut Sha256) {
+    *count += 1;
+    if *count > MAX_PARTS || depth > MAX_DEPTH {
+        return;
+    }
+    let (mime, params) = parse_content_type(
+        header(&part.headers, "Content-Type").unwrap_or("text/plain; charset=us-ascii"),
+    );
+    if mime.starts_with("multipart/") {
+        let sections = params
+            .get("boundary")
+            .filter(|b| !b.is_empty())
+            .map(|b| multipart_sections(part.body, b))
+            .unwrap_or_default();
+        if !sections.is_empty() {
+            for section in sections {
+                digest_leaves(&split_part(section), depth + 1, count, hasher);
+            }
+            return;
+        }
+    }
+    let mut data = decode_body(part);
+    // What cannot be decoded still tells two messages apart.
+    if data.is_empty() {
+        data = part.body.to_vec();
+    }
+    if mime.starts_with("text/") {
+        data.retain(|byte| *byte != b'\r');
+    }
+    frame(hasher, mime.as_bytes());
+    frame(hasher, &data);
 }
 
 /// Header text as a single line without control characters.
@@ -784,11 +852,21 @@ fn request_id_for(parsed: &ParsedMail, bytes: &[u8]) -> String {
         hasher.update(bytes);
         return uuid_from_digest(hasher);
     }
-    request_id_for_message_id(&parsed.message_id)
+    request_id_for_mime(&parsed.message_id, &parsed.mime_digest)
 }
 
-/// The request id a message with this Message-ID gets, wherever it is
-/// imported from (a `.eml` file or the mailbox).
+/// The request of a message with a Message-ID and the digest of its MIME.
+fn request_id_for_mime(message_id: &str, mime_digest: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ponte-mail-v2:");
+    hasher.update(message_id.trim().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(mime_digest.as_bytes());
+    uuid_from_digest(hasher)
+}
+
+/// The request id a message with this Message-ID got up to 0.53, and the
+/// key every record also answers to while no other holds it.
 pub(crate) fn request_id_for_message_id(message_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ponte-mail:");
@@ -884,6 +962,504 @@ fn record_text(parsed: &ParsedMail) -> (String, Option<String>) {
         clipped,
         Some("O texto da mensagem foi cortado em 500 KiB.".to_owned()),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Request, source and record (F5a)
+
+/// The source of a record: the digest of the whole message.
+pub(crate) const MIME_DIGEST: &str = "mail_mime_digest";
+/// Kept as a record of its own, by choice: no old record is asked about.
+const KEPT_APART: &str = "mail_apart";
+/// What every question "Mesmo e-mail?" says, and how its card is known.
+pub(crate) const SAME_MAIL_QUESTION: &str =
+    "mesmo identificador de e-mail (Message-ID) e o mesmo texto";
+/// How the description of a file that came with a message starts.
+pub(crate) const MAIL_FILE: &str = "Anexo do e-mail (";
+const CANDIDATE_CHANGED: &str =
+    "O registro desta pergunta mudou desde que ela foi feita. Crie outro registro, ou descarte o aviso e importe o e-mail de novo.";
+const CANDIDATE_GONE: &str = "O registro desta pergunta não pode ser reconhecido no acervo (foi excluído, ou ainda não chegou aqui). Sincronize e tente de novo, ou escolha criar outro registro.";
+
+/// Whether a capture is the record of an e-mail message.
+fn is_mail(capture: &Capture) -> bool {
+    capture.is_manual()
+        && capture.metadata.get("manual_kind").map(String::as_str) == Some("email")
+        && ["mail_message_id", "mail_digest", MIME_DIGEST]
+            .iter()
+            .any(|key| capture.metadata.contains_key(*key))
+}
+
+fn normalized(request: &str) -> String {
+    uuid::Uuid::parse_str(request)
+        .map(|id| id.hyphenated().to_string())
+        .unwrap_or_else(|_| request.to_owned())
+}
+
+fn message_id(capture: &Capture) -> Option<&str> {
+    capture
+        .metadata
+        .get("mail_message_id")
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn v2_key(capture: &Capture) -> Option<String> {
+    Some(request_id_for_mime(
+        message_id(capture)?,
+        capture.metadata.get(MIME_DIGEST)?,
+    ))
+}
+
+/// The request keys of a message, the same wherever it is looked up: of its
+/// MIME digest, of its Message-ID alone and of a second content of it (the
+/// 0.53 keys). Without a Message-ID, its own request.
+pub(crate) fn request_keys(capture: &Capture) -> Vec<String> {
+    let Some(id) = message_id(capture) else {
+        return vec![normalized(&capture.request_id)];
+    };
+    let mut keys: Vec<String> = v2_key(capture).into_iter().collect();
+    keys.push(request_id_for_message_id(id));
+    if let Some(digest) = capture.metadata.get("mail_digest") {
+        keys.push(request_id_for_content(id, digest));
+    }
+    keys
+}
+
+/// Whether `request` is only an old key the version `made` also answers to:
+/// it never proves that two copies hold the same record.
+pub(crate) fn is_request_alias(request: &str, made: &Capture) -> bool {
+    let request = normalized(request);
+    is_mail(made)
+        && made.metadata.contains_key(MIME_DIGEST)
+        && request != normalized(&made.request_id)
+        && request_keys(made).contains(&request)
+}
+
+/// The old rule (digest of shown text and files, or the text): enough to ask,
+/// never to join.
+fn old_rule_agrees(a: &Capture, b: &Capture) -> bool {
+    match (a.metadata.get("mail_digest"), b.metadata.get("mail_digest")) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.text.trim() == b.text.trim(),
+    }
+}
+
+/// The record a request key leads to, with the version it made.
+fn keyed_record(conn: &Connection, key: &str) -> Result<Option<(i64, i64, Capture)>> {
+    let row: Option<(i64, i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT r.document_id,r.capture_id,c.payload FROM requests r JOIN captures c ON c.id=r.capture_id WHERE r.request_id=?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(document, capture, blob)| {
+        let stored = serde_json::from_slice(&crate::protection::unseal(&blob)?)?;
+        Ok((document, capture, stored))
+    })
+    .transpose()
+}
+
+/// A record that may be the message, without proof.
+pub(crate) struct Candidate {
+    pub capture: i64,
+    /// The request key it was found by.
+    key: String,
+    /// The moment its version was captured: it names that import on every
+    /// computer.
+    seen: String,
+    /// The question, as the person reads it.
+    pub reason: String,
+}
+
+pub(crate) enum Found {
+    /// No record is this message: it is a record of its own.
+    Nothing,
+    /// Proved: the record there prevails.
+    Same { document: i64, capture: i64 },
+    /// Only the old rule says so: the person decides.
+    Question(Candidate),
+}
+
+/// Looks `capture` up by all its keys. Two MIME digests decide by themselves;
+/// without them on both sides there is no proof, only a question.
+pub(crate) fn find_record(conn: &Connection, capture: &Capture) -> Result<Found> {
+    if !is_mail(capture) {
+        return Ok(Found::Nothing);
+    }
+    let own = normalized(&capture.request_id);
+    let apart = capture.metadata.contains_key(KEPT_APART);
+    let v2 = v2_key(capture);
+    let others = if apart {
+        v2.clone().into_iter().collect()
+    } else {
+        request_keys(capture)
+    };
+    let mut keys = vec![own.clone()];
+    keys.extend(others.into_iter().filter(|key| *key != own));
+    let mut question = None;
+    for key in keys {
+        let Some((document, version, stored)) = keyed_record(conn, &key)? else {
+            continue;
+        };
+        if !is_mail(&stored) {
+            continue;
+        }
+        let proven = match (
+            capture.metadata.get(MIME_DIGEST),
+            stored.metadata.get(MIME_DIGEST),
+        ) {
+            (Some(a), Some(b)) if a == b => true,
+            (Some(_), Some(_)) => continue,
+            // A key of this very digest on a record without one: the person
+            // confirmed it.
+            (Some(_), None) if v2.as_ref() == Some(&key) => true,
+            // No Message-ID: the request is the digest of the bytes.
+            _ if message_id(capture).is_none() && message_id(&stored).is_none() && key == own => {
+                true
+            }
+            // Kept apart under a request of its own: only that very creation.
+            _ if apart => {
+                if key != own
+                    || !stored.metadata.contains_key(KEPT_APART)
+                    || !old_rule_agrees(capture, &stored)
+                {
+                    continue;
+                }
+                true
+            }
+            _ => false,
+        };
+        if proven {
+            return Ok(Found::Same {
+                document,
+                capture: version,
+            });
+        }
+        if question.is_none() && old_rule_agrees(capture, &stored) {
+            let number = Store::live_document_number(conn, document)?
+                .unwrap_or_else(|| stored.document_number.clone());
+            let older = if stored.metadata.contains_key(MIME_DIGEST) {
+                ". Esta importação foi feita por uma versão anterior do Ponte"
+            } else {
+                ", importado por uma versão anterior do Ponte"
+            };
+            question = Some(Candidate {
+                capture: version,
+                key,
+                seen: stored.captured_at.clone(),
+                reason: format!(
+                    "Já existe no acervo o registro {number}, com o {SAME_MAIL_QUESTION}{older}. Não dá para confirmar que é a mesma mensagem."
+                ),
+            });
+        }
+    }
+    Ok(question.map_or(Found::Nothing, Found::Question))
+}
+
+/// A record created with a MIME digest also answers to the old keys nobody
+/// holds, written in the transaction of every replay of its creation.
+pub(crate) fn register_aliases(
+    conn: &Connection,
+    capture: &Capture,
+    document: i64,
+    version: i64,
+) -> Result<()> {
+    if is_mail(capture) && capture.metadata.contains_key(MIME_DIGEST) {
+        add_keys(conn, request_keys(capture), document, version)?;
+    }
+    Ok(())
+}
+
+fn add_keys(conn: &Connection, keys: Vec<String>, document: i64, version: i64) -> Result<usize> {
+    let mut added = 0;
+    for key in keys {
+        added += conn.execute(
+            "INSERT OR IGNORE INTO requests(request_id,document_id,capture_id) VALUES(?1,?2,?3)",
+            params![key, document, version],
+        )?;
+    }
+    Ok(added)
+}
+
+/// A file of a message, kept in the card of its question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MailFile {
+    pub name: String,
+    pub description: String,
+    pub data_base64: String,
+}
+
+/// What the card "Mesmo e-mail?" keeps besides the envelope.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MailQuestion {
+    /// The candidate asked about (see [`Candidate::seen`]); empty when this
+    /// library did not know it.
+    #[serde(default)]
+    pub seen: String,
+    #[serde(default)]
+    pub files: Vec<MailFile>,
+}
+
+/// The envelope of a card that asks whether it is the same e-mail.
+pub(crate) fn question_of(card: &SyncConflict) -> Option<&Capture> {
+    match &card.mutation {
+        IntranetMutation::ImportCapture { capture } if card.reason.contains(SAME_MAIL_QUESTION) => {
+            Some(capture)
+        }
+        _ => None,
+    }
+}
+
+/// A queued creation became a question: the files queued after it go into
+/// its card. Answers the uids of those changes, then done with.
+pub(crate) fn gather_files(
+    conn: &Connection,
+    card: &mut SyncConflict,
+    creation: &OutboxEntry,
+    queue: &[OutboxEntry],
+) -> Result<BTreeSet<String>> {
+    let mut taken = BTreeSet::new();
+    let Some(capture) = question_of(card) else {
+        return Ok(taken);
+    };
+    let mut files = Vec::new();
+    if let Some(record) = crate::renumber::creation_document(&creation.mutation, &creation.created)
+    {
+        for entry in queue {
+            if let IntranetMutation::AddAttachment {
+                owner_kind,
+                owner_id,
+                name,
+                description,
+                data_base64,
+            } = &entry.mutation
+            {
+                if owner_kind == "document"
+                    && *owner_id == record
+                    && description.starts_with(MAIL_FILE)
+                {
+                    files.push(MailFile {
+                        name: name.clone(),
+                        description: description.clone(),
+                        data_base64: data_base64.clone(),
+                    });
+                    taken.insert(entry.uid.clone());
+                }
+            }
+        }
+    }
+    card.mail = Some(asked(conn, capture, files)?);
+    Ok(taken)
+}
+
+fn asked(conn: &Connection, capture: &Capture, files: Vec<MailFile>) -> Result<MailQuestion> {
+    let seen = match find_record(conn, capture)? {
+        Found::Question(candidate) => candidate.seen,
+        _ => String::new(),
+    };
+    Ok(MailQuestion { seen, files })
+}
+
+fn file_description(attachment: &MailAttachment) -> String {
+    clip_bytes(&format!("{MAIL_FILE}{})", attachment.mime), 200)
+}
+
+impl Store {
+    /// "É a mesma": the record of the key `record` (in the version captured at
+    /// `seen`) also answers to the keys of this message.
+    pub(crate) fn confirm_same_mail(
+        &mut self,
+        capture: &Capture,
+        record: &str,
+        seen: &str,
+    ) -> Result<()> {
+        if let Some(cfg) = self.client_config()? {
+            self.remote_mutate(
+                &cfg,
+                IntranetMutation::ConfirmSameMail {
+                    capture: capture.clone(),
+                    record: record.to_owned(),
+                    seen: seen.to_owned(),
+                },
+            )?;
+            return Ok(());
+        }
+        let actor = self.active_actor();
+        let tx = crate::storage::write_tx(&self.conn)?;
+        let (document, version, stored) =
+            keyed_record(&tx, &normalized(record))?.context(CANDIDATE_GONE)?;
+        // Two digests that differ are never the same message.
+        let differ = matches!(
+            (stored.metadata.get(MIME_DIGEST), capture.metadata.get(MIME_DIGEST)),
+            (Some(a), Some(b)) if a != b
+        );
+        ensure!(
+            is_mail(&stored)
+                && stored.captured_at == seen
+                && old_rule_agrees(capture, &stored)
+                && !differ,
+            CANDIDATE_GONE
+        );
+        crate::trash::require_active_capture(&tx, version)?;
+        let mut keys = vec![normalized(&capture.request_id)];
+        keys.extend(request_keys(capture));
+        let added = add_keys(&tx, keys, document, version)?;
+        // The proof of the confirmation is its own key: never on another.
+        if let Some(v2) = v2_key(capture) {
+            ensure!(
+                keyed_record(&tx, &v2)?.is_some_and(|(holder, ..)| holder == document),
+                CANDIDATE_GONE
+            );
+        }
+        if added > 0 {
+            crate::intranet::record_mutation(
+                &tx,
+                &actor,
+                "document",
+                document,
+                None,
+                "import_capture",
+                Some(document),
+                &format!(
+                    "Confirmou que um e-mail importado é o registro {}",
+                    stored.document_number
+                ),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The choice on a card "Mesmo e-mail?": the same (`Merge`), another
+    /// record (`KeepLocal`) or discard (`KeepHost`). Repeating it after an
+    /// interruption changes nothing more.
+    pub(crate) fn resolve_mail_question(
+        &mut self,
+        card: &SyncConflict,
+        resolution: ConflictResolution,
+    ) -> Result<()> {
+        let capture = question_of(card)
+            .context("Este aviso não é de um e-mail.")?
+            .clone();
+        if resolution == ConflictResolution::KeepHost {
+            return crate::intranet::retire_conflict(&self.conn, card.id);
+        }
+        let asked = card.mail.clone().unwrap_or_default();
+        // Never another record than the one asked about.
+        if resolution == ConflictResolution::Merge && !asked.seen.is_empty() {
+            if let Found::Question(now) = find_record(&self.conn, &capture)? {
+                ensure!(now.seen == asked.seen, CANDIDATE_CHANGED);
+            }
+        }
+        let apply = |store: &mut Store| -> Result<()> {
+            let record = if resolution == ConflictResolution::Merge {
+                match find_record(&store.conn, &capture)? {
+                    Found::Same { document, .. } => document,
+                    Found::Question(c) => {
+                        store.confirm_same_mail(&capture, &c.key, &c.seen)?;
+                        keyed_record(&store.conn, &c.key)?
+                            .context(CANDIDATE_GONE)?
+                            .0
+                    }
+                    Found::Nothing => bail!(CANDIDATE_GONE),
+                }
+            } else {
+                let mut apart = capture.clone();
+                apart.metadata.insert(KEPT_APART.into(), "sim".into());
+                // An envelope of the old rules has no request of its own:
+                // one that follows from the card.
+                if !apart.metadata.contains_key(MIME_DIGEST) {
+                    let mut hasher = Sha256::new();
+                    hasher.update(b"ponte-mail-apart:");
+                    hasher.update(capture.request_id.as_bytes());
+                    hasher.update(card.mutation_uid.as_bytes());
+                    apart.request_id = uuid_from_digest(hasher);
+                }
+                store.import_capture(&apart)?.document_id
+            };
+            // Each file the record never had, the Lixeira included.
+            let owner = Owner::Document(record);
+            for file in &asked.files {
+                let data = STANDARD.decode(file.data_base64.trim())?;
+                let present = crate::attachments::hashes_including_trash(&store.conn, owner)?;
+                if !present.contains(&format!("{:x}", Sha256::digest(&data))) {
+                    store.add_attachment(owner, &file.name, &file.description, &data)?;
+                }
+            }
+            crate::intranet::retire_conflict(&store.conn, card.id)
+        };
+        // On a client each step is a request to the main computer.
+        if self.load_intranet_config()?.mode == IntranetMode::Client {
+            apply(self)
+        } else {
+            self.in_one_transaction(apply)
+        }
+    }
+
+    /// Keeps the question of a message in a card, with its files; once while
+    /// it waits. Answers what the person who imported is told.
+    fn keep_mail_question(
+        &mut self,
+        capture: &Capture,
+        reason: &str,
+        parsed: &ParsedMail,
+    ) -> Result<anyhow::Error> {
+        if self.folder_role == crate::formatfloor::FolderRole::Phone {
+            // The phone shows no cards: the message stays in the mailbox.
+            return Ok(anyhow::anyhow!(
+                "{reason} Nada foi gravado; importe este e-mail no computador para escolher."
+            ));
+        }
+        let told = anyhow::anyhow!(
+            "{reason} O e-mail e os anexos ficaram guardados em Conflitos de edição, para você escolher."
+        );
+        if self
+            .list_sync_conflicts()?
+            .iter()
+            .any(|card| question_of(card).is_some_and(|c| c.request_id == capture.request_id))
+        {
+            return Ok(told);
+        }
+        let files = parsed
+            .attachments
+            .iter()
+            .map(|a| (sanitize_name(&a.name), a))
+            .filter(|(name, a)| crate::attachments::validate_file(name, &a.data).is_ok())
+            .map(|(name, a)| MailFile {
+                name,
+                description: file_description(a),
+                data_base64: STANDARD.encode(&a.data),
+            })
+            .collect();
+        let entry = OutboxEntry {
+            id: 0,
+            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            actor: self.active_actor(),
+            label: "E-mail importado".into(),
+            mutation: IntranetMutation::ImportCapture {
+                capture: capture.clone(),
+            },
+            base: None,
+            uid: uuid::Uuid::new_v4().simple().to_string(),
+            created: Vec::new(),
+            attempted: false,
+            idents: Vec::new(),
+            refs: None,
+            leaves: None,
+        };
+        let mut card = crate::intranet::build_sync_conflict(
+            &entry,
+            reason,
+            None,
+            crate::intranet::Named::Gone,
+        );
+        card.local_summary = format!("E-mail: {}", capture.title);
+        card.host_summary = String::new();
+        card.mail = Some(asked(&self.conn, capture, files)?);
+        self.in_one_transaction(|store| crate::intranet::insert_conflict(&store.conn, &card))?;
+        Ok(told)
+    }
 }
 
 /// How a message reached the Ponte (kept in the record, read by people and
@@ -998,53 +1574,52 @@ impl Store {
                 );
             }
         }
-        extra.insert("mail_digest".to_owned(), digest.clone());
+        extra.insert("mail_digest".to_owned(), digest);
+        extra.insert(MIME_DIGEST.to_owned(), parsed.mime_digest.clone());
         let actor = self.active_actor();
         let capture = fields.capture_with(
             MANUAL_PENDING,
             &actor,
             request_id_for(&parsed, bytes),
-            extra.clone(),
+            extra,
         );
-        let mut receipt = self.import_capture(&capture)?;
+        // A question this library can already ask goes to no one else.
+        if let Found::Question(candidate) = find_record(&self.conn, &capture)? {
+            if crate::trash::require_active_capture(&self.conn, candidate.capture).is_ok() {
+                return Err(self.keep_mail_question(&capture, &candidate.reason, &parsed)?);
+            }
+        }
+        let receipt = match self.import_capture(&capture) {
+            Ok(receipt) => receipt,
+            // One only the main computer can ask.
+            Err(error) if error.to_string().contains(SAME_MAIL_QUESTION) => {
+                return Err(self.keep_mail_question(&capture, &error.to_string(), &parsed)?);
+            }
+            Err(error) => return Err(error),
+        };
         let mut notes = parsed.notes.clone();
         if let Some(note) = clipped {
             notes.push(note);
         }
-        // Same Message-ID: the stored record answers whether it is the same
-        // message. Only then may this import complete its attachments.
-        let mut separate_record = false;
-        let mut may_attach = true;
-        if receipt.effective_outcome() != ImportOutcome::Imported {
-            match self.load_document(receipt.document_id) {
-                Ok(detail) => {
-                    let same = match detail.capture.metadata.get("mail_digest") {
-                        Some(stored) => *stored == digest,
-                        // Imported before the digest existed: the text,
-                        // which lists the attachments by name, decides.
-                        None => detail.capture.text.trim() == text.trim(),
-                    };
-                    if !same {
-                        let capture = fields.capture_with(
-                            MANUAL_PENDING,
-                            &actor,
-                            request_id_for_content(&parsed.message_id, &digest),
-                            extra,
-                        );
-                        receipt = self.import_capture(&capture)?;
-                        separate_record = true;
-                        notes.push(
-                            "Já havia no acervo outro e-mail com o mesmo identificador (Message-ID) e conteúdo diferente; este foi guardado como registro separado. Confira a origem.".to_owned(),
-                        );
-                    }
-                }
-                Err(_) => {
-                    may_attach = false;
-                    notes.push(
-                        "O registro já existente não pôde ser conferido neste computador; os anexos não foram acrescentados.".to_owned(),
-                    );
-                }
-            }
+        // Another record holds the Message-ID: this message is one of its
+        // own.
+        let separate_record = !parsed.message_id.is_empty()
+            && keyed_record(&self.conn, &request_id_for_message_id(&parsed.message_id))?
+                .is_some_and(|(holder, ..)| holder != receipt.document_id);
+        if separate_record {
+            notes.push(
+                "Já havia no acervo outro e-mail com o mesmo identificador (Message-ID) e conteúdo diferente; este foi guardado como registro separado. Confira a origem.".to_owned(),
+            );
+        }
+        // Only a record this import made, or one proved to be this message,
+        // may take its files.
+        let may_attach = receipt.effective_outcome() == ImportOutcome::Imported
+            || keyed_record(&self.conn, &normalized(&capture.request_id))?
+                .is_some_and(|(holder, ..)| holder == receipt.document_id);
+        if !may_attach {
+            notes.push(
+                "O registro já existente não pôde ser conferido neste computador; os anexos não foram acrescentados.".to_owned(),
+            );
         }
         let already_imported = receipt.effective_outcome() != ImportOutcome::Imported;
         // Files already there (by content) are skipped quietly, so a second
@@ -1064,7 +1639,7 @@ impl Store {
             if present.contains(&sha256) {
                 continue;
             }
-            let description = clip_bytes(&format!("Anexo do e-mail ({})", attachment.mime), 200);
+            let description = file_description(attachment);
             match self.add_attachment(
                 Owner::Document(receipt.document_id),
                 &sanitize_name(&attachment.name),

@@ -1310,7 +1310,7 @@ fn f2a_behaviour_unchanged() {
     assert_invariants(&replica, "réplica");
     assert_eq!(
         variants.len(),
-        crate::f2a_parity::enum_variant_count(),
+        crate::f2a_parity::scripted_variant_count(),
         "variantes reaplicadas: {variants:?}"
     );
     assert_eq!(variants.len(), 43);

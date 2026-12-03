@@ -223,6 +223,7 @@ fn late_card(
         resolved_at: String::new(),
         refs: None,
         proofs_required: true,
+        mail: None,
     };
     crate::intranet::insert_conflict(&store.conn, &conflict)
         .unwrap()

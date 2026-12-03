@@ -1701,6 +1701,7 @@ pub fn conflicts_scenario(store: &mut Store) -> Result<()> {
                 resolved_at: String::new(),
                 refs: None,
                 proofs_required: true,
+                mail: None,
             }
         };
     let folder = r"[da pasta C:\Exemplo\Pasta\ponte-sync.ponte] ";

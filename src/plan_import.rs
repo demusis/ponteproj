@@ -46,6 +46,14 @@ use std::path::Path;
 pub const MAX_TASKS: usize = 100;
 pub(crate) const PRIORITIES: [&str; 4] = ["baixa", "normal", "alta", "urgente"];
 
+/// An old key of an e-mail record (F5a) is not a request that created it: it
+/// names no record elsewhere.
+fn is_alias_row(request: &str, version: &[u8]) -> Result<bool> {
+    let made: Capture = serde_json::from_slice(&crate::protection::unseal(version)?)
+        .context("O conteúdo do documento está danificado ou em formato incompatível.")?;
+    Ok(crate::mail::is_request_alias(request, &made))
+}
+
 // ---------------------------------------------------------------------------
 // The file
 // ---------------------------------------------------------------------------
@@ -1844,16 +1852,15 @@ impl Store {
     /// when it has none, its identity hash (for an official document the
     /// number itself, which does not change).
     fn identity_of_document(&self, id: i64) -> Result<String> {
-        let request: Option<String> = self
+        let requests = self
             .conn
-            .query_row(
-                "SELECT request_id FROM requests WHERE document_id=?1 ORDER BY request_id LIMIT 1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(request) = request {
-            return Ok(format!("request:{request}"));
+            .prepare("SELECT r.request_id,c.payload FROM requests r JOIN captures c ON c.id=r.capture_id WHERE r.document_id=?1 ORDER BY r.request_id")?
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (request, blob) in requests {
+            if !is_alias_row(&request, &blob)? {
+                return Ok(format!("request:{request}"));
+            }
         }
         let hash: Vec<u8> = self.conn.query_row(
             "SELECT identity_hash FROM documents WHERE id=?1",

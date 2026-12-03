@@ -736,6 +736,13 @@ pub enum IntranetMutation {
     ImportCapture {
         capture: Capture,
     },
+    /// "É a mesma" of the question "Mesmo e-mail?" (F5a). An older Ponte does
+    /// not read this change, so nothing acts there.
+    ConfirmSameMail {
+        capture: Capture,
+        record: String,
+        seen: String,
+    },
     ImportBundle {
         capture: Capture,
         files: Vec<FileInput>,
@@ -1192,6 +1199,10 @@ pub struct SyncConflict {
     /// (0.54 on); `false` on cards of earlier versions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proofs_required: bool,
+    /// The card "Mesmo e-mail?": the candidate asked about and the files of
+    /// the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<crate::mail::MailQuestion>,
 }
 
 /// How many resolved cards are remembered, and for how long.
@@ -1237,6 +1248,7 @@ pub(crate) fn retire_conflict(conn: &Connection, id: i64) -> Result<()> {
     match card {
         Some(mut card) if !card.mutation_uid.is_empty() => {
             card.resolved_at = now_iso();
+            card.mail = None;
             if let IntranetMutation::AddAttachment { data_base64, .. } = &mut card.mutation {
                 data_base64.clear();
             }
@@ -4319,6 +4331,31 @@ impl Store {
         self.execute_prepared(actor, mutation, target, None, false)
     }
 
+    /// The file of an e-mail that a record joined in this exchange already
+    /// has, one in the Lixeira too.
+    pub(crate) fn file_of_joined_mail(&self, mutation: &IntranetMutation) -> Result<Option<i64>> {
+        let IntranetMutation::AddAttachment {
+            owner_kind,
+            owner_id,
+            description,
+            data_base64,
+            ..
+        } = mutation
+        else {
+            return Ok(None);
+        };
+        if owner_kind != "document"
+            || !description.starts_with(crate::mail::MAIL_FILE)
+            || !crate::idents::joined_record(&self.conn, *owner_id)?
+        {
+            return Ok(None);
+        }
+        let sha256 = format!("{:x}", Sha256::digest(STANDARD.decode(data_base64.trim())?));
+        let owner = crate::attachments::Owner::Document(*owner_id);
+        let all = crate::attachments::contents_including_trash(&self.conn, owner)?;
+        Ok(all.into_iter().find(|a| a.1 == sha256).map(|a| a.0))
+    }
+
     /// An attachment already present on the record joined in this exchange.
     pub(crate) fn matching_replayed_attachment(
         &self,
@@ -4378,6 +4415,13 @@ impl Store {
             IntranetMutation::ImportCapture { capture } => self
                 .import_capture_to(&capture, target)
                 .map(MutationReply::Receipt),
+            IntranetMutation::ConfirmSameMail {
+                capture,
+                record,
+                seen,
+            } => self
+                .confirm_same_mail(&capture, &record, &seen)
+                .map(|()| MutationReply::Unit),
             IntranetMutation::ImportBundle { capture, files } => match prepared {
                 Some(Prepared::Bundle(bundle)) => {
                     self.import_capture_with_files(&bundle.capture, &bundle.files, target)
@@ -5048,7 +5092,15 @@ impl Store {
             // carded too, never applied over another device's version.
             let mut carded: BTreeMap<String, bool> = BTreeMap::new();
             let mapped = crate::idents::is_mapped(&self.conn)?;
+            // Files of messages that went into their question.
+            let mut gathered = std::collections::BTreeSet::new();
             for mut entry in outbox {
+                if gathered.contains(&entry.uid) {
+                    let learned = ids.learn(&entry.created, None);
+                    self.finish_outbox_entry(entry.id, &entry.uid, &learned, None)?;
+                    pushed_offline = true;
+                    continue;
+                }
                 let item = mutation_target_key(&entry.mutation);
                 let carded_now = |carded: &mut BTreeMap<String, bool>, conflict: &SyncConflict| {
                     if let Some(item) = &item {
@@ -5364,6 +5416,12 @@ impl Store {
                         );
                         conflict.identity = identity;
                         carded_now(&mut carded, &conflict);
+                        gathered.extend(crate::mail::gather_files(
+                            &self.conn,
+                            &mut conflict,
+                            &entry,
+                            &self.list_offline_outbox()?,
+                        )?);
                         self.finish_outbox_entry(entry.id, &entry.uid, &learned, Some(&conflict))?;
                         pushed_offline = true;
                     }
@@ -7128,8 +7186,16 @@ impl Store {
             let own_copy = own_frame
                 && cfg.folder_lineage == lineage
                 && best.header.revision == cfg.synced_revision;
+            // Files of messages that went into their question.
+            let mut gathered = std::collections::BTreeSet::new();
             for entry in &outbox {
                 processed_outbox.push((entry.id, entry.uid.clone()));
+                if gathered.contains(&entry.uid) {
+                    ids.learn(&entry.created, None);
+                    cards_here.kept_in_card(&entry.mutation, &entry.created);
+                    applied.insert(entry.uid.clone());
+                    continue;
+                }
                 if applied.contains(&entry.uid) {
                     // Already in the copy (an exchange that could not finish
                     // here): what it created there is in the journal.
@@ -7390,6 +7456,12 @@ impl Store {
                         let mut conflict = card_of(entry, &sent, &error, base_snapshot, named);
                         conflict.unresolved = unresolved;
                         conflict.identity = identity;
+                        gathered.extend(crate::mail::gather_files(
+                            &store.conn,
+                            &mut conflict,
+                            entry,
+                            &outbox,
+                        )?);
                         conflicts.push(conflict);
                         applied.insert(entry.uid.clone());
                         report.conflicts += 1;
@@ -9873,6 +9945,11 @@ impl Store {
             }
         }
 
+        // "Mesmo e-mail?" names its record by request keys, never by number.
+        if crate::mail::question_of(&conflict).is_some() {
+            return self.resolve_mail_question(&conflict, resolution);
+        }
+
         // Its numbers mean nothing in the team's library: only redone.
         if conflict.unresolved && resolution != ConflictResolution::KeepHost {
             bail!("{}", crate::idmap::UNRESOLVED);
@@ -11563,7 +11640,9 @@ impl Store {
             }
         };
         match mutation {
-            M::ImportCapture { .. } | M::ImportBundle { .. } => s.title = mutation_label(mutation),
+            M::ImportCapture { .. } | M::ImportBundle { .. } | M::ConfirmSameMail { .. } => {
+                s.title = mutation_label(mutation)
+            }
             M::SaveNote { document_id, .. } => {
                 s.title = "Nota do documento".into();
                 s.noun = "desta nota";
@@ -11934,6 +12013,24 @@ impl Store {
                 block: None,
                 equal: false,
                 waiting_sync: true,
+                unchecked: false,
+                reapply_unsafe: false,
+            };
+        }
+        // "Mesmo e-mail?": nothing to compare, block or find equal.
+        if let Some(mail) = crate::mail::question_of(conflict) {
+            return ConflictInfo {
+                id: conflict.id,
+                title: format!("Mesmo e-mail? {}", mail.title),
+                group_key: None,
+                item_key: None,
+                created_at: conflict.created_at.clone(),
+                document_line: String::new(),
+                noun: "deste e-mail",
+                origin,
+                block: None,
+                equal: false,
+                waiting_sync: false,
                 unchecked: false,
                 reapply_unsafe: false,
             };
@@ -12636,6 +12733,7 @@ fn mutation_label(mutation: &IntranetMutation) -> String {
         IntranetMutation::ImportCapture { capture } => {
             format!("Importação de {}", capture.document_number)
         }
+        IntranetMutation::ConfirmSameMail { .. } => "Confirmação de e-mail repetido".to_owned(),
         IntranetMutation::ImportBundle { capture, files } => format!(
             "Importação de {} com {}",
             capture.document_number,
@@ -13518,6 +13616,7 @@ pub(crate) fn build_sync_conflict(
         resolved_at: String::new(),
         refs: entry.refs.clone(),
         proofs_required: true,
+        mail: None,
     }
 }
 
@@ -16757,6 +16856,8 @@ enum CardKind {
     Blocked,
     Equal,
     Unresolved,
+    /// "Mesmo e-mail?"
+    Mail,
 }
 
 #[cfg(feature = "desktop")]
@@ -16841,6 +16942,12 @@ impl IntranetPanel {
                     self.error = false;
                     self.message = if quiet {
                         "Aviso encerrado. Nada mudou no acervo.".to_owned()
+                    } else if crate::mail::question_of(&view.conflict).is_some() {
+                        if resolution == ConflictResolution::KeepHost {
+                            "E-mail descartado. Nada mudou no acervo.".to_owned()
+                        } else {
+                            "Escolha aplicada ao e-mail.".to_owned()
+                        }
                     } else {
                         ConflictWords::new(mode, view.info.origin)
                             .done(resolution)
@@ -17026,7 +17133,9 @@ impl IntranetPanel {
             soft_note(ui, Tone::Warn, icon::WARNING, &waiting_sync_note(mode));
             return;
         }
-        let kind = if conflict.unresolved || info.reapply_unsafe {
+        let kind = if crate::mail::question_of(conflict).is_some() {
+            CardKind::Mail
+        } else if conflict.unresolved || info.reapply_unsafe {
             CardKind::Unresolved
         } else if info.block.is_some() {
             CardKind::Blocked
@@ -17094,7 +17203,7 @@ impl IntranetPanel {
             );
             ui.add_space(theme::S2);
         }
-        let quiet = kind != CardKind::Ordinary;
+        let quiet = !matches!(kind, CardKind::Ordinary | CardKind::Mail);
         // A choice made when the card was in another state is dropped.
         let mut pending_here = self.pending_resolution.filter(|(id, _)| *id == conflict.id);
         if pending_here.is_some() && self.pending_card != Some(kind) {
@@ -17118,6 +17227,7 @@ impl IntranetPanel {
                             .to_owned()
                     }
                     CardKind::Ordinary => words.confirmation(resolution, one_side, both_sides),
+                    CardKind::Mail => mail_confirmation(resolution).to_owned(),
                 };
                 soft_note(ui, Tone::Warn, icon::WARNING, &description);
                 ui.add_space(theme::S1);
@@ -17225,6 +17335,36 @@ impl IntranetPanel {
                     choose(self, ConflictResolution::KeepHost);
                 }
             }
+            None if kind == CardKind::Mail => {
+                ui.add(egui::Label::new(&conflict.reason).wrap());
+                if crate::mail::question_of(conflict).is_some() {
+                    let files = conflict.mail.iter().flat_map(|m| &m.files);
+                    let names = files.map(|f| f.name.as_str()).collect::<Vec<_>>();
+                    widgets::small_muted(
+                        ui,
+                        if names.is_empty() {
+                            "Sem anexos guardados neste aviso.".to_owned()
+                        } else {
+                            format!("Anexos guardados: {}", names.join(", "))
+                        },
+                    );
+                }
+                ui.add_space(theme::S1);
+                ui.horizontal_wrapped(|ui| {
+                    for (label, resolution) in [
+                        (
+                            "É a mesma: completar os anexos que faltam",
+                            ConflictResolution::Merge,
+                        ),
+                        ("Criar outro registro", ConflictResolution::KeepLocal),
+                        ("Descartar", ConflictResolution::KeepHost),
+                    ] {
+                        if ui.add(widgets::secondary(label)).clicked() {
+                            choose(self, resolution);
+                        }
+                    }
+                });
+            }
             None => {
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -17251,6 +17391,16 @@ impl IntranetPanel {
                 });
             }
         }
+    }
+}
+
+/// What a choice on the card "Mesmo e-mail?" does, before it is confirmed.
+#[cfg(feature = "desktop")]
+fn mail_confirmation(resolution: ConflictResolution) -> &'static str {
+    match resolution {
+        ConflictResolution::Merge => "É a mesma mensagem: o registro que está no acervo prevalece e só os anexos que ele nunca teve são acrescentados (um que esteja na Lixeira não volta).",
+        ConflictResolution::KeepLocal => "Guardar este e-mail como um registro separado, com os anexos dele.",
+        ConflictResolution::KeepHost => "Descartar este e-mail e os anexos guardados no aviso. Nada muda no acervo.",
     }
 }
 
@@ -18921,6 +19071,7 @@ mod tests {
             resolved_at: String::new(),
             refs: None,
             proofs_required: true,
+            mail: None,
         };
         let diffs = store.conflict_differences(&conflict);
         let by_label = |label: &str| {
@@ -19757,6 +19908,7 @@ mod conflict_card_tests {
             resolved_at: String::new(),
             refs: None,
             proofs_required: true,
+            mail: None,
         }
     }
 
@@ -20762,6 +20914,7 @@ mod resources_sync_tests {
             resolved_at: String::new(),
             refs: None,
             proofs_required: true,
+            mail: None,
         };
         let save_use = |item: &ResourceUse| {
             conflict(IntranetMutation::SaveResourceUse {
@@ -21938,6 +22091,7 @@ mod resources_sync_tests {
             resolved_at: String::new(),
             refs: None,
             proofs_required: true,
+            mail: None,
         };
         // Same thing but for the kind: equal, with nothing to compare.
         let mut other_kind = held.clone();

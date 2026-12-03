@@ -366,7 +366,8 @@ pub fn visit_mutation(
     use IdKind as K;
     use IntranetMutation as M;
     match mutation {
-        M::ImportCapture { .. } | M::ImportBundle { .. } => {}
+        // Named by request keys, never by numbers.
+        M::ImportCapture { .. } | M::ImportBundle { .. } | M::ConfirmSameMail { .. } => {}
         M::SaveNote { document_id, .. } | M::SaveWorkContext { document_id, .. } => {
             visit(K::Document, document_id)?;
         }

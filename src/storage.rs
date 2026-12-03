@@ -1970,15 +1970,35 @@ impl Store {
         let identity_hash = identity_hash(capture);
         let content_hash = content_hash(capture)?;
         let payload = encode(capture)?;
-        let prior: Option<(i64, i64, Vec<u8>, Vec<u8>)> = tx.query_row(
-            "SELECT r.document_id,r.capture_id,d.identity_hash,c.content_hash FROM requests r
-             JOIN documents d ON d.id=r.document_id JOIN captures c ON c.id=r.capture_id WHERE r.request_id=?1",
-            [&request_key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        ).optional()?;
+        // An e-mail is looked up by all its keys, in this same transaction
+        // (F5a): proved by its digest, the record there prevails; without
+        // proof it is a question, never a join.
+        let mail = if pending_manual {
+            crate::mail::find_record(&tx, queued_capture)?
+        } else {
+            crate::mail::Found::Nothing
+        };
+        let same_mail = match mail {
+            crate::mail::Found::Same { document, capture } => Some((document, capture)),
+            crate::mail::Found::Question(candidate) => {
+                crate::trash::require_active_capture(&tx, candidate.capture)?;
+                anyhow::bail!("{}", candidate.reason);
+            }
+            crate::mail::Found::Nothing => None,
+        };
+        let proven = same_mail.is_some();
+        let prior: Option<(i64, i64, Vec<u8>, Vec<u8>)> = match same_mail {
+            Some((document, capture)) => Some((document, capture, Vec::new(), Vec::new())),
+            None => tx.query_row(
+                "SELECT r.document_id,r.capture_id,d.identity_hash,c.content_hash FROM requests r
+                 JOIN documents d ON d.id=r.document_id JOIN captures c ON c.id=r.capture_id WHERE r.request_id=?1",
+                [&request_key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            ).optional()?,
+        };
         if let Some((document_id, capture_id, old_identity, old_content)) = prior {
             // Compare the original creation while holding the same write lock
             // as the request lookup, including on a connected principal.
-            if replayed_creation && pending_manual {
+            if replayed_creation && pending_manual && !proven {
                 ensure!(
                     creation_here(&tx, queued_capture)? != CreationHere::Other,
                     REQUEST_OF_ANOTHER_RECORD
@@ -2145,6 +2165,9 @@ impl Store {
             "INSERT INTO requests(request_id,document_id,capture_id) VALUES(?1,?2,?3)",
             params![request_key, document_id, capture_id],
         )?;
+        if pending_manual {
+            crate::mail::register_aliases(&tx, queued_capture, document_id, capture_id)?;
+        }
         crate::tasks::ensure_document_task(&tx, document_id)?;
         if !duplicate {
             crate::files::save_files(&tx, capture_id, files)?;
@@ -3869,6 +3892,15 @@ pub(crate) fn creation_here(conn: &Connection, capture: &Capture) -> Result<Crea
     let Ok(request) = uuid::Uuid::parse_str(&capture.request_id) else {
         return Ok(CreationHere::Absent);
     };
+    // For an e-mail with the digest of its MIME the digests decide by
+    // themselves: no other field is compared (rule 9b).
+    if capture.metadata.contains_key(crate::mail::MIME_DIGEST) {
+        if let crate::mail::Found::Same { document, capture } =
+            crate::mail::find_record(conn, capture)?
+        {
+            return Ok(CreationHere::Same { document, capture });
+        }
+    }
     let stored: Option<(i64, i64, Vec<u8>)> = conn
         .query_row(
             "SELECT r.document_id,r.capture_id,c.payload FROM requests r JOIN captures c ON c.id=r.capture_id WHERE r.request_id=?1",

@@ -361,6 +361,7 @@ pub(crate) fn park(
             ..Refs::default()
         }),
         proofs_required: true,
+        mail: None,
     };
     let card = crate::intranet::insert_conflict(tx, &conflict)?
         .context("O cartão do arquivo recusado não pôde ser guardado.")?;

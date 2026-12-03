@@ -972,17 +972,27 @@ pub(crate) fn hashes_including_trash(
     conn: &rusqlite::Connection,
     owner: Owner,
 ) -> Result<Vec<String>> {
+    let all = contents_including_trash(conn, owner)?;
+    Ok(all.into_iter().map(|(_, sha256)| sha256).collect())
+}
+
+/// The id and the content of every attachment of the item, the Lixeira
+/// included.
+pub(crate) fn contents_including_trash(
+    conn: &rusqlite::Connection,
+    owner: Owner,
+) -> Result<Vec<(i64, String)>> {
     let mut statement =
-        conn.prepare("SELECT metadata FROM attachments WHERE owner_kind=?1 AND owner_id=?2")?;
+        conn.prepare("SELECT id,metadata FROM attachments WHERE owner_kind=?1 AND owner_id=?2")?;
     let rows = statement
         .query_map(params![owner.kind(), owner.id()], |r| {
-            r.get::<_, Vec<u8>>(0)
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|blob| {
+        .map(|(id, blob)| {
             let meta: AttachmentMeta = serde_json::from_slice(&protection::unseal(&blob)?)?;
-            Ok(meta.sha256)
+            Ok((id, meta.sha256))
         })
         .collect()
 }

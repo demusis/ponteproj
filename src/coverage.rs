@@ -198,7 +198,10 @@ impl Holder for SnapshotHolder<'_> {
             item.keys
                 .push(format!("documento:{}", hex(&doc.identity_hash)));
             for (request, capture) in requests.get(&doc.id).unwrap_or(&none) {
-                if let Some(made) = captures.get(capture) {
+                if let Some(made) = captures
+                    .get(capture)
+                    .filter(|made| !crate::mail::is_request_alias(request, made))
+                {
                     item.keys
                         .push(format!("pedido:{request}|{}", made.title.trim()));
                 }
@@ -506,7 +509,10 @@ impl Holder for LibraryHolder<'_> {
         match item.kind {
             "document" => {
                 for (request, capture) in self.requests.get(&item.id).unwrap_or(&none) {
-                    if let Some(made) = self.capture(*capture)? {
+                    if let Some(made) = self
+                        .capture(*capture)?
+                        .filter(|made| !crate::mail::is_request_alias(request, made))
+                    {
                         item.keys
                             .push(format!("pedido:{request}|{}", made.title.trim()));
                     }
