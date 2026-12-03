@@ -1434,7 +1434,7 @@ impl Run<'_> {
                 de_versao_antiga: *capture_id != latest_id,
                 texto: row.body.clone(),
                 proveniencia: row.provenance.clone(),
-                fontes: row.materials.clone(),
+                fontes: without_retired_origin(row.materials.clone()),
             })
             .collect();
         let analysis_json: Vec<AnalysisJson> = rows
@@ -2600,6 +2600,25 @@ impl Run<'_> {
     }
 }
 
+/// The sources of a draft as exported: a retired source (frozen rule 16a) has
+/// no origin, and the numbers it keeps are filler: they leave as 0.
+fn without_retired_origin(mut sources: serde_json::Value) -> serde_json::Value {
+    if let Some(list) = sources.as_array_mut() {
+        for source in list {
+            let retired = source
+                .get("id")
+                .and_then(|id| id.as_str())
+                .is_some_and(crate::mapper::is_retired_key);
+            if let (true, Some(object)) = (retired, source.as_object_mut()) {
+                for key in ["document_id", "capture_id"] {
+                    object.insert(key.into(), 0.into());
+                }
+            }
+        }
+    }
+    sources
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3335,5 +3354,20 @@ mod tests {
         let md = version_markdown(2, 7, "2026-11-25T10:00:00Z", true, false, &capture);
         assert!(!md.contains("plan_digest"), "{md}");
         assert!(!md.contains("d1e5c0ffee0plano"), "{md}");
+    }
+
+    #[test]
+    fn a_retired_source_leaves_the_export_without_an_origin() {
+        let retired = crate::mapper::retired_key("A1Hb89eba6c");
+        let sources = serde_json::json!([
+            {"id": retired, "document_id": 7, "capture_id": 9, "label": "Anexo"},
+            {"id": "C3", "document_id": 7, "capture_id": 9, "label": "Texto"},
+        ]);
+        let out = without_retired_origin(sources);
+        assert_eq!(out[0]["document_id"], 0);
+        assert_eq!(out[0]["capture_id"], 0);
+        assert_eq!(out[0]["label"], "Anexo");
+        assert_eq!(out[1]["document_id"], 7);
+        assert_eq!(out[1]["capture_id"], 9);
     }
 }

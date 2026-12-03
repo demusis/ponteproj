@@ -782,6 +782,35 @@ pub(crate) fn validate_provenance(provenance: &crate::model::DraftProvenance) ->
     Ok(())
 }
 
+/// Every retired source of the record, inert (frozen rule 16a): the filler of
+/// the record, no file. Stored by any build, they all take the one shape.
+pub(crate) fn inert_used_sources(record: &mut GenerationRecord) {
+    let (document_id, capture_id) = (record.document_id, record.capture_id);
+    for source in &mut record.sources {
+        if crate::mapper::is_retired_key(&source.id) {
+            source.document_id = document_id;
+            source.capture_id = capture_id;
+            source.file_id = None;
+        }
+    }
+}
+
+/// The sources of the record whose attachment the library on `conn` no
+/// longer has, named by their retired key and inert (review F3.3/F3.4, F1).
+pub(crate) fn retire_dead_used_sources(
+    conn: &rusqlite::Connection,
+    record: &mut GenerationRecord,
+) -> Result<()> {
+    let renamed =
+        crate::evidence::dead_source_renames(conn, record.sources.iter().map(|s| s.id.as_str()))?;
+    for source in &mut record.sources {
+        if let Some(new) = renamed.get(&source.id) {
+            source.id.clone_from(new);
+        }
+    }
+    inert_used_sources(record);
+    Ok(())
+}
 pub(crate) fn validate_record(record: &GenerationRecord) -> Result<()> {
     ensure_uid(&record.uid)?;
     ensure!(
@@ -2275,6 +2304,11 @@ impl Store {
     /// twice (a replay) updates the first.
     pub fn record_generation(&mut self, record: &GenerationRecord) -> Result<()> {
         validate_record(record)?;
+        // A retired source (stored by any build) takes the one inert shape
+        // (frozen rule 16a), before any check.
+        let mut numbered = record.clone();
+        inert_used_sources(&mut numbered);
+        let record = &numbered;
         if let Some(cfg) = self.client_config()? {
             self.remote_mutate(
                 &cfg,
@@ -2295,6 +2329,10 @@ impl Store {
             stored.created_at = now();
         }
         let tx = crate::storage::write_tx(&self.conn)?;
+        // A source whose attachment was purged is named by its retired key,
+        // in this transaction (a change sent or queued does it where its
+        // proofs are taken; review F3.3/F3.4, F1 and R3).
+        retire_dead_used_sources(&tx, &mut stored)?;
         let belongs: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM captures WHERE id=?1 AND document_id=?2)",
             params![stored.capture_id, stored.document_id],

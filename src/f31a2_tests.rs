@@ -945,6 +945,16 @@ const PLACES: &[(&str, Names)] = &[
     (".templates.examples[].id", Names::Kind("example")),
     (".templates.examples[].value.id", Names::Kind("example")),
     (".templates.examples[].template_id", Names::Nothing),
+    // The text read from the file of an example travels with the copy, by
+    // the number of its attachment (review F3.3).
+    (
+        ".templates.attachment_texts[].attachment_id",
+        Names::Kind("attachment"),
+    ),
+    (
+        ".templates.attachment_texts[].value.attachment_id",
+        Names::Kind("attachment"),
+    ),
     (".templates.generations[].id", Names::Nothing),
     (
         ".templates.generations[].document_id",
@@ -1011,6 +1021,10 @@ fn id_like(key: &str) -> bool {
 /// it keeps this library's numbers, or is rebuilt from what the copy
 /// carries).
 const COLUMNS: &[(&str, &str)] = &[
+    (
+        "attachment_texts.attachment_id",
+        ".templates.attachment_texts[].attachment_id",
+    ),
     ("analyses.capture_id", ".analyses[].capture_id"),
     ("analyses.document_id", ".analyses[].document_id"),
     ("attachments.document_id", ".attachments[].document_id"),
@@ -1102,6 +1116,9 @@ enum Holds {
 
 const TABLES: &[(&str, Holds)] = &[
     ("analyses", Holds::Carried),
+    // The text of the files of the examples is in the copy
+    // (`templates.attachment_texts`), numbered by its attachment.
+    ("attachment_texts", Holds::Carried),
     ("attachments", Holds::Carried),
     ("capture_refs", Holds::Carried),
     ("captures", Holds::Carried),
@@ -1130,7 +1147,6 @@ const TABLES: &[(&str, Holds)] = &[
     ("work_context", Holds::Carried),
     ("work_template_versions", Holds::Carried),
     ("work_templates", Holds::Carried),
-    ("attachment_texts", Holds::Own),
     ("carry_log", Holds::Own),
     ("gone_documents", Holds::Own),
     // The main computer's answers: it never maps.
@@ -1299,13 +1315,20 @@ fn f3_1a_the_copy_s_journal_keeps_the_kinds_numbered_as_the_copy() {
         entry("u1", all.clone()),
         entry("u2", vec![CreatedId::new(IdKind::Draft, "", 11)]),
     ];
-    // The tasks are mapped since F3.2: only the file stays.
-    let unmapped_kinds = vec![all[2].clone()];
+    // Every kind is mapped since F3.4 (0.53.0 maps all twelve; 0.52.0, the
+    // only older level-2 build, maps six): a mapped library keeps none of the
+    // copy's numbers.
+    let unmapped_kinds = vec![all[2].clone(), all[3].clone()];
     save_frame_journal(&a.conn, &journal).unwrap();
-    assert_eq!(
-        load_frame_journal(&a.conn).unwrap(),
-        vec![("u1".to_owned(), unmapped_kinds.clone())]
-    );
+    assert!(load_frame_journal(&a.conn).unwrap().is_empty());
+    // 0.52.0 does not map the files nor the tasks: it keeps them.
+    crate::f33_review_tests::with(Some(crate::f33_review_tests::V52), || {
+        save_frame_journal(&a.conn, &journal).unwrap();
+        assert_eq!(
+            load_frame_journal(&a.conn).unwrap(),
+            vec![("u1".to_owned(), unmapped_kinds.clone())]
+        );
+    });
     // Kept before the library was mapped: read back without the mapped kinds.
     a.conn
         .execute("UPDATE ident_meta SET value=0 WHERE key='mapped'", [])
@@ -1315,10 +1338,13 @@ fn f3_1a_the_copy_s_journal_keeps_the_kinds_numbered_as_the_copy() {
         .execute("UPDATE ident_meta SET value=1 WHERE key='mapped'", [])
         .unwrap();
     assert!(mapped(&a));
-    assert_eq!(
-        load_frame_journal(&a.conn).unwrap(),
-        vec![("u1".to_owned(), unmapped_kinds)]
-    );
+    assert!(load_frame_journal(&a.conn).unwrap().is_empty());
+    crate::f33_review_tests::with(Some(crate::f33_review_tests::V52), || {
+        assert_eq!(
+            load_frame_journal(&a.conn).unwrap(),
+            vec![("u1".to_owned(), unmapped_kinds)]
+        );
+    });
     // An unmapped library keeps and reads everything.
     let plain = Store::open(&dir.path().join("plain.sqlite3")).unwrap();
     assert!(!mapped(&plain));
@@ -1376,6 +1402,26 @@ fn full_copy(store: &Store) -> CabinetSnapshot {
         })
         .collect();
     copy.drafts[0].materials = sources.clone();
+    let example_file = copy
+        .attachments
+        .iter()
+        .find(|a| a.owner_kind == "example")
+        .unwrap();
+    copy.templates.attachment_texts = vec![crate::extraction::AttachmentTextRow {
+        attachment_id: example_file.id,
+        sha256: example_file.meta.sha256.clone(),
+        extractor: "teste".into(),
+        extractor_version: 1,
+        status: "extracted".into(),
+        value: crate::extraction::AttachmentText {
+            attachment_id: example_file.id,
+            sha256: example_file.meta.sha256.clone(),
+            status: crate::extraction::TextStatus::Extracted,
+            text: "texto".into(),
+            ..Default::default()
+        },
+        created_at: "2026-11-30T00:00:00Z".into(),
+    }];
     let analysis = &mut copy.analyses[0].analysis;
     analysis.materials = sources.clone();
     analysis.citations = names

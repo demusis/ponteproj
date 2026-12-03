@@ -172,6 +172,20 @@ mod f32_review_tests;
 /// (tests only).
 #[cfg(test)]
 mod f32_tests;
+#[cfg(test)]
+mod f33_review_tests;
+#[cfg(test)]
+mod f33_tests;
+#[cfg(test)]
+mod f34_recheck2_tests;
+#[cfg(test)]
+mod f34_recheck3_tests;
+#[cfg(test)]
+mod f34_recheck_tests;
+#[cfg(test)]
+mod f34_review_tests;
+#[cfg(test)]
+mod f34_tests;
 /// F3.0a1 of Frente F: acceptance tests of the level barrier, the floor
 /// observed and the refs of every producer (tests only).
 #[cfg(test)]

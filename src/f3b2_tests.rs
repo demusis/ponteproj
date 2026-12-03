@@ -338,8 +338,11 @@ fn f3_0b_orphan_sources_stay_distinct() {
     let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
     assert_eq!(distinct.len(), 4, "{keys:?}");
     for s in materials {
-        assert_eq!((s.document_id, s.capture_id), (0, 0), "{s:?}");
-        assert_eq!(s.file_id.unwrap_or(0), 0, "{s:?}");
+        // A retired source is inert (frozen rule 16a): its numbers are the
+        // filler of the record that holds it, not addresses, and are not
+        // asserted as such; it is read as a source with no origin and no file.
+        assert_eq!(s.origin(), None, "{s:?}");
+        assert_eq!((s.file_id, s.page), (None, None), "{s:?}");
         assert!(!crate::evidence::is_attachment_source(s), "{s:?}");
     }
     assert_eq!(row.analysis.citations.len(), 4);

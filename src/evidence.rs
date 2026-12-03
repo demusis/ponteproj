@@ -2,7 +2,6 @@
 use crate::storage::Store;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "desktop")]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -16,6 +15,19 @@ pub struct Source {
     pub page: Option<u32>,
     pub method: String,
     pub text: String,
+}
+impl Source {
+    /// The record and the capture the source was read from. `None` for a
+    /// retired source (frozen rule 16a): the numbers it carries are only the
+    /// filler of the record that holds it, never an origin, and no reader
+    /// may show them, link them or count them as the source's own.
+    pub fn origin(&self) -> Option<(i64, i64)> {
+        if crate::mapper::is_retired_key(&self.id) {
+            None
+        } else {
+            Some((self.document_id, self.capture_id))
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1517,7 +1529,12 @@ fn parse_attachment_source_id(source: &Source) -> Option<(i64, String)> {
     if source.method != "captura" || source.file_id.is_some() {
         return None;
     }
-    let rest = source.id.strip_prefix('A')?;
+    parse_attachment_name(&source.id)
+}
+
+/// The attachment and hash prefix a name of [`attachment_source_id`] says.
+fn parse_attachment_name(name: &str) -> Option<(i64, String)> {
+    let rest = name.strip_prefix('A')?;
     let (id, sha) = rest.split_once('H')?;
     let sha_ok = !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit());
     sha_ok
@@ -1530,6 +1547,111 @@ fn parse_attachment_source_id(source: &Source) -> Option<(i64, String)> {
 /// capture nor a page of a PDF of the SIGADOC).
 pub fn is_attachment_source(source: &Source) -> bool {
     parse_attachment_source_id(source).is_some()
+}
+
+/// The sources of `names` whose attachment the library on `conn` no longer
+/// has (purged from the Lixeira), each with the retired key an adoption
+/// gives it ([`crate::mapper::retired_key`], frozen rule 16), old name to
+/// new. Every change that carries sources renames them before its proofs
+/// are taken, in the same transaction: the dead number would be proved by
+/// nothing, and the change a card (review F3.3/F3.4, F1, R3). The same call
+/// cleans a dead name stored before this build, whichever way it reaches a
+/// change.
+pub(crate) fn dead_source_renames<'a>(
+    conn: &rusqlite::Connection,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeMap<String, String>> {
+    use rusqlite::OptionalExtension;
+    let mut out = BTreeMap::new();
+    for name in names {
+        let Some((attachment, _)) = parse_attachment_name(name) else {
+            continue;
+        };
+        let here = conn
+            .query_row(
+                "SELECT 1 FROM attachments WHERE id=?1",
+                [attachment],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !here {
+            out.insert(name.to_owned(), crate::mapper::retired_key(name));
+        }
+    }
+    Ok(out)
+}
+
+/// A retired source is inert (frozen rule 16a): its name is never resolved,
+/// and the numbers it carries are only the filler of the record that holds
+/// it, so that `evidence::validate` (also on a main computer of 0.52.0,
+/// which refuses 0) accepts it. The filler is the document and the capture
+/// of that record, which the change already names as sites of its own: the
+/// extra sites that the walk counts (0.52.0 counts them too) are proved by
+/// the same proofs, and can never fail apart from them. No file, no page, no
+/// method of a PDF: the source is read as the text it keeps. Nothing may read
+/// the numbers as the origin of the source ([`Source::origin`]).
+pub(crate) fn make_inert(source: &mut Source, document_id: i64, capture_id: i64) {
+    source.document_id = document_id;
+    source.capture_id = capture_id;
+    source.file_id = None;
+    source.page = None;
+    source.method = "captura".into();
+}
+
+/// Every retired source of `sources`, inert ([`make_inert`]) with the filler
+/// of the record the change is about. Stored by any build (numbers 0, or
+/// another record's), they all take the one shape.
+pub(crate) fn inert_retired(sources: &mut [Source], document_id: i64, capture_id: i64) {
+    for source in sources {
+        if crate::mapper::is_retired_key(&source.id) {
+            make_inert(source, document_id, capture_id);
+        }
+    }
+}
+
+/// `sources` with the dead attachments retired ([`dead_source_renames`]) and
+/// every retired source inert ([`inert_retired`]); the renames, for the
+/// citations and facts that name them.
+pub(crate) fn retire_dead_sources(
+    conn: &rusqlite::Connection,
+    sources: &mut [Source],
+    document_id: i64,
+    capture_id: i64,
+) -> Result<BTreeMap<String, String>> {
+    let renamed = dead_source_renames(conn, sources.iter().map(|s| s.id.as_str()))?;
+    for source in sources.iter_mut() {
+        if let Some(new) = renamed.get(&source.id) {
+            source.id.clone_from(new);
+        }
+    }
+    inert_retired(sources, document_id, capture_id);
+    Ok(renamed)
+}
+
+/// [`retire_dead_sources`] over the sources of an analysis (of record
+/// `document_id`), jointly with the citations and facts that name them.
+pub(crate) fn retire_dead_in_analysis(
+    conn: &rusqlite::Connection,
+    analysis: &mut crate::model::Analysis,
+    document_id: i64,
+) -> Result<()> {
+    let capture_id = analysis.capture_id;
+    let renamed = retire_dead_sources(conn, &mut analysis.materials, document_id, capture_id)?;
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    let names = analysis
+        .citations
+        .iter_mut()
+        .map(|c| &mut c.source_id)
+        .chain(analysis.facts.iter_mut().map(|f| &mut f.source_id));
+    for name in names {
+        if let Some(new) = renamed.get(name.as_str()) {
+            name.clone_from(new);
+        }
+    }
+    Ok(())
 }
 
 impl Store {
@@ -1702,6 +1824,11 @@ impl Store {
     }
     pub fn sources_stale(&self, sources: &[Source]) -> bool {
         sources.iter().any(|source| {
+            // The item a retired source named is gone for good; the numbers
+            // it carries are filler, never read (frozen rule 16a).
+            if source.origin().is_none() {
+                return true;
+            }
             let current: rusqlite::Result<i64> = self.conn.query_row(
                 "SELECT d.latest_capture_id FROM documents d WHERE d.id=?1 AND NOT EXISTS(SELECT 1 FROM trash t WHERE t.kind='document' AND t.item_id=d.id)",
                 [source.document_id],

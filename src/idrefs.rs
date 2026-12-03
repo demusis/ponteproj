@@ -266,6 +266,15 @@ fn resolve_ref(site: &Ref, frame: &dyn IdentFrame, frame_holds: bool) -> Result<
 /// identity: no level-2 build ever wrote `Frame` for them. Fixed: the
 /// families mapped later keep accepting the `Frame` of a build that did not
 /// map them yet.
+///
+/// What each release addresses decides which builds write `Frame` for a kind
+/// (a row of it without identity): 0.52.0 the six kinds here; 0.53.0 all
+/// twelve (the tasks of F3.2, the files and attachments of F3.3, the
+/// atendimentos, lots and examples of F3.4 ship together). 0.52.0 is the
+/// only older level-2 build there will be. A kind not in this list was
+/// numbered as the copy by 0.52.0, and this build never writes `Frame` for
+/// it, so a `Frame` of it can only come from 0.52.0, whose numbers are the
+/// copy's in the frame it names. The list never grows.
 pub(crate) const FIRST_ADDRESSED: &[&str] =
     &["document", "capture", "note", "draft", "analysis", "link"];
 
@@ -276,7 +285,10 @@ pub type Visit<'a> = dyn FnMut(IdKind, &mut i64) -> Result<(), String> + 'a;
 /// One source of a draft, an analysis or a generation: its numbers, then
 /// its name, which follows them (`C{c}`, `C{c}F{f}P{p}[OCR]` or
 /// `A{a}H{hash}`, whose attachment is a site of its own). The name it had
-/// and the one it got, when it changed.
+/// and the one it got, when it changed. The walk counts the document and the
+/// capture of EVERY source, a retired one (`R…`, never resolved) too, as
+/// 0.52.0 does: those two numbers are the filler of its record (adendo §12,
+/// rule 16a), proved by the proofs of the record's own sites.
 pub(crate) fn visit_source(
     name: &mut String,
     document_id: &mut i64,

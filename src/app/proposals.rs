@@ -71,7 +71,12 @@ impl ProposalView {
             .into_iter()
             .filter(|a| a.document_id == Some(document_id))
             .collect();
-        let attendance = pick_attendance(&mine).cloned();
+        let attendance = pick_attendance(&mine, |id| {
+            crate::idents::ident_of(&store.conn, "saiop", id)
+                .ok()
+                .flatten()
+        })
+        .cloned();
         let attendance_changes = match (
             &attendance,
             analysis
@@ -169,11 +174,17 @@ pub(super) fn used_records(
 
 /// The atendimento a document's proposal completes: an open one before a
 /// closed one, the newest first.
-pub(super) fn pick_attendance(mine: &[SaiopAttendance]) -> Option<&SaiopAttendance> {
+pub(super) fn pick_attendance(
+    mine: &[SaiopAttendance],
+    identity: impl Fn(i64) -> Option<String>,
+) -> Option<&SaiopAttendance> {
+    fn order(a: &SaiopAttendance) -> (bool, &str) {
+        (a.is_open(), &a.updated_at)
+    }
+    let newest = mine.iter().map(order).max()?;
     mine.iter()
-        .filter(|a| a.is_open())
-        .max_by_key(|a| a.id)
-        .or_else(|| mine.iter().max_by_key(|a| a.id))
+        .filter(|a| order(a) == newest)
+        .max_by_key(|a| (identity(a.id), a.id))
 }
 
 /// What a button of the block asks the window to do.
@@ -1043,6 +1054,7 @@ mod tests {
         let mut att = SaiopAttendance::new_manual();
         att.id = id;
         att.status = status.into();
+        att.updated_at = "2026-11-28T12:00:00.000Z".into();
         att.proposal_ids = ids.iter().map(|s| (*s).to_owned()).collect();
         att
     }
@@ -1087,13 +1099,29 @@ mod tests {
             attendance(7, "encerrado", &[]),
             attendance(5, "aguardando_resposta", &[]),
         ];
-        assert_eq!(pick_attendance(&mine).map(|a| a.id), Some(5));
+        assert_eq!(pick_attendance(&mine, |_| None).map(|a| a.id), Some(5));
         let closed = vec![
             attendance(3, "encerrado", &[]),
             attendance(7, "cancelado", &[]),
         ];
-        assert_eq!(pick_attendance(&closed).map(|a| a.id), Some(7));
-        assert!(pick_attendance(&[]).is_none());
+        assert_eq!(pick_attendance(&closed, |_| None).map(|a| a.id), Some(7));
+        assert!(pick_attendance(&[], |_| None).is_none());
+    }
+
+    #[test]
+    fn the_atendimento_to_complete_uses_time_then_identity() {
+        let mut later = attendance(1, "em_analise", &[]);
+        later.updated_at = "2026-11-28T12:00:00.000Z".into();
+        let mut earlier = attendance(9, "em_analise", &[]);
+        earlier.updated_at = "2026-11-28T11:00:00.000Z".into();
+        let identity = |id| Some(if id == 1 { "a" } else { "z" }.to_owned());
+        let mut rows = [later, earlier];
+        assert_eq!(pick_attendance(&rows, identity).unwrap().id, 1);
+        rows[1].updated_at = rows[0].updated_at.clone();
+        assert_eq!(pick_attendance(&rows, identity).unwrap().id, 9);
+        rows[0].id = 10;
+        let crossed = |id| Some(if id == 10 { "a" } else { "z" }.to_owned());
+        assert_eq!(pick_attendance(&rows, crossed).unwrap().id, 9);
     }
 
     fn fact(origin: Origin, date: bool) -> Fact {

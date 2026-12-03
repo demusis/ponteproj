@@ -5,8 +5,8 @@
 //! the same for every F3 build (copy numbers plus proofs), and only the
 //! mapper reads the list (v2 §2.4). A family enters it once every place
 //! that names its items is rewritten ([`visit_references`]): the records
-//! (F3.1a) and the tasks (F3.2); the kinds of the later families are still
-//! adopted verbatim.
+//! (F3.1a), tasks (F3.2), files and attachments (F3.3), and the attendance,
+//! batch and example rows (F3.4).
 
 use crate::idents::{IdentRow, KINDS};
 use crate::intranet::CabinetSnapshot;
@@ -14,10 +14,20 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap};
 
-/// The ident kinds the mapper maps on this device: the records (F3.1a) and
-/// the tasks (F3.2).
+/// The ident kinds whose rows are assigned local numbers during adoption.
 pub(crate) const ADDRESSED: &[&str] = &[
-    "document", "capture", "note", "draft", "analysis", "link", "task",
+    "document",
+    "capture",
+    "note",
+    "draft",
+    "analysis",
+    "link",
+    "task",
+    "file",
+    "attachment",
+    "saiop",
+    "saiop_batch",
+    "example",
 ];
 
 /// Whether `kind` (an ident kind) is mapped on this device.
@@ -255,6 +265,13 @@ pub(crate) fn visit_references(s: &mut CabinetSnapshot, visit: &mut dyn FnMut(&'
     for p in &mut s.page_texts {
         visit("file", One(&mut p.file_id));
     }
+    // The text read from the file of an example is kept by the number of
+    // its attachment.
+    // The row's number decides; the one inside the sealed value only
+    // repeats it (`apply` sets it from the row).
+    for t in &mut s.templates.attachment_texts {
+        visit("attachment", One(&mut t.attachment_id));
+    }
     for l in &mut s.document_links {
         visit("document", One(&mut l.source_id));
         visit("document", One(&mut l.target_id));
@@ -324,9 +341,21 @@ pub(crate) fn retired_key(name: &str) -> String {
     )
 }
 
+/// Whether `name` is a key of [`retired_key`]: `R` and 12 lowercase hex
+/// digits, the name of a source whose item is gone.
+pub(crate) fn is_retired_key(name: &str) -> bool {
+    name.len() == 13
+        && name.starts_with('R')
+        && name[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// One source, by the mapping: its numbers here and its name after them;
-/// when a mapped item it names is not in the copy, the retired key and
-/// every number 0. The old name and the new one, when it changed.
+/// when a mapped item it names is not in the copy, the retired key. The old
+/// name and the new one, when it changed. A retired source is inert (frozen
+/// rule 16a): it is never walked nor resolved, and the caller gives it the
+/// filler of the record that holds it ([`crate::evidence::make_inert`]).
 fn source(
     name: &mut String,
     document: &mut i64,
@@ -334,41 +363,52 @@ fn source(
     file: &mut Option<i64>,
     m: &Mapping,
 ) -> Option<(String, String)> {
+    if is_retired_key(name) {
+        return None;
+    }
     let old = name.clone();
-    let mut retired = false;
+    let mut gone = false;
     let renamed = crate::idrefs::visit_source(name, document, capture, file, &mut |kind, id| {
         match m.get(crate::idents::kind_of(kind), *id) {
             Some(Some(here)) if *id > 0 => *id = here,
-            Some(None) if *id > 0 => retired = true,
+            Some(None) if *id > 0 => gone = true,
             _ => {}
         }
         Ok(())
     })
     .ok()
     .flatten();
-    if !retired {
+    if !gone {
         return renamed;
     }
     *name = retired_key(&old);
-    (*document, *capture) = (0, 0);
-    if let Some(file) = file {
-        *file = 0;
-    }
     Some((old, name.clone()))
 }
 
-fn sources(list: &mut [crate::evidence::Source], m: &Mapping) -> BTreeMap<String, String> {
-    list.iter_mut()
-        .filter_map(|s| {
-            source(
-                &mut s.id,
-                &mut s.document_id,
-                &mut s.capture_id,
-                &mut s.file_id,
-                m,
-            )
-        })
-        .collect()
+/// The sources of a record (`document`, `capture`: its own numbers here, the
+/// filler of its retired sources), by the mapping.
+fn sources(
+    list: &mut [crate::evidence::Source],
+    m: &Mapping,
+    document: i64,
+    capture: i64,
+) -> BTreeMap<String, String> {
+    let mut renamed = BTreeMap::new();
+    for s in list {
+        if let Some((old, new)) = source(
+            &mut s.id,
+            &mut s.document_id,
+            &mut s.capture_id,
+            &mut s.file_id,
+            m,
+        ) {
+            renamed.insert(old, new);
+        }
+        if is_retired_key(&s.id) {
+            crate::evidence::make_inert(s, document, capture);
+        }
+    }
+    renamed
 }
 
 /// `snapshot` in this library's numbers ([`plan`]): the rows' own numbers,
@@ -400,6 +440,15 @@ pub(crate) fn apply(snapshot: &CabinetSnapshot, m: &Mapping) -> CabinetSnapshot 
         }
         Site::One(_) => {}
     });
+    // The text of a file the copy lacks goes with it: it is kept by the
+    // number of its row alone, and its value repeats that number (review
+    // F3.3, review F2: the copy inside the value may be 0 or stale).
+    if m.0.contains_key("attachment") {
+        s.templates.attachment_texts.retain(|t| t.attachment_id > 0);
+        for t in &mut s.templates.attachment_texts {
+            t.value.attachment_id = t.attachment_id;
+        }
+    }
     // A list names only the tasks the copy has: a number of a task the copy
     // lost leaves the list, never stays as 0 (review F3.2, F3).
     if m.0.contains_key("task") {
@@ -436,8 +485,9 @@ pub(crate) fn apply(snapshot: &CabinetSnapshot, m: &Mapping) -> CabinetSnapshot 
         }
     });
     for row in &mut s.analyses {
+        let (document, capture) = (row.document_id, row.capture_id);
         let a = &mut row.analysis;
-        let renamed = sources(&mut a.materials, m);
+        let renamed = sources(&mut a.materials, m, document, capture);
         let names = a
             .citations
             .iter_mut()
@@ -450,10 +500,13 @@ pub(crate) fn apply(snapshot: &CabinetSnapshot, m: &Mapping) -> CabinetSnapshot 
         }
     }
     for row in &mut s.drafts {
-        sources(&mut row.materials, m);
+        let (document, capture) = (row.document_id, row.capture_id);
+        sources(&mut row.materials, m, document, capture);
     }
     for row in &mut s.templates.generations {
-        for u in &mut row.record.sources {
+        let record = &mut row.record;
+        let (document, capture) = (record.document_id, record.capture_id);
+        for u in &mut record.sources {
             source(
                 &mut u.id,
                 &mut u.document_id,
@@ -461,6 +514,9 @@ pub(crate) fn apply(snapshot: &CabinetSnapshot, m: &Mapping) -> CabinetSnapshot 
                 &mut u.file_id,
                 m,
             );
+            if is_retired_key(&u.id) {
+                (u.document_id, u.capture_id, u.file_id) = (document, capture, None);
+            }
         }
     }
     s

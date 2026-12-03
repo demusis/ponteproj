@@ -2095,6 +2095,20 @@ impl Store {
                 )?;
             } else {
                 removed += 1;
+                // The files of this row that wait in the Lixeira go with it,
+                // as in `delete_saiop_attendance`: a row that has no active
+                // file is removed, and a file restored to an owner that is
+                // gone would name nothing (review F3.4, F6). Keeping the
+                // row instead would change which rows an undo removes, and
+                // a device of another build would decide it differently.
+                tx.execute(
+                    "DELETE FROM trash WHERE kind='attachment' AND item_id IN (SELECT id FROM attachments WHERE owner_kind='saiop' AND owner_id=?1)",
+                    params![id],
+                )?;
+                tx.execute(
+                    "DELETE FROM attachments WHERE owner_kind='saiop' AND owner_id=?1",
+                    params![id],
+                )?;
                 tx.execute("DELETE FROM saiop_attendances WHERE id = ?1", params![id])?;
                 tx.execute(
                     "DELETE FROM item_versions WHERE kind = 'saiop' AND item_id = ?1",

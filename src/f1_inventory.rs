@@ -1131,13 +1131,16 @@ fn c3_a_local_creation_gets_a_new_id_when_another_device_published_first() {
 }
 
 /// Whether a slot of `locate` is an item of a kind this build maps (the
-/// records, F3.1a): a mapped client keeps its own numbers of those.
+/// records, tasks, files, attachments, atendimentos, lots and examples,
+/// F3.1a–F3.4): a mapped client keeps its own numbers of those.
 fn record_slot(slot: &str) -> bool {
     let kind = slot.split('(').next().unwrap_or(slot);
-    let kind = if kind == "work_context" {
-        "document"
-    } else {
-        kind
+    // A work context is kept by its document's number, the text of a page by
+    // its file's.
+    let kind = match kind {
+        "work_context" => "document",
+        "page_text" => "file",
+        _ => kind,
     };
     crate::mapper::ADDRESSED.contains(&kind)
 }

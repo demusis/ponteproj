@@ -674,6 +674,39 @@ pub(crate) const SETTINGS_SCHEMA: i64 = 20;
 /// The first library schema that stores the projects.
 pub(crate) const PROJECTS_SCHEMA: i64 = 21;
 
+/// The sealed bytes of row `copy_id` of a copy that this library already
+/// holds, from the rows here (`held`: number here → hash and bytes): those
+/// of the row here that has its identity (`by_identity`: copy number →
+/// number here; `None` when this library numbers the kind as the copy does,
+/// so the number is the same), or of any row here with the same content.
+/// The hash decides: bytes that do not match it are never reused. The row
+/// that has the item's own identity keeps its bytes as it always did (its
+/// recorded hash is compared); a row found only by content hands its bytes
+/// over after they are unsealed and hashed (review F3.4, F4): a damaged
+/// row, whose payload is not what its metadata says, is never given to
+/// another item, and that item's bytes are fetched.
+pub(crate) fn reusable_blob(
+    held: &BTreeMap<i64, (String, Vec<u8>)>,
+    by_identity: Option<&std::collections::HashMap<i64, i64>>,
+    copy_id: i64,
+    sha256: &str,
+) -> Option<Vec<u8>> {
+    let here = match by_identity {
+        Some(rows) => rows.get(&copy_id).copied(),
+        None => Some(copy_id),
+    };
+    here.and_then(|id| held.get(&id))
+        .filter(|(sha, _)| sha == sha256)
+        .or_else(|| {
+            held.values().find(|(sha, blob)| {
+                sha == sha256
+                    && unseal(blob)
+                        .is_ok_and(|bytes| format!("{:x}", Sha256::digest(&bytes)) == sha256)
+            })
+        })
+        .map(|(_, blob)| blob.clone())
+}
+
 fn is_zero_level(level: &u32) -> bool {
     *level == 0
 }
@@ -3512,6 +3545,48 @@ impl Store {
         )
     }
 
+    /// For each row of `kind` of `snapshot` (its number in the copy), the
+    /// number here of the row that holds its identity, when this library
+    /// numbers `kind` on its own (it is mapped and adopts the rows of the
+    /// kind by identity: [`crate::mapper::plan`]); `None` when it numbers the
+    /// kind as the copy does, so the copy's number is the number here. The
+    /// bytes of a PDF or an attachment already here are found through it
+    /// before the mapping exists (review F3.3, `revisao-f3-0b-ii.md` #4).
+    fn rows_by_identity(
+        &self,
+        snapshot: &CabinetSnapshot,
+        kind: &str,
+        notices: bool,
+    ) -> Result<Option<std::collections::HashMap<i64, i64>>> {
+        if !notices || !crate::mapper::addressed(kind) || !crate::idents::is_mapped(&self.conn)? {
+            return Ok(None);
+        }
+        let mut found = std::collections::HashMap::new();
+        let epoch = crate::idents::origin(&self.conn)?.2;
+        if snapshot.ident_epoch.is_empty() || epoch.as_deref() != Some(&*snapshot.ident_epoch) {
+            // Another epoch: no row here is a row of the copy by number.
+            return Ok(Some(found));
+        }
+        let own: std::collections::HashMap<String, i64> = self
+            .conn
+            .prepare("SELECT ident,row_id FROM item_ident WHERE kind=?1")?
+            .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let bound: std::collections::HashMap<String, i64> =
+            crate::idents::bound_rows(&self.conn, kind)?
+                .into_iter()
+                .collect();
+        for crate::idents::IdentRow(k, row, ident) in &snapshot.idents {
+            if k != kind {
+                continue;
+            }
+            if let Some(here) = own.get(ident).or_else(|| bound.get(ident)) {
+                found.insert(*row, *here);
+            }
+        }
+        Ok(Some(found))
+    }
+
     /// [`Store::apply_snapshot`] plus `finish`, run in the same transaction
     /// after the copy is in place: whatever must change together with the
     /// library (the queue that was sent, its conflicts) does. For the library
@@ -3605,13 +3680,17 @@ impl Store {
                 }
             }
         }
+        let attachment_rows = self.rows_by_identity(snapshot, "attachment", notices)?;
         let mut prepared_attachment_blobs = BTreeMap::<i64, Vec<u8>>::new();
         for row in &snapshot.attachments {
-            if let Some((sha, blob)) = attachment_blobs.get(&row.id) {
-                if *sha == row.meta.sha256 {
-                    prepared_attachment_blobs.insert(row.id, blob.clone());
-                    continue;
-                }
+            if let Some(blob) = reusable_blob(
+                &attachment_blobs,
+                attachment_rows.as_ref(),
+                row.id,
+                &row.meta.sha256,
+            ) {
+                prepared_attachment_blobs.insert(row.id, blob);
+                continue;
             }
             let bytes = fetch_attachment(row.id)?;
             ensure!(
@@ -3643,13 +3722,17 @@ impl Store {
                 }
             }
         }
+        let file_rows = self.rows_by_identity(snapshot, "file", notices)?;
         let mut prepared_file_blobs = BTreeMap::<i64, Vec<u8>>::new();
         for meta in &snapshot.files_meta {
-            if let Some((sha, blob)) = file_blobs.get(&meta.id) {
-                if *sha == meta.summary.sha256 {
-                    prepared_file_blobs.insert(meta.id, blob.clone());
-                    continue;
-                }
+            if let Some(blob) = reusable_blob(
+                &file_blobs,
+                file_rows.as_ref(),
+                meta.id,
+                &meta.summary.sha256,
+            ) {
+                prepared_file_blobs.insert(meta.id, blob);
+                continue;
             }
             let bytes = fetch_pdf(meta.id, meta.capture_id)?;
             ensure!(
@@ -8385,8 +8468,24 @@ impl Store {
         // and the main computer recognizes it. So are the proofs of the
         // items it names, in this library's frame, before it is sent.
         let uid = uuid::Uuid::new_v4().simple().to_string();
-        let refs = crate::idrefs::Refs::capture(&self.conn, &mutation, None)?
-            .map(|refs| with_target(refs, &mutation, target));
+        // The sources are settled ONCE, here, and the proofs taken in the
+        // same transaction, so that nothing can be purged in between (review
+        // R3); the fallback below queues this very mutation (review R7). A
+        // change that carries no sources takes no write lock: it reads, as
+        // it always did, and reaches the main computer while another
+        // connection writes (review R8).
+        let (mutation, refs) = if Store::carries_sources(&mutation) {
+            self.in_one_transaction(|store| {
+                let mutation = store.settle_sources(mutation)?;
+                let refs = crate::idrefs::Refs::capture(&store.conn, &mutation, None)?
+                    .map(|refs| with_target(refs, &mutation, target));
+                Ok((mutation, refs))
+            })?
+        } else {
+            let refs = crate::idrefs::Refs::capture(&self.conn, &mutation, None)?
+                .map(|refs| with_target(refs, &mutation, target));
+            (mutation, refs)
+        };
         let mut reached = false;
         let attempt = if self.host_known_unreachable() {
             Err(RpcError::Unreachable(
@@ -8643,7 +8742,7 @@ impl Store {
     /// nothing, and the next copy taken from the others took it away from
     /// this library too, without a card. Every write transaction the change
     /// runs nests in this one ([`crate::storage::write_tx`]).
-    fn queue_locally_as(
+    pub(crate) fn queue_locally_as(
         &mut self,
         actor: &str,
         mutation: IntranetMutation,
@@ -8682,6 +8781,14 @@ impl Store {
         identity: Option<(String, bool)>,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<(MutationReply, Result<()>)> {
+        // Inside the transaction that takes the proofs (review R3). One
+        // already sent under its identity (the fallback of a lost reply) was
+        // settled before that send, and is queued as it went (review R7).
+        let mutation = if identity.is_none() {
+            self.settle_sources(mutation)?
+        } else {
+            mutation
+        };
         let queued_mutation = self.prepare_mutation_for_outbox(mutation.clone());
         let base = self.snapshot_for_mutation(&queued_mutation);
         // The proofs of what the change and its base name, before it runs.
@@ -9049,6 +9156,57 @@ impl Store {
         self.item_version(kind, crate::work_templates::version_key(uid))
             .ok()
             .map(|m| m.version)
+    }
+
+    /// Whether a change carries sources (a draft, an analysis, a record of a
+    /// generation): the only ones [`Store::settle_sources`] looks at.
+    pub(crate) fn carries_sources(mutation: &IntranetMutation) -> bool {
+        matches!(
+            mutation,
+            IntranetMutation::SaveDraft { .. }
+                | IntranetMutation::SaveAnalysis { .. }
+                | IntranetMutation::RecordGeneration { .. }
+        )
+    }
+
+    /// The sources of a change that carries them, settled where its proofs
+    /// are taken, in the transaction that takes them (so that nothing can be
+    /// purged in between: review R3): one whose attachment this library no
+    /// longer has becomes its retired key (frozen rule 16), and every retired
+    /// source, whichever build stored it, takes the one inert shape (frozen
+    /// rule 16a: the filler of the record, no file). The change then has no
+    /// site for a dead attachment, and none that can fail apart from the
+    /// record's own.
+    pub(crate) fn settle_sources(
+        &self,
+        mut mutation: IntranetMutation,
+    ) -> Result<IntranetMutation> {
+        match &mut mutation {
+            IntranetMutation::SaveDraft {
+                document_id,
+                capture_id,
+                materials,
+                ..
+            } => {
+                crate::evidence::retire_dead_sources(
+                    &self.conn,
+                    materials,
+                    *document_id,
+                    *capture_id,
+                )?;
+            }
+            IntranetMutation::SaveAnalysis {
+                document_id,
+                analysis,
+            } => {
+                crate::evidence::retire_dead_in_analysis(&self.conn, analysis, *document_id)?;
+            }
+            IntranetMutation::RecordGeneration { record } => {
+                crate::work_templates::retire_dead_used_sources(&self.conn, record)?;
+            }
+            _ => {}
+        }
+        Ok(mutation)
     }
 
     /// The current stored state of the item a mutation is about to change.
