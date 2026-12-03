@@ -77,7 +77,7 @@ pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Journal retention: enough for a few weeks of one person's work.
 pub const MAX_JOURNAL_ENTRIES: usize = 500;
 pub const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
-const PBKDF2_ITERATIONS: u32 = 600_000;
+pub(crate) const PBKDF2_ITERATIONS: u32 = 600_000;
 const KEY_BYTES: usize = 32;
 const SALT_BYTES: usize = 16;
 const NONCE_BYTES: usize = 12;

@@ -67,6 +67,8 @@ pub mod plan_import;
 pub mod plan_revision;
 /// "Cópia portátil (com senha)": the library in one `.pontecopia` file.
 pub mod portable_copy;
+/// "Cópia portátil" format 2: the encrypted stream, in blocks (E4).
+pub mod portable_stream;
 pub mod projection;
 pub mod prompting;
 pub mod protection;
@@ -114,6 +116,9 @@ mod e3_tests;
 /// Review of E3 and of the fixes of E2 (tests only).
 #[cfg(test)]
 mod e3r_tests;
+/// E4 of the 0.54: the portable copy in streaming, format 2 (tests only).
+#[cfg(test)]
+mod e4_tests;
 #[cfg(test)]
 mod f1_inventory;
 #[cfg(test)]
@@ -227,6 +232,9 @@ pub mod idrefs;
 mod lixeira_tests;
 /// The adoption mapping of a mapped library (F3.0b).
 pub mod mapper;
+/// Tests only: the live heap bytes of the thread (a global allocator that counts).
+#[cfg(test)]
+mod mem_probe;
 /// N3a: the library at schema 23 and the consult mode (tests only).
 #[cfg(test)]
 mod n3a_tests;

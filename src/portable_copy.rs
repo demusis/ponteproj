@@ -2,54 +2,83 @@
 //! opens on any computer with the password the person chose.
 //!
 //! The content is the one the shared folder carries (the snapshot of every
-//! item, plus the bytes of the PDFs and attachments, packed by
-//! `sharedfolder::pack`), encrypted the same way (PBKDF2-HMAC-SHA256, then
-//! AES-256-GCM authenticating the header), but in a file of its own kind:
+//! item, plus the bytes of the PDFs and attachments), encrypted with a key
+//! made from the password (PBKDF2-HMAC-SHA256, then AES-256-GCM), but in a
+//! file of its own kind. There are two formats, told apart by the `formato`
+//! of the plain header line:
 //!
 //! ```text
 //! PONTE-COPIA1\n
-//! {"formato":1,"esquema":21,…,"sal":"…","nonce":"…"}\n
-//! <AES-256-GCM of the packed content>
+//! {"formato":…,"esquema":21,…,"sal":"…","nonce":"…",…}\n
+//! <the encrypted content>
 //! ```
 //!
-//! No sync reader accepts it (they all want `PONTE-SYNC1\n`, and say what this
-//! file is when they meet it; the phone compiles the same reader), and this
-//! reader refuses a sync file and a local copy, saying what to do instead.
+//! - **Format 2** (what this build writes; `portable_stream`): a stream of
+//!   records in blocks of 1 MiB, each sealed on its own, the file read and
+//!   written item by item, so a library of any size fits (the limit is the
+//!   free space of the disk, checked before anything is written). The records
+//!   are, in this order: the snapshot of the library without the files
+//!   (`M`), every PDF (`F`), every attachment (`A`) (each with its number
+//!   and its length), and the end (`Z`). Memory: the snapshot's rows (text)
+//!   and, besides them, one file at a time.
+//! - **Format 1** (what a 0.52 or 0.53 writes; still read): the whole content
+//!   packed by `sharedfolder::pack` and sealed as one piece, up to 512 MB.
 //!
-//! Exporting estimates the size before reading anything into memory and
-//! refuses early above [`MAX_LIBRARY_BYTES`]; the file is written aside and
-//! published under its final name without ever replacing a file. Importing
-//! reads the file once (bounded), authenticates it with the password and
-//! unpacks it before anything is created; only then a recovery library is
-//! built from it in a new, clean data folder (`recovery`), detached from any
-//! synchronization, to look at and then adopt.
+//! No sync reader accepts either (they all want `PONTE-SYNC1\n`, and say what
+//! this file is when they meet it; the phone compiles the same reader), and
+//! this reader refuses a sync file and a local copy, saying what to do
+//! instead. A 0.52 or 0.53 that meets a format 2 file reads the header line,
+//! sees the format and asks for an update.
+//!
+//! Exporting checks the free space of the disk of the file, then writes the
+//! file aside, in a temporary file of its own, and publishes it under its
+//! final name without ever replacing a file. Importing authenticates the
+//! whole file with the password (every block) before anything is created;
+//! then a recovery library is built from it in a private assembly folder
+//! (`recovery::build_in_new_folder`: `….montando`, outside the list of
+//! libraries), checked by `recovery::verify_sealed_strict` over the mounted
+//! library, and only then given its visible name. Any failure removes the
+//! assembly folder with everything in it.
 use crate::intranet::CabinetSnapshot;
+use crate::portable_stream::{Reader, Writer};
 use crate::recovery::{self, Built, Place};
-use crate::sharedfolder::{self, Payload, PORTABLE_MAGIC};
+use crate::sharedfolder::{self, PORTABLE_MAGIC};
 use crate::storage::Store;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// The format of the portable copy this build writes and reads.
-pub const FORMAT: u32 = 1;
+/// The format of the portable copy this build writes. It reads this one and
+/// [`FORMAT_1`].
+pub const FORMAT: u32 = crate::portable_stream::FORMAT_2;
+/// The format of the 0.52 and the 0.53: read, no longer written.
+pub const FORMAT_1: u32 = 1;
 /// The extension of the file.
 pub const EXTENSION: &str = "pontecopia";
-/// The largest file read or written (the same bound as the shared folder's).
+/// The largest file of format 1 read (the same bound as the shared folder's).
+/// Format 2 has none: its limit is the space of the disk.
 pub const MAX_FILE_BYTES: u64 = sharedfolder::MAX_FILE_BYTES;
-/// The largest library exported, measured as the bytes of every value the
-/// export carries (sealed as stored, so a little more than the content), in
-/// the very read snapshot that is exported, before anything is read into
-/// memory. The export holds the content about three times at its peak (the
-/// items, their serialized form and the packed, encrypted body; the file is
-/// then written from that body): 200 MB of content keeps the peak near
-/// 600 MB.
-pub const MAX_LIBRARY_BYTES: u64 = 200 * 1024 * 1024;
-const SALT_BYTES: usize = 16;
 const NONCE_BYTES: usize = 12;
+/// What is added to the size of the content to know the space an export
+/// needs: a quarter (the records and the blocks, the text of the snapshot
+/// as JSON) and a fixed margin.
+const EXPORT_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
+/// What an import needs, in files' worth: the library is built in a single
+/// transaction (the journal grows with it) beside the file read, plus a
+/// margin.
+const IMPORT_FACTOR: u64 = 2;
+const IMPORT_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The kinds of record of the stream of format 2.
+const REC_META: u8 = b'M';
+const REC_PDF: u8 = b'F';
+const REC_ATTACHMENT: u8 = b'A';
+const REC_END: u8 = b'Z';
+/// The longest record of snapshot read (the rows of text, as JSON).
+const MAX_META_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// What travels besides the items, in the portable copy's own section (never
 /// in a sync file).
@@ -60,6 +89,21 @@ struct Extras {
     /// deleted for good afterwards.
     #[serde(default)]
     recibos_de_importacao: Vec<(String, String, String)>,
+}
+
+/// The first record of format 2, as written: the snapshot without the bytes
+/// of the files, and the extras.
+#[derive(Serialize)]
+struct MetaOut<'a> {
+    snapshot: &'a CabinetSnapshot,
+    extras: &'a Extras,
+}
+
+/// The first record of format 2, as read.
+#[derive(Deserialize)]
+struct MetaIn {
+    snapshot: CabinetSnapshot,
+    extras: Extras,
 }
 
 /// What does not travel in a portable copy, as the card says it.
@@ -73,7 +117,10 @@ pub const NOT_CARRIED: &[&str] = &[
     "as preferências locais: prazo da Lixeira, atendimentos automáticos e os modelos pessoais antigos",
 ];
 
-/// The plain part of the file (authenticated with the content).
+/// The plain part of a file of format 1 (authenticated with the content).
+/// The header of format 2 carries these same fields (see
+/// `portable_stream::Header2`), which is why a reader of format 1 gets as
+/// far as the `formato`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     pub formato: u32,
@@ -107,7 +154,8 @@ pub fn validate_password(password: &str) -> Result<()> {
 }
 
 /// The bytes of every value the export carries, read inside the caller's
-/// read transaction (the same state that is then exported).
+/// read transaction (the same state that is then exported). It sizes the
+/// file, to know the space it needs; it is no limit.
 fn content_bytes(conn: &rusqlite::Connection) -> Result<u64> {
     let mut total = 0u64;
     let tables = crate::intranet::LIBRARY_INVENTORY
@@ -133,12 +181,38 @@ fn content_bytes(conn: &rusqlite::Connection) -> Result<u64> {
     Ok(total)
 }
 
-fn too_big(bytes: u64, limit: u64) -> String {
-    format!(
-        "O acervo tem cerca de {} MB de conteúdo, mais do que cabe numa cópia portátil (até {} MB). Nada foi gravado. Use «Fazer cópia agora» (que só abre nesta conta do Windows) ou leve para a Lixeira e esvazie PDFs e anexos de que não precisa mais.",
-        bytes.div_ceil(1024 * 1024),
-        limit / (1024 * 1024)
-    )
+fn megabytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1024 * 1024)
+}
+
+/// Whether `place` has `needed` bytes free, before anything is written
+/// there. A volume that cannot be measured is a refusal, not a guess.
+fn ensure_free_space(
+    needed: u64,
+    place: &Path,
+    free_space: &dyn Fn(&Path) -> std::io::Result<u64>,
+    what: &str,
+    nothing: &str,
+) -> Result<()> {
+    let place = if place.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        place
+    };
+    let free = free_space(place).map_err(|error| {
+        anyhow::anyhow!(
+            "Não foi possível conferir o espaço livre em {} ({error}). {nothing}",
+            place.display()
+        )
+    })?;
+    ensure!(
+        free >= needed,
+        "Não há espaço livre suficiente em {} {what}: precisa de cerca de {} MB e há {} MB. {nothing} Libere espaço ou escolha outro disco.",
+        place.display(),
+        megabytes(needed),
+        free / (1024 * 1024)
+    );
+    Ok(())
 }
 
 /// Every task of the library travels, read strictly: the snapshot leaves out
@@ -193,62 +267,12 @@ fn ensure_trash_is_whole(snapshot: &CabinetSnapshot) -> Result<()> {
     Ok(())
 }
 
-/// The header line and the encrypted body of the file (magic, header line,
-/// body). The body is `[u64 n][n bytes of the packed items][u64 m][m bytes of
-/// the extras]`, encrypted in place: no second copy of it is made.
-fn seal_file(
-    password: &str,
-    esquema: i64,
-    gravada_por: &str,
-    gravada_em: &str,
-    payload: &Payload,
-    blobs: &sharedfolder::Blobs,
-    extras: &Extras,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let salt = sharedfolder::random(SALT_BYTES)?;
-    let nonce_bytes = sharedfolder::random(NONCE_BYTES)?;
-    let header = Header {
-        formato: FORMAT,
-        esquema,
-        gravada_em: gravada_em.to_owned(),
-        gravada_por: gravada_por.to_owned(),
-        documentos: payload.snapshot.documents.len(),
-        sal: STANDARD.encode(&salt),
-        nonce: STANDARD.encode(&nonce_bytes),
-    };
-    let header_bytes = serde_json::to_vec(&header)?;
-    ensure!(
-        !header_bytes.contains(&b'\n'),
-        "Não foi possível montar a cópia portátil."
-    );
-    let packed = sharedfolder::pack(payload, blobs)?;
-    let extras = serde_json::to_vec(extras)?;
-    let mut body = Vec::with_capacity(16 + packed.len() + extras.len() + 16);
-    body.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    body.extend_from_slice(&packed);
-    drop(packed);
-    body.extend_from_slice(&(extras.len() as u64).to_le_bytes());
-    body.extend_from_slice(&extras);
-    let key = ring::aead::LessSafeKey::new(
-        ring::aead::UnboundKey::new(
-            &ring::aead::AES_256_GCM,
-            &sharedfolder::derive_key(password, &salt),
-        )
-        .map_err(|_| anyhow::anyhow!("Senha da cópia portátil inválida."))?,
-    );
-    let nonce = ring::aead::Nonce::try_assume_unique_for_key(&nonce_bytes)
-        .map_err(|_| anyhow::anyhow!("Não foi possível proteger a cópia portátil."))?;
-    key.seal_in_place_append_tag(nonce, ring::aead::Aad::from(&header_bytes), &mut body)
-        .map_err(|_| anyhow::anyhow!("Não foi possível proteger a cópia portátil."))?;
-    Ok((header_bytes, body))
-}
-
-/// Writes `parts` one after the other in a new file at `path`, without ever
-/// replacing a file: written to a temporary file of its own beside it,
-/// flushed, then given its name by a move that fails when the name is taken
+/// Writes a new file at `path` without ever replacing a file: `fill` writes
+/// it to a temporary file of its own beside it, which is flushed and then
+/// given its name by a move that fails when the name is taken
 /// (`atomic_file::move_no_replace`). On any failure the temporary file goes
 /// and nothing is left under the name.
-fn write_new(path: &Path, parts: &[&[u8]]) -> Result<()> {
+fn write_new_with<T>(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> Result<T>) -> Result<T> {
     let exists = || {
         anyhow::anyhow!(
             "Já existe um arquivo em {}; escolha outro nome (o Ponte nunca grava por cima de um arquivo).",
@@ -266,27 +290,34 @@ fn write_new(path: &Path, parts: &[&[u8]]) -> Result<()> {
         ".ponte-copia-{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    let written = (|| -> std::io::Result<()> {
+    let disk = |error: anyhow::Error| {
+        if error.downcast_ref::<std::io::Error>().is_some() {
+            error.context(format!(
+                "Não foi possível gravar a cópia portátil em {} (o disco tem espaço e permite gravar?).",
+                parent.display()
+            ))
+        } else {
+            error
+        }
+    };
+    let written = (|| -> Result<T> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        for part in parts {
-            file.write_all(part)?;
-        }
-        file.sync_all()
+        let value = fill(&mut file)?;
+        file.sync_all()?;
+        Ok(value)
     })();
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error).with_context(|| {
-            format!(
-                "Não foi possível gravar a cópia portátil em {} (o disco tem espaço e permite gravar?).",
-                parent.display()
-            )
-        });
-    }
+    let value = match written {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(disk(error));
+        }
+    };
     match crate::atomic_file::move_no_replace(&temp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(value),
         Err(error) => {
             let _ = std::fs::remove_file(&temp);
             if error.kind() == std::io::ErrorKind::AlreadyExists
@@ -305,22 +336,51 @@ fn write_new(path: &Path, parts: &[&[u8]]) -> Result<()> {
     }
 }
 
-/// "Exportar cópia portátil…": the library at `database` in a new file at
-/// `path`, encrypted with `password`. The library is only read, in one read
-/// transaction: the size is measured in it before anything is read into
-/// memory, and the snapshot, the bytes of the files and the import receipts
-/// all come from that same state.
-pub fn export(database: &Path, path: &Path, password: &str) -> Result<Exported> {
-    export_limited(database, path, password, MAX_LIBRARY_BYTES, &|| {})
+/// [`write_new_with`] for parts already in memory.
+#[cfg(test)]
+fn write_new(path: &Path, parts: &[&[u8]]) -> Result<()> {
+    write_new_with(path, |file| {
+        for part in parts {
+            file.write_all(part)?;
+        }
+        Ok(())
+    })
 }
 
-/// [`export`] with the limit given and a step run right after the size was
-/// measured (the tests commit a change there, from another connection).
-fn export_limited(
+/// One record of the stream: the kind, a number, the length, the bytes.
+fn put_record<W: Write>(writer: &mut Writer<W>, kind: u8, id: i64, data: &[u8]) -> Result<()> {
+    writer.put(&[kind])?;
+    writer.put(&id.to_le_bytes())?;
+    writer.put(&(data.len() as u64).to_le_bytes())?;
+    writer.put(data)
+}
+
+/// "Exportar cópia portátil…": the library at `database` in a new file at
+/// `path`, encrypted with `password`, in format 2. The library is only read,
+/// in one read transaction held until the file is written: the size is
+/// measured in it (to check the free space of the disk), and the snapshot,
+/// every file's bytes and the import receipts all come from that same state.
+/// The files go one at a time.
+pub fn export(database: &Path, path: &Path, password: &str) -> Result<Exported> {
+    export_tuned(
+        database,
+        path,
+        password,
+        crate::portable_stream::BLOCK_BYTES,
+        &crate::auto_backup::free_space,
+        &|| {},
+    )
+}
+
+/// [`export`] with the size of the blocks and the measure of the free space
+/// given, and a step run right after the size was measured (the tests commit
+/// a change there, from another connection).
+pub(crate) fn export_tuned(
     database: &Path,
     path: &Path,
     password: &str,
-    limit: u64,
+    block: usize,
+    free_space: &dyn Fn(&Path) -> std::io::Result<u64>,
     after_measure: &dyn Fn(),
 ) -> Result<Exported> {
     validate_password(password)?;
@@ -344,7 +404,14 @@ fn export_limited(
     // The first read of the transaction: from here on it sees one state.
     let measured = content_bytes(&store.conn)?;
     after_measure();
-    ensure!(measured <= limit, "{}", too_big(measured, limit));
+    // The volume of the file: the content, a quarter more and a margin.
+    ensure_free_space(
+        measured + measured / 4 + EXPORT_MARGIN_BYTES,
+        path.parent().unwrap_or(Path::new("")),
+        free_space,
+        "para a cópia portátil",
+        "Nada foi gravado.",
+    )?;
     // A library of schema 22 sends the identity of every item and the epoch
     // of its identities along (F2b): the library made from the copy keeps
     // them.
@@ -356,7 +423,6 @@ fn export_limited(
     };
     ensure_trash_is_whole(&snapshot)?;
     ensure_every_task_travels(&store, &snapshot)?;
-    let blobs = crate::intranet::collect_blobs(&store, &snapshot)?;
     let extras = Extras {
         recibos_de_importacao: store
             .conn
@@ -366,40 +432,56 @@ fn export_limited(
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?,
     };
-    drop(read);
     let documents = snapshot.documents.len();
-    let payload = Payload {
-        snapshot,
-        applied: Vec::new(),
-        journal: Vec::new(),
-        refs_since: None,
-    };
+    let pdfs: Vec<(i64, i64)> = snapshot
+        .files_meta
+        .iter()
+        .map(|meta| (meta.id, meta.capture_id))
+        .collect();
+    let attachments: Vec<i64> = snapshot.attachments.iter().map(|row| row.id).collect();
+    let meta = serde_json::to_vec(&MetaOut {
+        snapshot: &snapshot,
+        extras: &extras,
+    })?;
+    drop(snapshot);
     let written_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let (header, body) = seal_file(
-        password,
-        crate::storage::SCHEMA_VERSION,
-        &member,
-        &written_at,
-        &payload,
-        &blobs,
-        &extras,
-    )?;
-    drop((payload, blobs));
-    let total = (PORTABLE_MAGIC.len() + header.len() + 1 + body.len()) as u64;
-    ensure!(
-        total <= MAX_FILE_BYTES,
-        "{}",
-        too_big(total, MAX_FILE_BYTES)
-    );
-    write_new(path, &[PORTABLE_MAGIC, &header, b"\n", &body])?;
+    let store = &store;
+    let bytes = write_new_with(path, move |file| {
+        let mut writer = Writer::create(
+            file,
+            password,
+            crate::storage::SCHEMA_VERSION,
+            &written_at,
+            &member,
+            documents,
+            block,
+        )?;
+        put_record(&mut writer, REC_META, 0, &meta)?;
+        drop(meta);
+        for (id, capture_id) in pdfs {
+            put_record(&mut writer, REC_PDF, id, &store.pdf_bytes(id, capture_id)?)?;
+        }
+        for id in attachments {
+            put_record(
+                &mut writer,
+                REC_ATTACHMENT,
+                id,
+                &store.attachment_bytes(id)?.1,
+            )?;
+        }
+        put_record(&mut writer, REC_END, 0, &[])?;
+        Ok(writer.finish()?.1)
+    })?;
+    drop(read);
     Ok(Exported {
         path: path.to_path_buf(),
-        bytes: total,
+        bytes,
         documents,
     })
 }
 
-/// An authenticated, unpacked portable copy (nothing written anywhere yet).
+/// An authenticated, unpacked portable copy of format 1 (nothing written
+/// anywhere yet).
 pub struct Opened {
     pub header: Header,
     pub snapshot: CabinetSnapshot,
@@ -407,11 +489,13 @@ pub struct Opened {
     extras: Extras,
 }
 
-const DAMAGED: &str = "A cópia portátil está incompleta ou danificada (o arquivo terminou de ser copiado?). Nada foi criado.";
+pub(crate) const DAMAGED: &str = "A cópia portátil está incompleta ou danificada (o arquivo terminou de ser copiado?). Nada foi criado.";
+const NEWER: &str = "Esta cópia portátil foi gravada por uma versão mais nova do Ponte. Atualize o Ponte e tente de novo. Nada foi criado.";
 
-/// Reads the file once, from one handle, at most [`MAX_FILE_BYTES`], and
-/// opens it with `password`. Refuses what is not a portable copy, saying what
-/// it is. Writes nothing.
+/// Reads a file of format 1 once, from one handle, at most
+/// [`MAX_FILE_BYTES`], and opens it with `password`. Refuses what is not a
+/// portable copy, saying what it is. Writes nothing. ([`import`] decides
+/// the format; a file of format 2 is refused here as one of a newer Ponte.)
 pub fn open(path: &Path, password: &str) -> Result<Opened> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -423,16 +507,7 @@ pub fn open(path: &Path, password: &str) -> Result<Opened> {
         MAX_FILE_BYTES / (1024 * 1024)
     );
     if !bytes.starts_with(PORTABLE_MAGIC) {
-        if bytes.starts_with(sharedfolder::SYNC_MAGIC) {
-            bail!(recovery::SYNC_HINT);
-        }
-        if bytes.starts_with(b"SQLite format 3\0") {
-            bail!("Este arquivo é uma cópia deste computador (.sqlite3), não uma cópia portátil. Use «Restaurar cópia…» em Ajustes ▸ Cópia de segurança. Nada foi criado.");
-        }
-        bail!(
-            "{} não é uma cópia portátil do Ponte. Nada foi criado.",
-            path.display()
-        );
+        refuse_other_file(&bytes, path)?;
     }
     let rest = &bytes[PORTABLE_MAGIC.len()..];
     let line_end = rest
@@ -442,10 +517,7 @@ pub fn open(path: &Path, password: &str) -> Result<Opened> {
         .context(DAMAGED)?;
     let header_bytes = &rest[..line_end];
     let header: Header = serde_json::from_slice(header_bytes).context(DAMAGED)?;
-    ensure!(
-        header.formato == FORMAT,
-        "Esta cópia portátil foi gravada por uma versão mais nova do Ponte. Atualize o Ponte e tente de novo. Nada foi criado."
-    );
+    ensure!(header.formato == FORMAT_1, NEWER);
     ensure!(
         header.esquema <= crate::storage::SCHEMA_VERSION,
         "Esta cópia portátil foi feita por uma versão mais nova do Ponte (versão {} do acervo; este Ponte conhece até a {}). Atualize o Ponte e tente de novo. Nada foi criado.",
@@ -514,13 +586,120 @@ pub fn open(path: &Path, password: &str) -> Result<Opened> {
     })
 }
 
-/// "Importar cópia portátil…": authenticates and unpacks the file first,
-/// then builds a recovery library from it in a new, clean data folder,
-/// detached from any synchronization. A wrong password, a damaged file or
-/// anything that is not a portable copy creates nothing.
+/// A file that does not start as a portable copy, said for what it is.
+fn refuse_other_file(start: &[u8], path: &Path) -> Result<()> {
+    if start.starts_with(sharedfolder::SYNC_MAGIC) {
+        bail!(recovery::SYNC_HINT);
+    }
+    if start.starts_with(b"SQLite format 3\0") {
+        bail!("Este arquivo é uma cópia deste computador (.sqlite3), não uma cópia portátil. Use «Restaurar cópia…» em Ajustes ▸ Cópia de segurança. Nada foi criado.");
+    }
+    bail!(
+        "{} não é uma cópia portátil do Ponte. Nada foi criado.",
+        path.display()
+    )
+}
+
+/// What `import` looks at first in the plain header line.
+#[derive(Deserialize)]
+struct Peek {
+    formato: u32,
+}
+
+/// "Importar cópia portátil…": authenticates the whole file first (format 2:
+/// every block, one at a time; format 1: the one piece), then builds a
+/// recovery library from it in a new, clean data folder, detached from any
+/// synchronization. A wrong password, a damaged or cut file or anything that
+/// is not a portable copy creates nothing.
 pub fn import(path: &Path, password: &str, place: &Place, now: NaiveDateTime) -> Result<Built> {
-    let opened = open(path, password)?;
-    let copia_de = chrono::DateTime::parse_from_rfc3339(&opened.header.gravada_em)
+    import_tuned(path, password, place, now, &crate::auto_backup::free_space)
+}
+
+/// [`import`] with the measure of the free space given.
+pub(crate) fn import_tuned(
+    path: &Path,
+    password: &str,
+    place: &Place,
+    now: NaiveDateTime,
+    free_space: &dyn Fn(&Path) -> std::io::Result<u64>,
+) -> Result<Built> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Não foi possível ler {}.", path.display()))?;
+    let mut input = BufReader::new(file);
+    let mut start = Vec::new();
+    (&mut input).take(16).read_to_end(&mut start)?;
+    if !start.starts_with(PORTABLE_MAGIC) {
+        refuse_other_file(&start, path)?;
+    }
+    input.seek(SeekFrom::Start(PORTABLE_MAGIC.len() as u64))?;
+    let mut line = Vec::new();
+    (&mut input)
+        .take(64 * 1024 + 1)
+        .read_until(b'\n', &mut line)?;
+    ensure!(line.last() == Some(&b'\n'), DAMAGED);
+    let format = serde_json::from_slice::<Peek>(&line)
+        .context(DAMAGED)?
+        .formato;
+    let length = std::fs::metadata(path)
+        .with_context(|| format!("Não foi possível ler {}.", path.display()))?
+        .len();
+    match format {
+        FORMAT_1 | crate::portable_stream::FORMAT_2 => {
+            ensure_free_space(
+                length * IMPORT_FACTOR + IMPORT_MARGIN_BYTES,
+                &place.parent(),
+                free_space,
+                "para montar o acervo",
+                "Nada foi criado.",
+            )?;
+        }
+        _ => {}
+    }
+    match format {
+        FORMAT_1 => {
+            drop(input);
+            import_format_1(path, password, place, now)
+        }
+        crate::portable_stream::FORMAT_2 => {
+            input.seek(SeekFrom::Start(0))?;
+            import_format_2(input, path, password, place, now)
+        }
+        0 => bail!(DAMAGED),
+        _ => bail!(NEWER),
+    }
+}
+
+/// The import receipts and the numbers of the library, in the transaction
+/// that fills it.
+fn finish_receipts(extras: &Extras) -> impl FnOnce(&rusqlite::Transaction) -> Result<()> + '_ {
+    move |tx| {
+        // The numbers of this library are its own reference.
+        crate::idmap::reset_frame(tx, true)?;
+        // Imports already completed stay completed.
+        for (request, manifest, completed) in &extras.recibos_de_importacao {
+            tx.execute(
+                "INSERT OR IGNORE INTO import_receipts(request_id,manifest,completed_at,state) VALUES(?1,?2,?3,'done')",
+                rusqlite::params![request, manifest, completed],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The assembly and the publication, the same for both formats: a private
+/// folder, the snapshot applied by `apply`, the recovery steps with the
+/// strict check of the mounted library, and only then the visible name.
+#[allow(clippy::too_many_arguments)]
+fn mount(
+    path: &Path,
+    place: &Place,
+    now: NaiveDateTime,
+    esquema: i64,
+    gravada_em: &str,
+    snapshot: &CabinetSnapshot,
+    apply: impl FnOnce(&mut Store) -> Result<()>,
+) -> Result<Built> {
+    let copia_de = chrono::DateTime::parse_from_rfc3339(gravada_em)
         .map(|t| {
             t.with_timezone(&chrono::Local)
                 .naive_local()
@@ -528,32 +707,17 @@ pub fn import(path: &Path, password: &str, place: &Place, now: NaiveDateTime) ->
                 .to_string()
         })
         .unwrap_or_default();
-    if !opened.snapshot.idents.is_empty() {
-        crate::idents::check_triples(&opened.snapshot)?;
+    if !snapshot.idents.is_empty() {
+        crate::idents::check_triples(snapshot)?;
     }
     recovery::build_in_new_folder(place, now, |folder| {
         let db = crate::paths::db_path_in(folder);
         {
             let mut store = Store::open(&db)?;
-            let blobs = &opened.blobs;
-            store.apply_snapshot_and(
-                &opened.snapshot,
-                |file_id, _| blobs.pdfs.get(&file_id).cloned().context(DAMAGED),
-                |id| blobs.attachments.get(&id).cloned().context(DAMAGED),
-                |tx| {
-                    // The numbers of this library are its own reference.
-                    crate::idmap::reset_frame(tx, true)?;
-                    // Imports already completed stay completed.
-                    for (request, manifest, completed) in &opened.extras.recibos_de_importacao {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO import_receipts(request_id,manifest,completed_at,state) VALUES(?1,?2,?3,'done')",
-                            rusqlite::params![request, manifest, completed],
-                        )?;
-                    }
-                    Ok(())
-                },
-            )?;
+            apply(&mut store)?;
         }
+        #[cfg(test)]
+        AFTER_APPLY.with(|hook| hook.borrow().as_ref().map(|step| step(folder)).transpose())?;
         let marker = recovery::finish_recovery_library(
             folder,
             &db,
@@ -562,23 +726,252 @@ pub fn import(path: &Path, password: &str, place: &Place, now: NaiveDateTime) ->
                 tipo: "copia-portatil",
                 origem: path,
                 copia_de,
-                esquema: opened.header.esquema,
+                esquema,
             },
             now,
         )?;
         // The epoch the copy carried stays with its identities (the
         // recovery cleared the origin: the library is provisional).
-        if !opened.snapshot.ident_epoch.is_empty() {
+        if !snapshot.ident_epoch.is_empty() {
             let store = Store::open(&db)?;
             crate::idents::set_origin(
                 &store.conn,
                 "provisional",
                 None,
-                Some(&opened.snapshot.ident_epoch),
+                Some(&snapshot.ident_epoch),
             )?;
         }
         Ok(marker)
     })
+}
+
+/// A file of format 1: read whole, opened, applied.
+fn import_format_1(
+    path: &Path,
+    password: &str,
+    place: &Place,
+    now: NaiveDateTime,
+) -> Result<Built> {
+    let opened = open(path, password)?;
+    mount(
+        path,
+        place,
+        now,
+        opened.header.esquema,
+        &opened.header.gravada_em,
+        &opened.snapshot,
+        |store| {
+            let blobs = &opened.blobs;
+            store.apply_snapshot_and(
+                &opened.snapshot,
+                |file_id, _| blobs.pdfs.get(&file_id).cloned().context(DAMAGED),
+                |id| blobs.attachments.get(&id).cloned().context(DAMAGED),
+                finish_receipts(&opened.extras),
+            )
+        },
+    )
+}
+
+/// The kind, the number and the length of the next record of the stream.
+fn read_record_head<R: BufRead + Seek>(reader: &mut Reader<R>) -> Result<(u8, i64, u64)> {
+    let mut head = [0u8; 17];
+    reader.read_exact(&mut head)?;
+    let id = i64::from_le_bytes(head[1..9].try_into().expect("8 bytes"));
+    let length = u64::from_le_bytes(head[9..17].try_into().expect("8 bytes"));
+    Ok((head[0], id, length))
+}
+
+/// `length` bytes of the stream, taken a block at a time so a length that
+/// lies cannot ask for more memory than the stream has.
+fn read_record_bytes<R: BufRead + Seek>(reader: &mut Reader<R>, length: u64) -> Result<Vec<u8>> {
+    // A file is of a known, small size: its room is made at once.
+    let mut bytes = Vec::with_capacity(length.min(16 * 1024 * 1024) as usize);
+    let mut left = length;
+    while left > 0 {
+        let take = left.min(crate::portable_stream::BLOCK_BYTES as u64) as usize;
+        let at = bytes.len();
+        bytes.resize(at + take, 0);
+        reader.read_exact(&mut bytes[at..])?;
+        left -= take as u64;
+    }
+    Ok(bytes)
+}
+
+/// The next record, which must be a file of `kind` numbered `id`: its bytes,
+/// the one file in memory.
+fn next_file<R: BufRead + Seek>(
+    reader: &std::cell::RefCell<Reader<R>>,
+    kind: u8,
+    id: i64,
+) -> Result<Vec<u8>> {
+    let mut reader = reader.borrow_mut();
+    let (found, number, length) = read_record_head(&mut reader)?;
+    ensure!(found == kind && number == id, DAMAGED);
+    ensure!(
+        length <= crate::files::MAX_FILE_BYTES.max(crate::attachments::MAX_ATTACHMENT_BYTES) as u64,
+        DAMAGED
+    );
+    read_record_bytes(&mut reader, length)
+}
+
+/// A file of format 2: every block authenticated before anything is made,
+/// then the snapshot, and the PDFs and attachments as their rows are
+/// written; the library is assembled privately and checked before it is
+/// given its name.
+fn import_format_2<R: BufRead + Seek>(
+    input: R,
+    path: &Path,
+    password: &str,
+    place: &Place,
+    now: NaiveDateTime,
+) -> Result<Built> {
+    let mut reader = Reader::open(input, password)?;
+    // The whole stream is authenticated first (the password, every block,
+    // the end): nothing is made from a stream that is not whole.
+    reader.verify_all()?;
+    reader.rewind()?;
+    let header = reader.header().clone();
+    let (kind, _, length) = read_record_head(&mut reader)?;
+    ensure!(kind == REC_META && length <= MAX_META_BYTES, DAMAGED);
+    let meta: MetaIn = serde_json::from_slice(&read_record_bytes(&mut reader, length)?)
+        .map_err(|_| anyhow::anyhow!(DAMAGED))?;
+    let reader = std::cell::RefCell::new(reader);
+    mount(
+        path,
+        place,
+        now,
+        header.esquema,
+        &header.gravada_em,
+        &meta.snapshot,
+        |store| {
+            store.apply_snapshot_streamed(
+                &meta.snapshot,
+                |id, _| next_file(&reader, REC_PDF, id),
+                |id| next_file(&reader, REC_ATTACHMENT, id),
+                finish_receipts(&meta.extras),
+            )?;
+            // Nothing but the end follows.
+            let mut reader = reader.borrow_mut();
+            let (kind, id, length) = read_record_head(&mut reader)?;
+            ensure!(
+                kind == REC_END && id == 0 && length == 0 && reader.at_end()?,
+                DAMAGED
+            );
+            Ok(())
+        },
+    )
+}
+
+/// Tests: [`export`] in format 1, as a 0.53 writes it.
+#[cfg(test)]
+pub(crate) fn export_v1(database: &Path, path: &Path, password: &str) -> Result<Exported> {
+    validate_password(password)?;
+    let store = Store::open_service(database)?;
+    let member = store
+        .load_intranet_config()
+        .map(|c| c.member_name)
+        .unwrap_or_default();
+    let read = store.conn.unchecked_transaction()?;
+    let snapshot = if crate::idents::has_idents(&store.conn)? {
+        let epoch = crate::idents::origin(&store.conn)?.2.unwrap_or_default();
+        store.export_with_idents(&epoch)?
+    } else {
+        store.export_snapshot()?
+    };
+    ensure_trash_is_whole(&snapshot)?;
+    ensure_every_task_travels(&store, &snapshot)?;
+    let blobs = crate::intranet::collect_blobs(&store, &snapshot)?;
+    let extras = Extras {
+        recibos_de_importacao: store
+            .conn
+            .prepare(
+                "SELECT request_id, manifest, completed_at FROM import_receipts WHERE state='done' ORDER BY request_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    drop(read);
+    let documents = snapshot.documents.len();
+    let payload = sharedfolder::Payload {
+        snapshot,
+        applied: Vec::new(),
+        journal: Vec::new(),
+        refs_since: None,
+    };
+    let written_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (header, body) = seal_file_v1(
+        password,
+        crate::storage::SCHEMA_VERSION,
+        &member,
+        &written_at,
+        &payload,
+        &blobs,
+        &extras,
+    )?;
+    let total = (PORTABLE_MAGIC.len() + header.len() + 1 + body.len()) as u64;
+    write_new(path, &[PORTABLE_MAGIC, &header, b"\n", &body])?;
+    Ok(Exported {
+        path: path.to_path_buf(),
+        bytes: total,
+        documents,
+    })
+}
+
+/// The header line and the encrypted body of a file of format 1 (magic,
+/// header line, body). The body is `[u64 n][n bytes of the packed items][u64
+/// m][m bytes of the extras]`, encrypted in place.
+#[cfg(test)]
+fn seal_file_v1(
+    password: &str,
+    esquema: i64,
+    gravada_por: &str,
+    gravada_em: &str,
+    payload: &sharedfolder::Payload,
+    blobs: &sharedfolder::Blobs,
+    extras: &Extras,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let salt = sharedfolder::random(16)?;
+    let nonce_bytes = sharedfolder::random(NONCE_BYTES)?;
+    let header = Header {
+        formato: FORMAT_1,
+        esquema,
+        gravada_em: gravada_em.to_owned(),
+        gravada_por: gravada_por.to_owned(),
+        documentos: payload.snapshot.documents.len(),
+        sal: STANDARD.encode(&salt),
+        nonce: STANDARD.encode(&nonce_bytes),
+    };
+    let header_bytes = serde_json::to_vec(&header)?;
+    let packed = sharedfolder::pack(payload, blobs)?;
+    let extras = serde_json::to_vec(extras)?;
+    let mut body = Vec::with_capacity(16 + packed.len() + extras.len() + 16);
+    body.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    body.extend_from_slice(&packed);
+    body.extend_from_slice(&(extras.len() as u64).to_le_bytes());
+    body.extend_from_slice(&extras);
+    let key = ring::aead::LessSafeKey::new(
+        ring::aead::UnboundKey::new(
+            &ring::aead::AES_256_GCM,
+            &sharedfolder::derive_key(password, &salt),
+        )
+        .map_err(|_| anyhow::anyhow!("Senha da cópia portátil inválida."))?,
+    );
+    let nonce = ring::aead::Nonce::try_assume_unique_for_key(&nonce_bytes)
+        .map_err(|_| anyhow::anyhow!("Não foi possível proteger a cópia portátil."))?;
+    key.seal_in_place_append_tag(nonce, ring::aead::Aad::from(&header_bytes), &mut body)
+        .map_err(|_| anyhow::anyhow!("Não foi possível proteger a cópia portátil."))?;
+    Ok((header_bytes, body))
+}
+
+#[cfg(test)]
+type AfterApply = Box<dyn Fn(&Path) -> Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a step run on the mounted folder right after the items are in
+    /// it, before the strict check (it may fail the import).
+    pub(crate) static AFTER_APPLY: std::cell::RefCell<Option<AfterApply>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -913,20 +1306,27 @@ mod tests {
             .unwrap();
     }
 
+    fn plenty(_: &Path) -> std::io::Result<u64> {
+        Ok(u64::MAX / 2)
+    }
+
+    /// There is no limit of size any more, only the free space of the disk of
+    /// the file, checked before anything is written.
     #[test]
-    fn a_library_over_the_limit_is_refused_before_it_is_read() {
+    fn the_free_space_of_the_disk_is_the_only_limit() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("acervo.sqlite3");
         attachment_of(&db, "SEFAZ-PRO-2026/00001", 300 * 1024);
         let file = dir.path().join("acervo.pontecopia");
-        let error = export_limited(&db, &file, PASSWORD, 256 * 1024, &|| {})
+        let small = |_: &Path| Ok(8 * 1024 * 1024);
+        let error = export_tuned(&db, &file, PASSWORD, 4096, &small, &|| {})
             .unwrap_err()
             .to_string();
-        assert!(error.contains("mais do que cabe"), "{error}");
+        assert!(error.contains("espaço livre"), "{error}");
         assert!(!file.exists());
         assert!(folders(dir.path()).iter().all(|n| !n.ends_with(".tmp")));
-        // Under the limit, it goes.
-        export_limited(&db, &file, PASSWORD, 2 * 1024 * 1024, &|| {}).unwrap();
+        // With room, it goes.
+        export_tuned(&db, &file, PASSWORD, 4096, &plenty, &|| {}).unwrap();
         assert!(file.exists());
     }
 
@@ -942,7 +1342,7 @@ mod tests {
         // connection, the browser for instance): it is not in this export,
         // which is exactly the state that was measured.
         let late = || attachment_of(&db, "SEFAZ-PRO-2026/00002", 400 * 1024);
-        export_limited(&db, &file, PASSWORD, 256 * 1024, &late).unwrap();
+        export_tuned(&db, &file, PASSWORD, 4096, &plenty, &late).unwrap();
         let other = dir.path().join("outro").join("PonteProj");
         std::fs::create_dir_all(&other).unwrap();
         let built = import(&file, PASSWORD, &Place::new(Some(&other), &other), now()).unwrap();
@@ -1001,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    fn the_import_receipts_count_in_the_size_of_the_copy() {
+    fn the_import_receipts_count_in_the_space_the_copy_needs() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("acervo.sqlite3");
         let store = Store::open(&db).unwrap();
@@ -1017,10 +1417,13 @@ mod tests {
         }
         drop(store);
         let file = dir.path().join("acervo.pontecopia");
-        let error = export_limited(&db, &file, PASSWORD, 128 * 1024, &|| {})
+        // The room is the fixed margin and a little: the receipts (about
+        // 300 KB with what goes around them) are what does not fit.
+        let room = |_: &Path| Ok(EXPORT_MARGIN_BYTES + 100 * 1024);
+        let error = export_tuned(&db, &file, PASSWORD, 4096, &room, &|| {})
             .unwrap_err()
             .to_string();
-        assert!(error.contains("mais do que cabe"), "{error}");
+        assert!(error.contains("espaço livre"), "{error}");
         assert!(!file.exists());
     }
 

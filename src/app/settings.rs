@@ -998,7 +998,7 @@ impl PonteApp {
         widgets::card(ui, |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new("Um arquivo .pontecopia com o acervo inteiro (documentos, PDFs, anexos, notas e o histórico delas, minutas, análises, tarefas, projetos, categorias, recursos, atendimentos, modelos, feriados e a Lixeira), protegido por uma senha que você escolhe. Ao contrário das cópias deste computador, ela abre em qualquer computador e em qualquer conta do Windows, com a senha. Use para trocar de computador ou para não depender desta conta do Windows. Cabe até 200 MB de conteúdo (PDFs, anexos e textos); acima disso, o Ponte recusa antes de começar e indica «Fazer cópia agora». Importar nunca mexe no acervo em uso: monta um acervo de recuperação, como «Restaurar cópia…».")
+                    RichText::new("Um arquivo .pontecopia com o acervo inteiro (documentos, PDFs, anexos, notas e o histórico delas, minutas, análises, tarefas, projetos, categorias, recursos, atendimentos, modelos, feriados e a Lixeira), protegido por uma senha que você escolhe. Ao contrário das cópias deste computador, ela abre em qualquer computador e em qualquer conta do Windows, com a senha. Use para trocar de computador ou para não depender desta conta do Windows. Não tem limite de tamanho: o Ponte confere antes se há espaço livre no disco. Só abre num Ponte atualizado (um 0.52 ou 0.53 recusa e pede para atualizar); as cópias antigas continuam abrindo. Importar nunca mexe no acervo em uso: monta um acervo de recuperação, como «Restaurar cópia…».")
                         .color(theme::c().muted),
                 )
                 .wrap(),
