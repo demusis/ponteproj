@@ -494,8 +494,9 @@ fn reader_of_0_53(bytes: &[u8], password: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A 0.52 or 0.53 that meets a format 2 copy refuses it cleanly, asking for
-/// an update, without opening anything. (The reader below is theirs; the
+/// A 0.52 or 0.53 that meets a format 2 copy of up to 512 MB (above that they
+/// refuse by the size, which the reader below leaves out) refuses it cleanly,
+/// asking for an update, without opening anything. (The reader below is theirs; the
 /// header of format 2 carries every field it requires, so it gets as far as
 /// the format.)
 #[test]

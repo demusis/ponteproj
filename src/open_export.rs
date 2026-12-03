@@ -1444,7 +1444,7 @@ impl Run<'_> {
                 id: *analysis_id,
                 versao_id: *capture_id,
                 criada_em: at.clone(),
-                analise: analysis.clone(),
+                analise: without_retired_analysis_origin(analysis.clone()),
             })
             .collect();
         let note = rows
@@ -2598,6 +2598,17 @@ impl Run<'_> {
         s.push('\n');
         self.put("LEIA-ME.txt", s.as_bytes())
     }
+}
+
+/// [`without_retired_origin`] for the sources of an analysis.
+fn without_retired_analysis_origin(mut analysis: Analysis) -> Analysis {
+    for source in &mut analysis.materials {
+        if crate::mapper::is_retired_key(&source.id) {
+            source.document_id = 0;
+            source.capture_id = 0;
+        }
+    }
+    analysis
 }
 
 /// The sources of a draft as exported: a retired source (frozen rule 16a) has

@@ -12,7 +12,8 @@
 //!   field that format 1's does, with the same meaning of the ones a reader
 //!   of format 1 looks at before it decrypts anything (`formato`, `esquema`,
 //!   `sal`, `nonce`): a 0.52 or a 0.53 reads the line, sees `formato` 2 and
-//!   asks for an update, without opening anything. `nonce` keeps its name for
+//!   asks for an update, without opening anything (a file above 512 MB they
+//!   refuse by its size, before the line). `nonce` keeps its name for
 //!   that reason; in format 2 it is the 7-byte prefix of the block nonces.
 //! - The key is PBKDF2-HMAC-SHA256 (600,000 iterations) of the password with
 //!   the file's own 16-byte random salt: a new key for every file.

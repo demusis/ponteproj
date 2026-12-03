@@ -4024,7 +4024,9 @@ impl Store {
         for meta in &snapshot.files_meta {
             let streamed;
             let payload_blob = if lazy {
-                streamed = sealed_pdf(meta, &fetch_pdf(meta.id, meta.capture_id)?)?;
+                // Only a portable copy is read this way.
+                streamed = sealed_pdf(meta, &fetch_pdf(meta.id, meta.capture_id)?)
+                    .context("A cópia portátil traz um PDF que não confere com o registro dele. Nada foi criado.")?;
                 &streamed
             } else {
                 prepared_file_blobs
@@ -4128,7 +4130,8 @@ impl Store {
         for row in &snapshot.attachments {
             let streamed;
             let payload_blob = if lazy {
-                streamed = sealed_attachment(row, &fetch_attachment(row.id)?)?;
+                streamed = sealed_attachment(row, &fetch_attachment(row.id)?)
+                    .context("A cópia portátil traz um anexo que não confere com o registro dele. Nada foi criado.")?;
                 &streamed
             } else {
                 prepared_attachment_blobs
@@ -8828,13 +8831,15 @@ impl Store {
         identity: Option<(String, bool)>,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<(MutationReply, Result<()>)> {
-        // Inside the transaction that takes the proofs (review R3). One
-        // already sent under its identity (the fallback of a lost reply) was
-        // settled before that send, and is queued as it went (review R7).
-        let mutation = if identity.is_none() {
-            self.settle_sources(mutation)?
-        } else {
+        // Inside the transaction that takes the proofs (review R3). One that
+        // may have reached the main computer (the reply was lost) was settled
+        // before that send, and is queued as it went (review R7). One never
+        // delivered, or refused there, is settled again: its proofs are taken
+        // now, and a source purged meanwhile would not be provable.
+        let mutation = if matches!(identity, Some((_, true))) {
             mutation
+        } else {
+            self.settle_sources(mutation)?
         };
         let queued_mutation = self.prepare_mutation_for_outbox(mutation.clone());
         let base = self.snapshot_for_mutation(&queued_mutation);
@@ -12885,8 +12890,6 @@ impl FolderSyncReport {
     }
 }
 
-/// PDF and attachment bytes referenced by a snapshot, from the store that
-/// holds them.
 /// The bytes of an attachment that came from outside, checked against what
 /// its row says, sealed as they are stored.
 fn sealed_attachment(row: &AttachmentRow, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -12914,6 +12917,8 @@ fn sealed_pdf(meta: &FileMetaRow, bytes: &[u8]) -> Result<Vec<u8>> {
     seal(bytes)
 }
 
+/// PDF and attachment bytes referenced by a snapshot, from the store that
+/// holds them.
 pub(crate) fn collect_blobs(
     store: &Store,
     snapshot: &CabinetSnapshot,

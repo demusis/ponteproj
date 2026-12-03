@@ -1648,6 +1648,7 @@ impl DraftJob {
             source_documents: self
                 .sources
                 .iter()
+                .filter(|s| !crate::mapper::is_retired_key(&s.id))
                 .map(|s| s.document_id)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),

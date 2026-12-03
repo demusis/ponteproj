@@ -364,6 +364,53 @@ fn r7_the_fallback_queues_the_mutation_that_was_sent() {
     assert_eq!(names, vec![sent.id], "a mesma alteração que foi enviada");
 }
 
+/// R7, the other side: a change that never reached the main computer is
+/// settled again when queued, so a source purged meanwhile goes as retired
+/// and does not turn into a card.
+#[test]
+fn r7_a_mutation_never_delivered_is_settled_again() {
+    let mut t = Team::new();
+    let doc = doc_a(&t.client);
+    let cap = cap_of(&t.client, doc);
+    let att = t
+        .client
+        .add_attachment(Owner::Document(doc), "laudo.txt", "", b"Laudo")
+        .unwrap();
+    let sent = attachment_source(&t.client, doc, att);
+    let mutation = crate::intranet::IntranetMutation::SaveDraft {
+        document_id: doc,
+        capture_id: cap,
+        kind: "resposta".into(),
+        body: "Minuta v1".into(),
+        materials: vec![sent.clone()],
+        provenance: None,
+    };
+    purge_attachment(&mut t.client, att);
+    t.client
+        .queue_locally_as(
+            "SERVIDOR-A",
+            mutation,
+            Some(("0123456789abcdef0123456789abcdef".into(), false)),
+            None,
+        )
+        .unwrap();
+    let names: Vec<String> = t
+        .client
+        .list_offline_outbox()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.mutation {
+            crate::intranet::IntranetMutation::SaveDraft { materials, .. } => {
+                Some(materials.iter().map(|s| s.id.clone()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(names.len(), 1);
+    assert!(crate::mapper::is_retired_key(&names[0]), "{names:?}");
+}
+
 // ----------------------------------------------------------------- R8 -----
 
 /// R8: a change that carries no sources (a note) takes no local write lock

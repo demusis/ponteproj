@@ -27,8 +27,9 @@
 //! No sync reader accepts either (they all want `PONTE-SYNC1\n`, and say what
 //! this file is when they meet it; the phone compiles the same reader), and
 //! this reader refuses a sync file and a local copy, saying what to do
-//! instead. A 0.52 or 0.53 that meets a format 2 file reads the header line,
-//! sees the format and asks for an update.
+//! instead. A 0.52 or 0.53 that meets a format 2 file of up to 512 MB reads
+//! the header line, sees the format and asks for an update; a larger one it
+//! refuses by its size, before the header.
 //!
 //! Exporting checks the free space of the disk of the file, then writes the
 //! file aside, in a temporary file of its own, and publishes it under its

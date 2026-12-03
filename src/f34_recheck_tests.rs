@@ -446,7 +446,7 @@ fn f6_undoing_a_lot_takes_the_trashed_files_of_its_rows() {
         let trashed = store
             .conn
             .execute(
-                "INSERT INTO trash(kind,item_id,document_id,deleted_at) SELECT 'attachment',id,NULL,'2026-11-01T00:00:00Z' FROM attachments WHERE owner_kind='saiop'",
+                "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) SELECT 'attachment',id,NULL,'2026-11-01T00:00:00Z','l-teste' FROM attachments WHERE owner_kind='saiop'",
                 [],
             )
             .unwrap();

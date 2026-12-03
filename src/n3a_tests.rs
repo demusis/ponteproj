@@ -765,11 +765,12 @@ fn n3a_portable_copy_23_refused_by_21_reader() {
     drop(Store::open(&path).unwrap());
     let out = dir.path().join("copia.pontecopia");
     crate::portable_copy::export(&path, &out, "senha-portatil-123").unwrap();
-    let opened = crate::portable_copy::open(&out, "senha-portatil-123").unwrap();
-    assert_eq!(opened.header.esquema, 23);
+    let file = std::io::BufReader::new(std::fs::File::open(&out).unwrap());
+    let opened = crate::portable_stream::Reader::open(file, "senha-portatil-123").unwrap();
+    assert_eq!(opened.header().esquema, 23);
     let reader_021 = 21;
     assert!(
-        opened.header.esquema > reader_021,
+        opened.header().esquema > reader_021,
         "o leitor 0.53 recusa (`header.esquema <= SCHEMA_VERSION`)"
     );
 }
