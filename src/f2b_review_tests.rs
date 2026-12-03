@@ -503,6 +503,7 @@ fn f2b_r07_raising_the_floor_never_loses_another_folder() {
     let floor = crate::formatfloor::Floor {
         format: 9,
         level: 1,
+        destino: 0,
     };
     let workers: Vec<_> = (0..4)
         .map(|w| {

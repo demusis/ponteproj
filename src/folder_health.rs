@@ -257,6 +257,24 @@ fn is_divergent_rest(rest: &str) -> bool {
         .is_some_and(|code| code.len() == 16 && code.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// O nome do destino `k` (3 ou mais) da raiz `raiz` (sem extensão).
+pub fn destination_name(raiz: &str, _k: u32) -> String {
+    format!("{raiz}.ponte")
+}
+
+/// O que `candidate` é como nome de destino da raiz `raiz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NomeDeDestino {
+    Destino(u32),
+    /// Parece um, mas o número não serve (V7): só vai para o cartão.
+    ForaDoNumero,
+    Outro,
+}
+
+pub fn destination_of(_raiz: &str, _candidate: &str) -> NomeDeDestino {
+    NomeDeDestino::Outro
+}
+
 /// What `candidate` is beside the configured file `real_name`, whose file of
 /// format 9 is `nine_name` (both bare names): a copy of either (see
 /// [`classify`]), never the file of format 9 itself, which holds the
@@ -1087,6 +1105,8 @@ mod tests {
             nonce: "AA==".into(),
             level: 0,
             points_to: String::new(),
+            destino: 0,
+            em_preparo: String::new(),
         }
     }
 

@@ -571,6 +571,38 @@ pub struct TrashRow {
     /// `None` for a task without document (and its attachments).
     pub document_id: Option<i64>,
     pub deleted_at: String,
+    /// O uid, nos tipos endereçados por uid (F6a). Os quatro campos
+    /// abaixo ficam vazios, e fora do arquivo, no que esta etapa grava.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// A passagem pela Lixeira (RF9); vazia numa cópia de antes dela.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passage: String,
+    /// As outras passagens da mesma estadia (apelidos, §6.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+/// Uma marca de exclusão definitiva (F4c).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeMark {
+    pub kind: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    pub purged_version: i64,
+    #[serde(default)]
+    pub purged_at: String,
+    #[serde(default)]
+    pub purged_by: String,
+}
+
+/// A cópia de que nasceu o `-g3` de uma subida (V3): a revisão do cabeçalho
+/// e a identidade do conteúdo dela.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subida {
+    pub revision: i64,
+    pub identity: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -656,6 +688,15 @@ pub struct CabinetSnapshot {
     /// numbers below it, so a row removed from the copy is never reused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub id_high: BTreeMap<String, i64>,
+    /// O maior número manual já dado, por série e ano (F4b).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manual_high: BTreeMap<String, u32>,
+    /// As marcas de exclusão definitiva (F4c).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged: Vec<PurgeMark>,
+    /// Só no `-g3` que uma subida gravou (N3b2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subida: Option<Subida>,
 }
 
 /// The first library schema that stores recursos.
@@ -3477,6 +3518,9 @@ impl Store {
                     item_id: r.get(1)?,
                     document_id: r.get(2)?,
                     deleted_at: r.get(3)?,
+                    uid: None,
+                    passage: String::new(),
+                    aliases: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3592,6 +3636,9 @@ impl Store {
             idents: Vec::new(),
             ident_epoch: String::new(),
             id_high: BTreeMap::new(),
+            manual_high: BTreeMap::new(),
+            purged: Vec::new(),
+            subida: None,
         })
     }
 
@@ -7674,6 +7721,8 @@ impl Store {
                 nonce: String::new(),
                 level: sharedfolder::LEVEL,
                 points_to: String::new(),
+                destino: 0,
+                em_preparo: String::new(),
             };
             crate::idents::check(&payload.snapshot, Some(&shape))?;
         }
@@ -13754,6 +13803,16 @@ fn send_rpc(cfg: &IntranetConfig, request: &RpcRequest) -> Result<RpcResponse> {
     }
 }
 
+/// Se a mudança só pode ir a um principal de nível 3 (RF2). As variantes
+/// que o são chegam em F4b e F6a.
+pub(crate) fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
+    let _ = mutation;
+    false
+}
+
+/// O que se diz quando uma variante nova espera.
+pub(crate) const HOST_NOT_LEVEL_3: &str = "O computador principal ainda é de uma versão anterior e não entende esta alteração. Atualize o Ponte no computador principal; a alteração continua guardada aqui.";
+
 fn send_rpc_classified(
     cfg: &IntranetConfig,
     request: &RpcRequest,
@@ -14353,6 +14412,7 @@ fn nine_floor(level: u32) -> crate::formatfloor::Floor {
     crate::formatfloor::Floor {
         format: crate::sharedfolder::FORMAT_9,
         level,
+        destino: 0,
     }
 }
 

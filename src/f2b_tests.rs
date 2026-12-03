@@ -845,6 +845,7 @@ fn f2b_b14_floor_rechecked_before_8_write_and_adoption() {
                 crate::formatfloor::Floor {
                     format: 9,
                     level: 1,
+                    destino: 0,
                 },
             )
             .unwrap()

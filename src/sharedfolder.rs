@@ -19,6 +19,9 @@ use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+mod destinos;
+pub use destinos::*;
+
 /// Format 8 (schema 21) carries the projects and the project uid of tasks. A
 /// Ponte that only knows format 7 refuses such a file with the "versão mais
 /// nova" message instead of rewriting it without them. A copy of an older
@@ -103,6 +106,15 @@ pub struct Header {
     /// A stub: the name of the file of format 9 beside it (empty otherwise).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub points_to: String,
+    /// O destino em que a cópia (ou o marcador) foi gravada: 0, omitido,
+    /// nos arquivos sem o campo (1 no formato 8, 2 no formato 9); 3 ou mais
+    /// em `<raiz>-g<N>.ponte` (desenho do fechamento §1.2).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub destino: u32,
+    /// O identificador do plano de troca de senha que gravou a cópia,
+    /// enquanto ela não é finalizada (§7.2); vazio, omitido, nas demais.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub em_preparo: String,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -541,6 +553,8 @@ struct Shape<'a> {
     format: u32,
     level: u32,
     points_to: &'a str,
+    destino: u32,
+    em_preparo: &'a str,
 }
 
 /// The error of a writer that found the destination changed by another
@@ -594,6 +608,8 @@ pub(crate) fn write_stamped(
             format: FORMAT,
             level: 0,
             points_to: "",
+            destino: 0,
+            em_preparo: "",
         },
         written_at,
         None,
@@ -643,6 +659,8 @@ pub fn write_checked(
             format: if nine { FORMAT_9 } else { FORMAT },
             level: if nine { LEVEL } else { 0 },
             points_to: "",
+            destino: 0,
+            em_preparo: "",
         },
         written_at,
         expected,
@@ -681,6 +699,8 @@ pub fn write_stub(
             format: FORMAT_9,
             level: LEVEL,
             points_to: moved_to,
+            destino: 0,
+            em_preparo: "",
         },
         &written_at,
         expected,
@@ -750,6 +770,8 @@ fn write_shaped(
         nonce: STANDARD.encode(&nonce_bytes),
         level: shape.level,
         points_to: shape.points_to.to_owned(),
+        destino: shape.destino,
+        em_preparo: shape.em_preparo.to_owned(),
     };
     let header_bytes = serde_json::to_vec(&header)?;
     ensure!(!header_bytes.contains(&b'\n'), DAMAGED);
@@ -926,6 +948,8 @@ pub fn exact_len(
         nonce: STANDARD.encode([0_u8; NONCE_BYTES]),
         level: if nine { LEVEL } else { 0 },
         points_to: String::new(),
+        destino: 0,
+        em_preparo: String::new(),
     };
     total_len(serde_json::to_vec(&header)?.len(), payload, blobs)
 }
@@ -1071,6 +1095,8 @@ pub fn reseal_for_test(
             format: FORMAT_9,
             level,
             points_to: "",
+            destino: header.destino,
+            em_preparo: &header.em_preparo,
         },
         &header.written_at,
         None,
@@ -1109,6 +1135,8 @@ pub(crate) fn reseal_stub_for_test(path: &Path, password: &str, level: u32) -> R
             format: FORMAT_9,
             level,
             points_to: &moved_to,
+            destino: header.destino,
+            em_preparo: &header.em_preparo,
         },
         &header.written_at,
         None,

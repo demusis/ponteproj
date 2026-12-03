@@ -32,6 +32,14 @@ pub struct Floor {
     pub format: u32,
     #[serde(default)]
     pub level: u32,
+    /// O destino (`sharedfolder::destinos`): 0, omitido, até a pasta ter um
+    /// `-g<N>`.
+    #[serde(default, skip_serializing_if = "sem_destino")]
+    pub destino: u32,
+}
+
+fn sem_destino(destino: &u32) -> bool {
+    *destino == 0
 }
 
 fn read_all(path: &Path) -> Result<BTreeMap<String, Floor>> {

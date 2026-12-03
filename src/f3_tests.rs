@@ -149,6 +149,7 @@ impl Mirrors {
                 crate::formatfloor::Floor {
                     format: 9,
                     level: 1,
+                    destino: 0,
                 },
             );
             std::fs::write(self.floor_file(who), serde_json::to_vec(&all).unwrap()).unwrap();
@@ -856,7 +857,11 @@ impl Mirrors {
         let mut all = std::collections::BTreeMap::new();
         all.insert(
             self.lineage(),
-            crate::formatfloor::Floor { format: 9, level },
+            crate::formatfloor::Floor {
+                format: 9,
+                level,
+                destino: 0,
+            },
         );
         std::fs::write(self.floor_file(who), serde_json::to_vec(&all).unwrap()).unwrap();
     }

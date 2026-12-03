@@ -1745,6 +1745,10 @@ pub mod hooks {
         /// Runs once, in `Store::open`, after the `ensure_*` steps and before
         /// the 21→22 step.
         pub static AFTER_ENSURE: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Faz uma mutação de hoje valer como variante nova, que só vai a um
+        /// principal de nível 3 (RF2): as variantes novas ainda não existem.
+        pub static NEW_VARIANT: std::cell::Cell<Option<fn(&crate::intranet::IntranetMutation) -> bool>> =
+            const { std::cell::Cell::new(None) };
         /// Runs once in `Store::open`, after the version was read and right
         /// before the transaction of the opening begins.
         pub static BEFORE_OPEN_TX: RefCell<Option<Pause>> = RefCell::new(None);
