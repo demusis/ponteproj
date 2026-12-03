@@ -419,7 +419,7 @@ fn f3_0_host_refuses_level_1_mutate_and_sync() {
     let (status, answer) = host.post(&serde_json::json!({"V2": {"level": 1, "request": {"Mutate": {
         "actor": "Cliente F2b",
         "mutation": {"SaveNote": {"document_id": host.doc, "note": "Nota de um Ponte de F2b", "expected_version": null}},
-        "client_schema": crate::storage::SCHEMA_VERSION,
+        "client_schema": crate::storage::FOLDER_CONTENT_SCHEMA,
         "mutation_uid": "uid-de-um-cliente-f2b-0001"
     }}}}));
     assert_eq!(status, 503, "{answer:?}");

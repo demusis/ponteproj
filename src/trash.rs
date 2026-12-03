@@ -906,13 +906,24 @@ impl Store {
             "{}",
             plan.blocker.as_deref().unwrap_or("Exclusão bloqueada.")
         );
+        // Until the passage of a stay is made by whoever moves the item (F6a),
+        // the stay carries the passage of legacy of its own row: the item's
+        // identity and the moment (the same function the update uses).
+        let moved_at = chrono::Utc::now().to_rfc3339();
+        let passage = crate::storage::legacy_passage(
+            target.kind.key(),
+            &crate::idents::ident_of(&tx, target.kind.key(), target.id)?
+                .unwrap_or_else(|| format!("sem-ident:{}", target.id)),
+            &moved_at,
+        );
         tx.execute(
-            "INSERT INTO trash(kind,item_id,document_id,deleted_at) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) VALUES(?1,?2,?3,?4,?5)",
             params![
                 target.kind.key(),
                 target.id,
                 plan.document,
-                chrono::Utc::now().to_rfc3339()
+                moved_at,
+                passage
             ],
         )?;
         if let Some(replacement) = plan.replacement {
@@ -2163,9 +2174,20 @@ mod tests {
                 "MINUTA_PRIVADA_TRASH_TESTE",
             )
             .unwrap();
-        store.conn.execute("DELETE FROM capture_refs", []).unwrap();
-        store.conn.pragma_update(None, "user_version", 7).unwrap();
         drop(store);
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.create_scalar_function(
+                "ponte_client_schema",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |_| Ok(99i64),
+            )
+            .unwrap();
+            conn.execute_batch("DELETE FROM capture_refs; PRAGMA user_version=7;")
+                .unwrap();
+        }
         let mut store = Store::open(&path).unwrap();
         assert!(store
             .trash_plan(target(Kind::Capture, a.capture_id))

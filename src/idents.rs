@@ -118,7 +118,7 @@ pub fn check(
     let nine = match header {
         Some(h) => {
             let nine = h.format >= crate::sharedfolder::FORMAT_9;
-            if nine != (h.schema_version >= crate::storage::LIBRARY_SCHEMA) {
+            if nine != (h.schema_version >= crate::storage::FOLDER_HEADER_SCHEMA) {
                 return Err(broken("formato e esquema não combinam"));
             }
             nine
@@ -390,9 +390,7 @@ pub(crate) fn set_meta(conn: &Connection, key: &str, value: i64) -> Result<()> {
     if !has_idents(conn)? {
         return Ok(());
     }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ident_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
-    )?;
+    conn.execute_batch(crate::storage::IDENT_META_SQL)?;
     conn.execute(
         "INSERT OR REPLACE INTO ident_meta(key,value) VALUES(?1,?2)",
         params![key, value],
@@ -450,9 +448,7 @@ pub(crate) fn keep_id_floor(
     floor: &std::collections::BTreeMap<String, i64>,
     carried: &std::collections::BTreeMap<String, i64>,
 ) -> Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS id_high(tbl TEXT PRIMARY KEY, high INTEGER NOT NULL);",
-    )?;
+    tx.execute_batch(crate::storage::ID_HIGH_SQL)?;
     for (table, now) in id_floor(tx)? {
         let high = [floor.get(&table), carried.get(&table)]
             .into_iter()
@@ -975,10 +971,10 @@ pub(crate) fn install_insert_log(conn: &Connection) -> Result<()> {
 const LOG_TRIGGER: &str = "CREATE TEMP TRIGGER IF NOT EXISTS ponte_log_item_ident AFTER INSERT ON main.item_ident \
      BEGIN INSERT INTO temp.ponte_inserted(kind,row_id,ident) VALUES(NEW.kind,NEW.row_id,NEW.ident); END;";
 
-/// Whether this connection keeps the log: only on a library of schema 22
-/// (`install_insert_log` ran). A library left at 21 for this opening (its
-/// update could not be done, see `Store::upgrade_notice`) works as before
-/// F2a: nothing is logged and nothing is carried.
+/// Whether this connection keeps the log: only on a library of schema 22 or
+/// more (`install_insert_log` ran). A library open only for consulting (its
+/// update could not be done, see `Store::consulta`) has no log: nothing is
+/// written there, so nothing is logged and nothing is carried.
 fn log_kept(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='ponte_inserted')",
@@ -1094,9 +1090,7 @@ pub(crate) fn note_duplicate(conn: &Connection) -> Result<()> {
 /// The durable log lives on the main computer only: made there when a
 /// change first needs it.
 fn ensure_carry_log(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS carry_log(uid TEXT NOT NULL, kind TEXT NOT NULL, row_id INTEGER NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(uid,kind,row_id,ident));",
-    )?;
+    conn.execute_batch(crate::storage::CARRY_LOG_SQL)?;
     Ok(())
 }
 
@@ -1224,9 +1218,7 @@ pub(crate) fn receipt_bindings(
 /// The durable aliases: a carried identity bound to the identity a row
 /// already had (and may have published) when its change's receipt came.
 fn ensure_aliases(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ident_alias(kind TEXT NOT NULL, alias TEXT NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(kind,alias));",
-    )?;
+    conn.execute_batch(crate::storage::IDENT_ALIAS_SQL)?;
     Ok(())
 }
 
@@ -1807,6 +1799,18 @@ pub mod hooks {
         /// Runs once, in `Store::open`, after the `ensure_*` steps and before
         /// the 21→22 step.
         pub static AFTER_ENSURE: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once in `Store::open`, after the version was read and right
+        /// before the transaction of the opening begins.
+        pub static BEFORE_OPEN_TX: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once in `Store::open`, when a library whose update failed is
+        /// about to be stamped (before it reads the number it stamps over).
+        pub static BEFORE_STAMP: RefCell<Option<Pause>> = RefCell::new(None);
+        /// Runs once in `Store::open`, right before the journal is switched to
+        /// WAL (after the transaction of the opening).
+        pub static BEFORE_JOURNAL: RefCell<Option<Pause>> = RefCell::new(None);
+        /// The wait for the lock (milliseconds) of the next opening on this
+        /// thread, instead of five seconds.
+        pub static OPEN_BUSY_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         /// Runs once inside the 21→22 transaction, after the guards were
         /// rewritten and before the commit; an error aborts the migration.
         pub static BEFORE_MIGRATION_COMMIT: RefCell<Option<Fault>> = RefCell::new(None);
@@ -2077,14 +2081,99 @@ pub mod test_support {
             tx.execute_batch(&format!("DROP TRIGGER \"{name}\";"))?;
         }
         tx.execute_batch(
-            "DROP TABLE IF EXISTS item_ident; DROP TABLE IF EXISTS current_pointer; DROP TABLE IF EXISTS ident_state; DROP TABLE IF EXISTS ident_meta;",
+            "DROP TABLE IF EXISTS item_ident; DROP TABLE IF EXISTS current_pointer; DROP TABLE IF EXISTS ident_state; DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS manual_number_high; DROP TABLE IF EXISTS purge_marks;",
         )?;
+        drop_lazy_tables(&tx)?;
+        rebuild_trash_as_21(&tx)?;
         for (kind, _, _, sql) in schema_21() {
             if kind == "trigger" {
                 tx.execute_batch(&sql.expect("trigger sql"))?;
             }
         }
         tx.execute_batch("PRAGMA user_version=21;")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The tables the 0.54 makes when it migrates (the receipts of the plans,
+    /// the durable logs of the identities) that a fresh library of 21 or 22
+    /// does not have: they are made the first time a command needs them.
+    const LAZY_TABLES: [&str; 7] = [
+        "plan_import_log",
+        "plan_revision_log",
+        "ident_meta",
+        "id_high",
+        "carry_log",
+        "ident_alias",
+        "gone_documents",
+    ];
+
+    fn drop_lazy_tables(tx: &Connection) -> Result<()> {
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS plan_import_log; DROP TABLE IF EXISTS plan_revision_log;
+             DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS id_high;
+             DROP TABLE IF EXISTS carry_log; DROP TABLE IF EXISTS ident_alias;
+             DROP TABLE IF EXISTS gone_documents;",
+        )?;
+        Ok(())
+    }
+
+    /// The Lixeira table as the library of schema 21 and 22 has it (four
+    /// kinds, no uid, passage or aliases); the rows of the four kinds stay.
+    /// Every trigger has been dropped by the caller.
+    fn rebuild_trash_as_21(tx: &Connection) -> Result<()> {
+        let table = schema_21()
+            .into_iter()
+            .find(|(kind, name, _, _)| kind == "table" && name == "trash")
+            .and_then(|(_, _, _, sql)| sql)
+            .expect("trash of schema 21");
+        let index = schema_21()
+            .into_iter()
+            .find(|(kind, name, _, _)| kind == "index" && name == "trash_document")
+            .and_then(|(_, _, _, sql)| sql)
+            .expect("trash index of schema 21");
+        tx.execute_batch(&format!(
+            "CREATE TEMP TABLE trash_keep AS SELECT kind,item_id,document_id,deleted_at FROM trash WHERE kind IN ('document','capture','task','attachment');
+             DROP TABLE trash;
+             {table};
+             INSERT INTO trash(kind,item_id,document_id,deleted_at) SELECT kind,item_id,document_id,deleted_at FROM temp.trash_keep;
+             DROP TABLE temp.trash_keep;
+             {index};"
+        ))?;
+        Ok(())
+    }
+
+    /// Turns a library of schema 23 back into what Ponte 0.52 and 0.53
+    /// (schema 22) write: the tables of 23 go, the Lixeira table goes back
+    /// to its four kinds, the guards carry 22 and `user_version` is 22. The
+    /// rows are kept. A library already at 22 stays as it is.
+    pub fn downgrade_to_22(path: &Path) -> Result<()> {
+        let conn = raw(path)?;
+        let tx = conn.unchecked_transaction()?;
+        let triggers: Vec<(String, String)> = tx
+            .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (name, _) in &triggers {
+            tx.execute_batch(&format!("DROP TRIGGER \"{name}\";"))?;
+        }
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS manual_number_high; DROP TABLE IF EXISTS purge_marks;",
+        )?;
+        drop_lazy_tables(&tx)?;
+        rebuild_trash_as_21(&tx)?;
+        for (name, sql) in triggers {
+            // (a trigger that names a table that went goes with it)
+            if ["manual_number_high", "purge_marks"]
+                .into_iter()
+                .chain(LAZY_TABLES)
+                .any(|table| name.contains(table) || sql.contains(table))
+            {
+                continue;
+            }
+            tx.execute_batch(&sql.replace("_v23_", "_v22_").replace("< 23 ", "< 22 "))?;
+        }
+        tx.execute_batch("PRAGMA user_version=22;")?;
         tx.commit()?;
         Ok(())
     }

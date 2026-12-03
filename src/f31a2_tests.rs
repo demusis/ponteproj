@@ -1162,6 +1162,12 @@ const TABLES: &[(&str, Holds)] = &[
     ("renumber_notices", Holds::Nothing),
     ("saiop_settings", Holds::Nothing),
     ("trash_settings", Holds::Nothing),
+    // N3a: the high-water mark of the manual numbers and the marks of the
+    // permanent deletions (filled by F4b and F4c); no number of an item.
+    ("plan_import_log", Holds::Nothing),
+    ("plan_revision_log", Holds::Nothing),
+    ("manual_number_high", Holds::Nothing),
+    ("purge_marks", Holds::Nothing),
     ("work_template_settings", Holds::Nothing),
 ];
 

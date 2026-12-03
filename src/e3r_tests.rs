@@ -659,7 +659,7 @@ fn trash_raw(db: &Path, kind: &str, id: i64, document: i64) {
     recovery::open_raw(db)
         .unwrap()
         .execute(
-            "INSERT INTO trash(kind,item_id,document_id,deleted_at) VALUES(?1,?2,?3,'2026-11-22T10:00:00Z')",
+            "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) VALUES(?1,?2,?3,'2026-11-22T10:00:00Z','l-teste')",
             rusqlite::params![kind, id, document],
         )
         .unwrap();

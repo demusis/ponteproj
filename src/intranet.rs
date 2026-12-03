@@ -3478,7 +3478,7 @@ impl Store {
             categories: self.export_categories()?,
             settings: self.export_library_settings()?,
             projects: self.export_projects()?,
-            schema_version: crate::storage::SCHEMA_VERSION,
+            schema_version: crate::storage::FOLDER_CONTENT_SCHEMA,
             generation: String::new(),
             idents: Vec::new(),
             ident_epoch: String::new(),
@@ -4035,10 +4035,29 @@ impl Store {
             }
             crate::resources::apply_resources(&tx, &resources)?;
         }
+        // A row that arrives without a passage (the snapshots of 9/2 do not
+        // carry it) gets the passage of legacy, from the identity the
+        // snapshot gives its item: the value the update gives the same row.
+        let idents: BTreeMap<(&str, i64), &str> = snapshot
+            .idents
+            .iter()
+            .map(|crate::idents::IdentRow(kind, row, ident)| {
+                ((kind.as_str(), *row), ident.as_str())
+            })
+            .collect();
         for t in &snapshot.trash {
+            let key = idents
+                .get(&(t.kind.as_str(), t.item_id))
+                .map_or_else(|| format!("sem-ident:{}", t.item_id), |i| (*i).to_owned());
             tx.execute(
-                "INSERT INTO trash(kind,item_id,document_id,deleted_at) VALUES(?1,?2,?3,?4)",
-                params![t.kind, t.item_id, t.document_id, t.deleted_at],
+                "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    t.kind,
+                    t.item_id,
+                    t.document_id,
+                    t.deleted_at,
+                    crate::storage::legacy_passage(&t.kind, &key, &t.deleted_at)
+                ],
             )?;
         }
 
@@ -4076,6 +4095,15 @@ impl Store {
         );
         // The identities the copy carries (format 9, team V2) go with its rows.
         crate::idents::adopt_triples(&tx, snapshot)?;
+        // A copy that carries no identities (format 8) gave the passages of
+        // its rows a provisional key: the identity this library now gives
+        // the item is the key of the passage of legacy, as the update's.
+        if snapshot.idents.is_empty() && !snapshot.trash.is_empty() {
+            tx.execute(
+                "UPDATE trash SET passage=legacy_passage(kind,coalesce((SELECT i.ident FROM item_ident i WHERE i.kind=trash.kind AND i.row_id=trash.item_id),'sem-ident:'||item_id),deleted_at)",
+                [],
+            )?;
+        }
         // Never below a number given before, here or in the copy.
         crate::idents::keep_id_floor(&tx, &floor, &snapshot.id_high)?;
         finish(&tx)?;
@@ -4726,6 +4754,7 @@ impl Store {
         force_full: bool,
         accept_host_history: bool,
     ) -> Result<bool> {
+        self.refuse_in_consult()?;
         ensure!(!self.transport_off, TRANSPORT_OFF);
         let cfg = self.load_intranet_config()?;
         ensure!(
@@ -5046,7 +5075,7 @@ impl Store {
                     &RpcRequest::Mutate {
                         actor: sent.actor.clone(),
                         mutation: sent.mutation.clone(),
-                        client_schema: crate::storage::SCHEMA_VERSION,
+                        client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                         expected_generation: cfg.host_generation.clone(),
                         mutation_uid: sent.uid.clone(),
                         // The rows it inserts there take the identities they
@@ -5300,13 +5329,14 @@ impl Store {
                 // library and the queue exactly as they were.
                 let backup: std::cell::RefCell<Option<PathBuf>> = Default::default();
                 let original_schema = snapshot.schema_version;
-                let snapshot = if pure && snapshot.schema_version < crate::storage::SCHEMA_VERSION {
-                    let mut whole = snapshot;
-                    whole.schema_version = crate::storage::SCHEMA_VERSION;
-                    whole
-                } else {
-                    snapshot
-                };
+                let snapshot =
+                    if pure && snapshot.schema_version < crate::storage::FOLDER_CONTENT_SCHEMA {
+                        let mut whole = snapshot;
+                        whole.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
+                        whole
+                    } else {
+                        snapshot
+                    };
                 let moved: Vec<(i64, String)> = replaced_queue
                     .iter()
                     .map(|entry| (entry.id, entry.uid.clone()))
@@ -5510,6 +5540,8 @@ impl Store {
         reporter: &crate::ai::Reporter,
     ) -> Result<FolderSyncReport> {
         use crate::sharedfolder::{self, Found, JournalEntry};
+        // Open only to be looked at: before anything is listed or read.
+        self.refuse_in_consult()?;
         ensure!(!self.transport_off, TRANSPORT_OFF);
         ensure!(
             cfg.mode == IntranetMode::SharedFolder,
@@ -7018,7 +7050,7 @@ impl Store {
                 };
                 let remapped = routed.map(|(mutation, ..)| mutation).and_then(|mutation| {
                     store
-                        .keep_unseen_fields(mutation, crate::storage::SCHEMA_VERSION)
+                        .keep_unseen_fields(mutation, crate::storage::FOLDER_CONTENT_SCHEMA)
                         .map_err(|e| e.to_string())
                 });
                 // A failure of the identities after the change may have been
@@ -7261,9 +7293,9 @@ impl Store {
             writer: &cfg.folder_writer,
             writer_name: cfg.member_name.trim(),
             schema_version: if nine_out {
-                crate::storage::LIBRARY_SCHEMA
+                crate::storage::FOLDER_HEADER_SCHEMA
             } else {
-                crate::storage::SCHEMA_VERSION
+                crate::storage::FOLDER_CONTENT_SCHEMA
             },
         };
         // The very object about to be published is checked before any
@@ -7319,7 +7351,7 @@ impl Store {
                 result_index = crate::coverage::ResultIndex::of(&final_snapshot);
                 final_identity = sharedfolder::snapshot_identity(&final_snapshot);
                 format = sharedfolder::FORMAT;
-                request.schema_version = crate::storage::SCHEMA_VERSION;
+                request.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
                 exact = sharedfolder::exact_len(&request, format, &payload, &blobs)?;
             }
             if exact > sharedfolder::write_limit() {
@@ -7832,7 +7864,7 @@ impl Store {
                 crate::idmap::reset_frame(tx, true)?;
                 // And a copy of the schema of this build: its tasks carry
                 // their projects (see `projects_cache_stale`).
-                record_cache_schema(tx, crate::storage::SCHEMA_VERSION)?;
+                record_cache_schema(tx, crate::storage::FOLDER_CONTENT_SCHEMA)?;
             }
             crate::idmap::save_frame_journal(tx, &payload.journal)?;
             // Both branches: the copy adopted, or the first one published.
@@ -8300,6 +8332,7 @@ impl Store {
         mutation: IntranetMutation,
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<MutationReply> {
+        self.refuse_in_consult()?;
         self.may_be_stored_there = false;
         cfg.validate()?;
         let actor = cfg.member_name.trim().to_owned();
@@ -8365,7 +8398,7 @@ impl Store {
                 &RpcRequest::Mutate {
                     actor: actor.clone(),
                     mutation: mutation.clone(),
-                    client_schema: crate::storage::SCHEMA_VERSION,
+                    client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                     expected_generation: cfg.host_generation.clone(),
                     mutation_uid: uid.clone(),
                     idents: Vec::new(),
@@ -13720,7 +13753,11 @@ fn nine_floor(level: u32) -> crate::formatfloor::Floor {
 }
 
 /// Opens the library, checks the token and processes one request.
-fn answer_rpc(db_path: &std::path::Path, auth_token: &str, body: &[u8]) -> (u16, RpcResponse) {
+pub(crate) fn answer_rpc(
+    db_path: &std::path::Path,
+    auth_token: &str,
+    body: &[u8],
+) -> (u16, RpcResponse) {
     let error = |message: String| RpcResponse::Error { message };
     // Decoded before the library is opened: a request of an older Ponte
     // (not V2) is answered 503 without touching it, even when it is locked;
@@ -13809,6 +13846,14 @@ fn answer_rpc(db_path: &std::path::Path, auth_token: &str, body: &[u8]) -> (u16,
             error("Chave de acesso do gabinete inválida ou sem autorização.".into()),
         );
     }
+    // A library open only to be looked at (its update could not be done at
+    // this opening) answers nothing of the protocol, whatever the request: a
+    // snapshot made over tables that are missing, or a change applied to
+    // them, would be worse than waiting. The clients keep their queues (503
+    // is "out of reach" for them).
+    if let Some(sentence) = store.consulta().map(|_| crate::storage::CONSULT_PHRASE) {
+        return (503, error(sentence.into()));
+    }
     // A library that stayed at schema 21 (its update could not be done at
     // this opening) has no identities to serve: nothing is synchronized or
     // changed through it until it is updated; the clients keep their queues.
@@ -13884,7 +13929,7 @@ fn process_rpc_at(
                 host_member: host_cfg.member_name.clone(),
                 documents,
                 tasks,
-                schema_version: crate::storage::SCHEMA_VERSION,
+                schema_version: crate::storage::FOLDER_CONTENT_SCHEMA,
             })
         }
         RpcRequest::Sync {
@@ -14469,6 +14514,12 @@ impl IntranetPanel {
         }
     }
 
+    /// Whether the panel runs no exchange and no main computer (tests).
+    #[cfg(test)]
+    pub(crate) fn transport_is_off(&self) -> bool {
+        self.transport_off
+    }
+
     /// Tests: the passphrase the window holds for this session only.
     #[cfg(test)]
     pub(crate) fn draft_folder_key(&mut self) -> &mut String {
@@ -14638,6 +14689,13 @@ impl IntranetPanel {
     /// `folder_health::delete_old_archives`: each is checked again through
     /// the handle that deletes it).
     fn delete_archives(&mut self, real: PathBuf, chosen: Vec<crate::folder_health::Found>) {
+        // The panel of a library that only looks, or that is open only for
+        // consulting, deletes nothing in the folders.
+        if self.transport_off {
+            self.error = true;
+            self.message = "Neste momento o Ponte não mexe nas pastas compartilhadas.".into();
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let paths = self.draft.folder_files.clone();
         let repaint = self.repaint.clone();
@@ -20370,7 +20428,7 @@ mod resources_sync_tests {
         assert!(other.list_resources().unwrap().is_empty());
         assert!(other.list_resource_uses().unwrap().is_empty());
         // Schema 21 and format 8 are the ones this build writes.
-        assert_eq!(crate::storage::SCHEMA_VERSION, 21);
+        assert_eq!(crate::storage::FOLDER_CONTENT_SCHEMA, 21);
         assert_eq!(crate::sharedfolder::FORMAT, 8);
     }
     #[test]
@@ -20693,7 +20751,7 @@ mod resources_sync_tests {
         assert_eq!(before.len(), 1);
         let request = RpcRequest::Mutate {
             actor: "Ana".into(),
-            client_schema: crate::storage::SCHEMA_VERSION,
+            client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
             expected_generation: String::new(),
             mutation_uid: String::new(),
             mutation: before[0].mutation.clone(),
@@ -20796,7 +20854,7 @@ mod resources_sync_tests {
         let (_, cfg) = client_of(dir.path(), "client.sqlite3", &url);
         let request = RpcRequest::Mutate {
             actor: "Ana".into(),
-            client_schema: crate::storage::SCHEMA_VERSION,
+            client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
             expected_generation: String::new(),
             mutation_uid: String::new(),
             mutation: IntranetMutation::SaveTask {
@@ -20840,7 +20898,7 @@ mod resources_sync_tests {
             no_project: false,
         };
         assert!(mutation_carries_projects(&with_project) && !is_project_mutation(&with_project));
-        assert_eq!(PROJECTS_SCHEMA, crate::storage::SCHEMA_VERSION);
+        assert_eq!(PROJECTS_SCHEMA, crate::storage::FOLDER_CONTENT_SCHEMA);
         assert!(HOST_WITHOUT_PROJECTS.contains("Atualize o Ponte no computador principal"));
         // The message of a library or a file written by a newer Ponte is the
         // existing one, and a copy from this one declares schema 21.
@@ -20899,7 +20957,7 @@ mod resources_sync_tests {
                 &cfg,
                 &RpcRequest::Mutate {
                     actor: "Servidor B".into(),
-                    client_schema: crate::storage::SCHEMA_VERSION,
+                    client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                     expected_generation: String::new(),
                     mutation_uid: String::new(),
                     mutation,
@@ -20919,7 +20977,7 @@ mod resources_sync_tests {
             &cfg,
             &RpcRequest::Mutate {
                 actor: "Servidor B".into(),
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 mutation: IntranetMutation::SaveTask {
@@ -20937,7 +20995,7 @@ mod resources_sync_tests {
             &cfg,
             &RpcRequest::Mutate {
                 actor: "Servidor B".into(),
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 mutation: IntranetMutation::SaveTask {
@@ -21045,7 +21103,7 @@ mod resources_sync_tests {
             &cfg,
             &RpcRequest::Mutate {
                 actor: "Servidor B".into(),
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 mutation,
@@ -21063,7 +21121,7 @@ mod resources_sync_tests {
             &cfg,
             &RpcRequest::Mutate {
                 actor: "Servidor B".into(),
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 mutation: IntranetMutation::SaveNote {
@@ -21183,7 +21241,7 @@ mod resources_sync_tests {
                 &cfg,
                 &RpcRequest::Mutate {
                     actor: "Servidor B".into(),
-                    client_schema: crate::storage::SCHEMA_VERSION,
+                    client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                     expected_generation: String::new(),
                     mutation_uid: String::new(),
                     mutation,
@@ -21334,7 +21392,7 @@ mod resources_sync_tests {
         task.document_id = Some(receipt.document_id);
         host.save_task(&task).unwrap();
         let copy = host.export_snapshot().unwrap();
-        assert_eq!(copy.schema_version, crate::storage::SCHEMA_VERSION);
+        assert_eq!(copy.schema_version, crate::storage::FOLDER_CONTENT_SCHEMA);
         // The consent never travels: not a field of the snapshot.
         host.record_ai_consent(receipt.document_id, "https://api.openai.com")
             .unwrap();
@@ -21867,7 +21925,7 @@ mod host_history_tests {
                     expected_version: None,
                     no_project: false,
                 },
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 idents: Vec::new(),
@@ -22398,7 +22456,7 @@ Connection: close
             mutation: IntranetMutation::ImportCapture {
                 capture: capture.clone(),
             },
-            client_schema: crate::storage::SCHEMA_VERSION,
+            client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
             expected_generation: String::new(),
             mutation_uid: "cccccccc-1".into(),
             idents: Vec::new(),
@@ -22582,7 +22640,7 @@ Connection: close
                     expected_version: None,
                     no_project: false,
                 },
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: uid.into(),
                 idents: Vec::new(),

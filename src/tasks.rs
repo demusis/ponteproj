@@ -464,7 +464,7 @@ impl Store {
                 ensure_document_task(&tx, id)?;
             }
             tx.pragma_update(None, "user_version", 2)?;
-        } else if (10..crate::storage::SCHEMA_VERSION - 1).contains(&version) {
+        } else if (10..crate::storage::PRE_LIBRARY_SCHEMA - 1).contains(&version) {
             // Every earlier step of this library is done (they end at 10):
             // the new shape of the table and its number are committed
             // together, so an older Ponte never opens a table it cannot read.
@@ -473,7 +473,7 @@ impl Store {
             // committed yet, and a crash before they are must not leave a
             // library that claims to be complete. `Store::open` stamps the
             // current schema once everything is in place.
-            tx.pragma_update(None, "user_version", crate::storage::SCHEMA_VERSION - 1)?;
+            tx.pragma_update(None, "user_version", crate::storage::PRE_LIBRARY_SCHEMA - 1)?;
         }
         tx.commit()?;
         Ok(())
@@ -2215,13 +2215,14 @@ mod planning_tests {
         let mut task = Task::standalone();
         task.title = "Migration".into();
         let id = store.save_task(&task).unwrap();
-        store
-            .conn
+        drop(store);
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
             .execute_batch(
                 "DROP INDEX tasks_uid; ALTER TABLE tasks DROP COLUMN uid; PRAGMA user_version=18;",
             )
             .unwrap();
-        drop(store);
         let mut store = Store::open(&path).unwrap();
         let uid: String = store
             .conn
@@ -2242,11 +2243,12 @@ mod planning_tests {
         drop(Store::open(&path).unwrap());
         // A library from before the settings, as left by a crash right after
         // the tasks step: no table, and the number of the previous schema.
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(&format!(
                 "DROP TABLE library_settings; DROP TABLE projects; PRAGMA user_version={};",
-                crate::storage::SCHEMA_VERSION - 2
+                crate::storage::PRE_LIBRARY_SCHEMA - 2
             ))
             .unwrap();
         }
@@ -2274,11 +2276,12 @@ mod planning_tests {
                 replacement_notes: Default::default(),
                 accept_bad_safety_copy: false,
                 upgrade_notice: None,
+                consulta: None,
                 device_dir: None,
                 folder_role: Default::default(),
             };
             partial.ensure_tasks().unwrap();
-            assert!(version(&partial) < crate::storage::SCHEMA_VERSION);
+            assert!(version(&partial) < crate::storage::PRE_LIBRARY_SCHEMA);
         }
         // Opening again finishes the job: table, guards and the number.
         let store = Store::open(&path).unwrap();
@@ -2297,6 +2300,7 @@ mod planning_tests {
             store.save_task(&task).unwrap()
         };
         // As a Ponte of schema 20 leaves it: no table, no guards, number 20.
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
@@ -2310,7 +2314,7 @@ mod planning_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, crate::storage::LIBRARY_SCHEMA);
-        assert_eq!(crate::storage::SCHEMA_VERSION, 21);
+        assert_eq!(crate::storage::PRE_LIBRARY_SCHEMA, 21);
         assert!(store.list_projects().unwrap().is_empty());
         let guards: i64 = store
             .conn
@@ -2388,13 +2392,14 @@ mod planning_tests {
                 id: alone,
             })
             .unwrap();
-        store
-            .conn
+        drop(store);
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
             .execute_batch(
                 "DROP INDEX tasks_uid; ALTER TABLE tasks DROP COLUMN uid; PRAGMA user_version=18;",
             )
             .unwrap();
-        drop(store);
         let store = Store::open(&path).expect("the library opens");
         let uid: String = store
             .conn

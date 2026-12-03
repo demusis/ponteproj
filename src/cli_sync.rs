@@ -306,6 +306,9 @@ fn read_config(db: &Path) -> Result<crate::intranet::IntranetConfig> {
 fn exchange(db: &Path) -> Result<Value> {
     let mut store =
         Store::open_service(db).map_err(|e| crate::cli_output::friendly(e, NOTHING_SYNCED))?;
+    store
+        .refuse_in_consult()
+        .map_err(|e| crate::cli_output::friendly(e, NOTHING_SYNCED))?;
     let config = store.load_intranet_config()?;
     let key = config.folder_key.clone();
     let reporter = crate::ai::Reporter::silent();

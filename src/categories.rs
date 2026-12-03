@@ -921,6 +921,7 @@ mod tests {
             let task = task_with(&mut store, "Antiga", &[]);
             (document, task)
         };
+        crate::idents::test_support::downgrade_to_21(&path).unwrap();
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch("DROP TABLE categories; PRAGMA user_version=16;")
@@ -1218,7 +1219,7 @@ mod tests {
                     expected_version: None,
                     no_project: false,
                 },
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 idents: Vec::new(),

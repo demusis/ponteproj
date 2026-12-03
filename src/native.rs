@@ -580,6 +580,16 @@ pub fn handle_request(bytes: &[u8], store: &mut Store) -> (Value, Option<i64>) {
             None,
         );
     }
+    // Open only to be looked at: what would write the library is refused in
+    // the words of the notice; the reads (`ping`, `lookup`) go on.
+    if matches!(
+        request.action.as_str(),
+        "import_capture" | "import_bundle" | "import_record"
+    ) {
+        if let Err(refusal) = store.refuse_in_consult() {
+            return (error("library_unavailable", &format!("{refusal}")), None);
+        }
+    }
     match request.action.as_str() {
         "ping" => (
             json!({"protocol_version":1,"ok":true,"app_version":env!("CARGO_PKG_VERSION"),"actions":ACTIONS,"message":"O Ponte está disponível"}),

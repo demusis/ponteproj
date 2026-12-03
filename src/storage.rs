@@ -28,16 +28,237 @@ use std::time::Duration;
 ///
 /// Since schema 22 this is the schema of the CONTENT (what a snapshot, the
 /// header of a shared file, a portable copy and the team protocol carry)
-/// and the library file has its own number, [`LIBRARY_SCHEMA`].
-pub(crate) const SCHEMA_VERSION: i64 = 21;
+/// and the library file has its own number, [`LIBRARY_SCHEMA`]. Since 23
+/// (N3a) it is the schema of the library and of the portable copy ALONE:
+/// the folder and the team keep [`FOLDER_CONTENT_SCHEMA`] until N3b2.
+pub(crate) const SCHEMA_VERSION: i64 = 23;
 /// The schema of the library file (`user_version`, the guards and
 /// `ponte_client_schema`). 22 adds the identities of the items
 /// (`item_ident`), the current note and analysis of each document
 /// (`current_pointer`), the origin of the identities (`ident_state`) and the
 /// guards over every table; the content is unchanged (schema 21), so the
-/// shared file stays at format 8 and the team protocol as it was.
-pub(crate) const LIBRARY_SCHEMA: i64 = 22;
+/// shared file stays at format 8 and the team protocol as it was. 23 (N3a)
+/// rebuilds the Lixeira (more kinds, a uid, the passage of each stay and its
+/// aliases) and adds the high-water mark of the manual numbers and the marks
+/// of the permanent deletions; the folder and the team do not change.
+pub(crate) const LIBRARY_SCHEMA: i64 = 23;
+/// The step that gave the library its identities.
+pub(crate) const IDENTITIES_SCHEMA: i64 = 22;
+/// What the `ensure_*` steps of the opening produce: the library as the
+/// Ponte before the identities (0.51) leaves it. The steps of
+/// `migrate_to_library_schema` go from here to [`LIBRARY_SCHEMA`].
+pub(crate) const PRE_LIBRARY_SCHEMA: i64 = 21;
+/// The schema a shared file of format 9 and a team request carry in this
+/// build: the header of the file (`Header.schema_version`). Separate from
+/// [`LIBRARY_SCHEMA`] since N3a: the folder and the team keep saying what
+/// the 0.53 says until the step that writes level 3 (N3b2).
+pub(crate) const FOLDER_HEADER_SCHEMA: i64 = 22;
+/// The schema of the CONTENT the folder and the team carry (the snapshot,
+/// the `client_schema` of a request, `keep_unseen_fields`), separate from
+/// [`SCHEMA_VERSION`] for the same reason.
+pub(crate) const FOLDER_CONTENT_SCHEMA: i64 = 21;
 const MAX_HUMAN_BYTES: usize = 500 * 1024;
+
+/// The passage of an item that went to the Lixeira before the passages
+/// existed, the same on every device that holds the same row: `l-` and 30
+/// hex digits of the digest of the kind, the key (the identity of the item,
+/// or its uid) and the moment it was moved.
+pub(crate) fn legacy_passage(kind: &str, key: &str, deleted_at: &str) -> String {
+    let digest = Sha256::digest(format!("ponte-passagem-v1\n{kind}\n{key}\n{deleted_at}"));
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("l-{}", &hex[..30])
+}
+
+/// What every refusal of a write says while the library is open only to be
+/// looked at: the sentence of the notice.
+pub const CONSULT_PHRASE: &str = "O acervo está aberto só para consulta: nada pode ser gravado nem sincronizado até a atualização terminar, e nada foi perdido.";
+
+/// The reason of a library opened for consulting because another opening
+/// holds the lock (and is updating it).
+const LOCK_REASON: &str =
+    "Outra janela do Ponte está atualizando o acervo; tente de novo em instantes.";
+
+/// A small file beside the library that counts the failures of the update
+/// (outside SQLite, which is only readable then).
+const FAILURES_FILE: &str = "falhas-da-atualizacao.json";
+
+/// Why the library is open only to be looked at (`Store::consulta`).
+#[derive(Clone, Debug)]
+pub struct Consulta {
+    /// What stopped the update, in words.
+    pub reason: String,
+    /// When the library was opened this way (RFC 3339).
+    pub since: String,
+    /// The update waits for another opening to finish (the lock): the next
+    /// try is not delayed.
+    pub lock: bool,
+    /// How many updates in a row failed for this reason (1 for the first;
+    /// 0 when the update was not even tried).
+    pub failures: u32,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct UpdateFailure {
+    reason: String,
+    at: String,
+    count: u32,
+}
+
+impl Consulta {
+    fn now() -> String {
+        Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    /// The opening transaction (or a step of the opening) met `error`.
+    fn of_opening(error: &anyhow::Error) -> Self {
+        let lock = consult_cause(error) == Some(true);
+        Self {
+            reason: if lock {
+                LOCK_REASON.to_owned()
+            } else {
+                format!("{error:#}")
+            },
+            since: Self::now(),
+            lock,
+            failures: 0,
+        }
+    }
+
+    /// The update of the library at `db` failed with `error`.
+    fn of_update(db: &Path, error: &anyhow::Error) -> Self {
+        let lock = consult_cause(error) == Some(true);
+        let reason = if lock {
+            LOCK_REASON.to_owned()
+        } else {
+            format!("{error:#}")
+        };
+        let failures = if lock { 0 } else { note_failure(db, &reason) };
+        Self {
+            reason,
+            since: Self::now(),
+            lock,
+            failures,
+        }
+    }
+
+    /// What the person is told, once.
+    fn notice(&self, db: &Path) -> String {
+        if self.failures >= 2 && !self.reason.contains("falta espaço") {
+            let copy = latest_migration_copy(db)
+                .map(|path| {
+                    format!(
+                        " A cópia conferida de antes da atualização está em {}.",
+                        path.display()
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "A atualização do acervo falhou de novo pelo mesmo motivo ({}). O acervo continua só para consulta e nada foi perdido, inclusive as alterações que ainda não foram sincronizadas.{copy} Para levar os dados agora: Ajustes ▸ Exportar (exportação aberta) ou `--export-state`. Procure o suporte com este aviso.",
+                self.reason
+            )
+        } else {
+            format!(
+                "Não foi possível atualizar o acervo agora ({}). Ele foi aberto só para consulta: nada pode ser gravado nem sincronizado até a atualização terminar, e nada foi perdido. Libere espaço, se for o caso, e use “Tentar de novo” ou abra o Ponte outra vez.",
+                self.reason
+            )
+        }
+    }
+}
+
+/// Whether `error` is something a library already at 21 or more is opened
+/// for consulting over: the lock (`Some(true)`), no room or a failing disk
+/// (`Some(false)`). Any other error is a refusal as it always was.
+fn consult_cause(error: &anyhow::Error) -> Option<bool> {
+    use rusqlite::ErrorCode;
+    for cause in error.chain() {
+        if let Some(rusqlite::Error::SqliteFailure(failure, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+        {
+            match failure.code {
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return Some(true),
+                ErrorCode::DiskFull | ErrorCode::SystemIoFailure | ErrorCode::CannotOpen => {
+                    return Some(false)
+                }
+                _ => {}
+            }
+        }
+        if cause.downcast_ref::<std::io::Error>().is_some() {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn failures_path(db: &Path) -> PathBuf {
+    db.with_file_name(FAILURES_FILE)
+}
+
+/// Writes down a failure of the update and says how many in a row had this
+/// reason. A failure to write the note counts as a first failure.
+fn note_failure(db: &Path, reason: &str) -> u32 {
+    let path = failures_path(db);
+    let before: UpdateFailure = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let count = if before.reason == reason {
+        before.count.saturating_add(1)
+    } else {
+        1
+    };
+    let now = UpdateFailure {
+        reason: reason.to_owned(),
+        at: Consulta::now(),
+        count,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&now) {
+        let _ = std::fs::write(&path, bytes);
+    }
+    count
+}
+
+/// The update worked: the count of failures goes away.
+fn forget_failures(db: &Path) {
+    let _ = std::fs::remove_file(failures_path(db));
+}
+
+/// The newest copy the update made beside the library at `db`.
+fn latest_migration_copy(db: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(copies_folder(db))
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .is_some_and(|n| n.starts_with(MIGRATION_COPY_FAMILY) && n.ends_with(".sqlite3"))
+        })
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// The SQL function `legacy_passage(kind, key, deleted_at)` (see
+/// [`legacy_passage`]); registered on the connection of every opening.
+fn register_passage_function(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "legacy_passage",
+        3,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+            | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            let text = |at: usize| -> String {
+                match ctx.get_raw(at) {
+                    rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                    rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                    _ => String::new(),
+                }
+            };
+            Ok(legacy_passage(&text(0), &text(1), &text(2)))
+        },
+    )?;
+    Ok(())
+}
 
 pub struct Store {
     pub(crate) conn: Connection,
@@ -91,6 +312,10 @@ pub struct Store {
     /// at this opening (it opened as it was, schema 21): told to the person
     /// once ([`Store::take_upgrade_notice`]); the next opening tries again.
     pub(crate) upgrade_notice: Option<String>,
+    /// Set when the library is open only to be looked at: its update to the
+    /// schema of this build failed (or the opening met the lock, no room, a
+    /// failing disk) and nothing may be written or sent until it is done.
+    pub(crate) consulta: Option<Consulta>,
     /// Where this device keeps what must outlive a library (the minimum
     /// format of each shared folder, `formatfloor`); `None`: the default
     /// (`Store::device_dir`).
@@ -181,6 +406,7 @@ impl Store {
         &mut self,
         work: impl FnOnce(&mut Store) -> Result<T>,
     ) -> Result<T> {
+        self.refuse_in_consult()?;
         let nested = !self.conn.is_autocommit();
         self.conn.execute_batch(if nested {
             "SAVEPOINT ponte_one"
@@ -332,8 +558,19 @@ pub(crate) struct WriteTx<'c> {
 /// innermost one of that name, which is its own.
 const NESTED_TX: &str = "ponte_nested";
 
+/// A library open only to be looked at (`PRAGMA query_only`) refuses every
+/// write in words, before SQLite does in its own.
+fn refuse_in_query_only(conn: &Connection) -> Result<()> {
+    let only: i64 = conn
+        .pragma_query_value(None, "query_only", |r| r.get(0))
+        .unwrap_or(0);
+    ensure!(only == 0, "{CONSULT_PHRASE}");
+    Ok(())
+}
+
 /// Opens a [`WriteTx`] on `conn`.
 pub(crate) fn write_tx(conn: &Connection) -> Result<WriteTx<'_>> {
+    refuse_in_query_only(conn)?;
     if conn.is_autocommit() {
         ensure!(
             !ENCLOSED.with(|e| e.borrow().contains(&conn_key(conn))),
@@ -407,8 +644,9 @@ fn table_counts(conn: &Connection, tables: &[String]) -> Result<BTreeMap<String,
     Ok(counts)
 }
 
-/// The start of the names of the copies made before the step to schema 22.
-const MIGRATION_COPY_FAMILY: &str = "antes-do-acervo-22-";
+/// The start of the names of the copies made before the update of the
+/// library (21 and 22 go to 23 in one transaction, after one copy).
+const MIGRATION_COPY_FAMILY: &str = "antes-do-acervo-23-";
 
 /// Free space on the volume of `folder` (a failure is an error, never "no
 /// limit").
@@ -564,10 +802,10 @@ fn earlier_copy_of_state(
     })
 }
 
-/// The copy made before the step to schema 22, of the state the caller
-/// holds locked (its write transaction has not written yet, so a second,
-/// read-only connection reads exactly that state), in `backups` beside the
-/// library as `antes-do-acervo-22-<data>.sqlite3`.
+/// The copy made before the update, of the state the caller holds locked
+/// (its write transaction has not written yet, so a second, read-only
+/// connection reads exactly that state), in `backups` beside the library as
+/// `antes-do-acervo-23-<data>.sqlite3`.
 ///
 /// It is made as the installer makes its copies
 /// (`upgrade_backup::backup_named_checked`): a partial file of this attempt
@@ -616,6 +854,180 @@ fn copy_locked_state(
             bail!("O arquivo do acervo não foi encontrado para copiá-lo.")
         }
     }
+}
+
+/// The schema the TABLES show, whatever the stamp says: 23 when the Lixeira
+/// has its passage (or the mark of the numbers exists), 22 when the tables
+/// of the identities exist, 0 otherwise (a library of 21 or before).
+fn physical_schema(conn: &Connection) -> Result<i64> {
+    let has = |sql: &str| -> Result<bool> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
+    if has("SELECT EXISTS(SELECT 1 FROM pragma_table_info('trash') WHERE name='passage')")?
+        || has("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_number_high')")?
+    {
+        return Ok(LIBRARY_SCHEMA);
+    }
+    if has("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_ident')")? {
+        return Ok(IDENTITIES_SCHEMA);
+    }
+    Ok(0)
+}
+
+/// The tables the commands of the library used to create the first time they
+/// needed them (the receipts of the plans, the durable logs of the identities,
+/// the deletions proved by an adoption; NOT `ident_alias`, which lives only
+/// in the temporary library of an exchange and never in a real one). A Ponte 0.53 that was already open
+/// when the library was updated would create one afterwards, with no guard,
+/// and write to it: they are made here, with their current columns, before
+/// the guards of 23 are written (every statement is `IF NOT EXISTS`).
+pub(crate) const PLAN_IMPORT_LOG_SQL: &str = "CREATE TABLE IF NOT EXISTS plan_import_log(
+                request_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                doc_created INTEGER NOT NULL DEFAULT 0,
+                tasks_created INTEGER NOT NULL DEFAULT 0,
+                note_step INTEGER NOT NULL DEFAULT 0,
+                categories_step INTEGER NOT NULL DEFAULT 0,
+                triage_step INTEGER NOT NULL DEFAULT 0,
+                triage_uid TEXT NOT NULL DEFAULT '',
+                target TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                entries TEXT NOT NULL DEFAULT '',
+                attachments_step INTEGER NOT NULL DEFAULT 0,
+                files BLOB
+            )";
+pub(crate) const PLAN_REVISION_LOG_SQL: &str = "CREATE TABLE IF NOT EXISTS plan_revision_log(
+                request_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                finished INTEGER NOT NULL DEFAULT 0,
+                progress BLOB,
+                result BLOB,
+                created_at TEXT NOT NULL
+            )";
+pub(crate) const IDENT_META_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS ident_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+pub(crate) const ID_HIGH_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS id_high(tbl TEXT PRIMARY KEY, high INTEGER NOT NULL);";
+pub(crate) const CARRY_LOG_SQL: &str = "CREATE TABLE IF NOT EXISTS carry_log(uid TEXT NOT NULL, kind TEXT NOT NULL, row_id INTEGER NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(uid,kind,row_id,ident));";
+pub(crate) const IDENT_ALIAS_SQL: &str = "CREATE TABLE IF NOT EXISTS ident_alias(kind TEXT NOT NULL, alias TEXT NOT NULL, ident TEXT NOT NULL, PRIMARY KEY(kind,alias));";
+pub(crate) const GONE_DOCUMENTS_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS gone_documents(ident TEXT PRIMARY KEY, gone_at TEXT NOT NULL);";
+
+fn lazy_tables_step(tx: &Connection) -> Result<()> {
+    for sql in [
+        PLAN_IMPORT_LOG_SQL,
+        PLAN_REVISION_LOG_SQL,
+        IDENT_META_SQL,
+        ID_HIGH_SQL,
+        CARRY_LOG_SQL,
+        GONE_DOCUMENTS_SQL,
+    ] {
+        tx.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+/// Every guard trigger of the library goes (the steps rebuild tables the
+/// guards name, and the guards are written again for every table at the
+/// end).
+fn drop_every_guard(tx: &Connection) -> Result<()> {
+    let names: Vec<String> = tx
+        .prepare(r"SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'ponte\_%' ESCAPE '\'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for name in names {
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\";"))?;
+    }
+    Ok(())
+}
+
+/// The step to schema 22: the tables of the identities, an identity for
+/// every row and the pointers of every document. Every guard goes first:
+/// what 0.51 showed is kept (review F3.1a-i, finding 4) in documents in the
+/// Lixeira too, whose guards would refuse the change, and the identities and
+/// pointers are written before any trigger exists.
+fn identities_step(tx: &Connection) -> Result<()> {
+    tx.execute_batch(crate::idents::TABLES_SQL)?;
+    drop_every_guard(tx)?;
+    crate::idents::keep_shown_in_library(tx)?;
+    tx.execute_batch(&crate::idents::backfill_sql())?;
+    Ok(())
+}
+
+/// The key of a row of the Lixeira for its passage of legacy: the identity
+/// of the item (the number only for a row whose item has none, which a
+/// library of schema 22 does not have).
+const LEGACY_KEY_SQL: &str =
+    "coalesce((SELECT i.ident FROM item_ident i WHERE i.kind=t.kind AND i.row_id=t.item_id),'sem-ident:'||t.item_id)";
+
+/// The step to schema 23, total over any library of schema 22 (RF20): the
+/// Lixeira is rebuilt (the kinds of the 0.54, a uid, the passage of each
+/// stay and its aliases; every old row stays with the passage of legacy),
+/// the high-water mark of the manual numbers is seeded (a number that does
+/// not read is skipped) and the table of the marks of permanent deletion is
+/// born empty. Nothing a library of 22 holds can make it fail.
+fn lixeira_step(tx: &Connection) -> Result<()> {
+    drop_every_guard(tx)?;
+    tx.execute_batch(&format!(
+        "DROP TABLE IF EXISTS trash_v23;
+         CREATE TABLE trash_v23(kind TEXT NOT NULL CHECK(kind IN ('document','capture','task','attachment','saiop','project','category','resource_use')),item_id INTEGER NOT NULL,document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,deleted_at TEXT NOT NULL,uid TEXT,passage TEXT NOT NULL,aliases TEXT NOT NULL DEFAULT '',PRIMARY KEY(kind,item_id),CHECK((kind IN ('project','category','resource_use') AND uid IS NOT NULL) OR (kind NOT IN ('project','category','resource_use') AND uid IS NULL)));
+         INSERT INTO trash_v23(kind,item_id,document_id,deleted_at,uid,passage,aliases)
+           SELECT t.kind,t.item_id,
+                  CASE WHEN t.document_id IS NULL OR EXISTS(SELECT 1 FROM documents d WHERE d.id=t.document_id) THEN t.document_id END,
+                  t.deleted_at,NULL,legacy_passage(t.kind,{LEGACY_KEY_SQL},coalesce(t.deleted_at,'')),'' FROM trash t;
+         DROP TABLE trash;
+         ALTER TABLE trash_v23 RENAME TO trash;
+         CREATE INDEX trash_document ON trash(document_id);
+         DROP TABLE IF EXISTS manual_number_high;
+         CREATE TABLE manual_number_high(series TEXT PRIMARY KEY,high INTEGER NOT NULL);
+         DROP TABLE IF EXISTS purge_marks;
+         CREATE TABLE purge_marks(kind TEXT NOT NULL,key TEXT NOT NULL,number TEXT,purged_version INTEGER NOT NULL,purged_at TEXT,purged_by TEXT,PRIMARY KEY(kind,key));"
+    ))?;
+    seed_manual_high(tx)?;
+    lazy_tables_step(tx)
+}
+
+/// The mark of each series (`MANUAL-2026`, `EMAIL-2026`) is the highest
+/// number any record, in the Lixeira too, has now (only the current version
+/// of each document is read, as `next_manual_number_in` does). A payload that
+/// does not open or a number that does not read as series, year and
+/// sequence is skipped.
+fn seed_manual_high(tx: &Connection) -> Result<()> {
+    // One row at a time: only the highest number of each series is kept in
+    // memory, never the payloads (a library may hold thousands of large
+    // ones). A payload that is not a BLOB (a column of BLOB affinity keeps
+    // what it was given) or does not open is content that cannot be read:
+    // skipped, never an error.
+    let mut high: BTreeMap<String, i64> = BTreeMap::new();
+    let mut statement = tx
+        .prepare("SELECT c.payload FROM documents d JOIN captures c ON c.id=d.latest_capture_id")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let rusqlite::types::ValueRef::Blob(payload) = row.get_ref(0)? else {
+            continue;
+        };
+        let Ok(capture) = decode::<Capture>(payload) else {
+            continue;
+        };
+        let number = capture.document_number.trim().to_uppercase();
+        if !crate::model::valid_manual_number(&number) {
+            continue;
+        }
+        let Some((series, sequence)) = number.split_once('/') else {
+            continue;
+        };
+        if let Ok(sequence) = sequence.parse::<i64>() {
+            let mark = high.entry(series.to_owned()).or_insert(0);
+            *mark = (*mark).max(sequence);
+        }
+    }
+    drop(rows);
+    drop(statement);
+    for (series, mark) in high {
+        tx.execute(
+            "INSERT INTO manual_number_high(series,high) VALUES(?1,?2)",
+            params![series, mark],
+        )?;
+    }
+    Ok(())
 }
 
 fn document_active_guard_name(table: &str, operation: &str) -> String {
@@ -685,6 +1097,12 @@ impl Store {
         self.upgrade_notice.take()
     }
 
+    /// Why the library is open only to be looked at, when it is (see
+    /// [`Consulta`]).
+    pub fn consulta(&self) -> Option<Consulta> {
+        self.consulta.clone()
+    }
+
     /// Opens the library for a service that opens it again and again (the
     /// main computer answering a client, the synchronization and the other
     /// background jobs of the window): the same migrations and guards, without
@@ -709,10 +1127,10 @@ impl Store {
         .context("Não foi possível abrir o acervo só para leitura.")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        // The library file of this build (22), or one whose step to it
-        // could not be done yet and that opened as it was (21).
+        // The library file of this build (23), or one whose update could not
+        // be done yet and that stayed as it was (22, or 21): exported as it is.
         ensure!(
-            version == SCHEMA_VERSION || version == LIBRARY_SCHEMA,
+            (PRE_LIBRARY_SCHEMA..=LIBRARY_SCHEMA).contains(&version),
             "O acervo não está na versão desta cópia do Ponte (abra o Ponte e deixe-o atualizar o acervo antes de exportar)."
         );
         Ok(Self {
@@ -730,6 +1148,7 @@ impl Store {
             replacement_notes: Default::default(),
             accept_bad_safety_copy: false,
             upgrade_notice: None,
+            consulta: None,
             device_dir: None,
             folder_role: crate::formatfloor::FolderRole::Desktop,
         })
@@ -741,7 +1160,13 @@ impl Store {
         }
         let mut conn =
             Connection::open(path).context("Não foi possível abrir o acervo deste computador.")?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        #[cfg(any(test, feature = "test-support"))]
+        let wait = crate::idents::hooks::OPEN_BUSY_MS
+            .with(|h| h.get())
+            .map_or(Duration::from_secs(5), Duration::from_millis);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let wait = Duration::from_secs(5);
+        conn.busy_timeout(wait)?;
         conn.create_scalar_function(
             "ponte_client_schema",
             0,
@@ -751,6 +1176,7 @@ impl Store {
             |_| Ok(LIBRARY_SCHEMA),
         )?;
         crate::idents::register_functions(&conn)?;
+        register_passage_function(&conn)?;
         // Check the version before changing any persistent database pragma.
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
@@ -758,28 +1184,39 @@ impl Store {
             "Este acervo foi criado por uma versão mais nova do Ponte; atualize o Ponte antes de abri-lo."
         );
         // The juntada links are reconciled by a service opening only when the
-        // CONTENT schema moves (the step to 22 changes the file alone).
-        let upgrading = version < SCHEMA_VERSION;
+        // CONTENT schema moves (the steps to 22 and 23 change the file alone).
+        let upgrading = version < PRE_LIBRARY_SCHEMA;
         // `cache_size` is in KiB when negative: 64 MB of pages kept in memory
         // (the default, about 2 MB, made a library of some size read its
         // pages from the file again at every query).
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA cache_size=-65536;",
         )?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            version <= LIBRARY_SCHEMA,
-            "Este acervo foi criado por uma versão mais nova do Ponte."
-        );
-        if version == 0 {
-            let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0))?;
+        // A lock, no room or a failing disk met by the opening transaction of
+        // a library of 21 or more (the file is read, the update is not
+        // started) opens it for consulting, never with an error (RF20).
+        let mut consult: Option<Consulta> = None;
+        let first = (|| -> Result<()> {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(pause) =
+                crate::idents::hooks::BEFORE_OPEN_TX.with(|h| h.borrow_mut().take())
+            {
+                pause();
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             ensure!(
+                version <= LIBRARY_SCHEMA,
+                "Este acervo foi criado por uma versão mais nova do Ponte."
+            );
+            if version == 0 {
+                let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0))?;
+                ensure!(
                 tables == 0,
                 "Este acervo não tem versão e contém dados desconhecidos; ele não será modificado."
             );
-            tx.execute_batch(
-                "CREATE TABLE documents (
+                tx.execute_batch(
+                    "CREATE TABLE documents (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     identity_hash BLOB NOT NULL UNIQUE,
                     latest_capture_id INTEGER,
@@ -823,10 +1260,36 @@ impl Store {
                 CREATE INDEX drafts_document ON drafts(document_id,id);
                 CREATE INDEX analyses_document ON analyses(document_id,id);
                 PRAGMA user_version=1;",
-            )?;
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        match first {
+            Ok(()) => {}
+            Err(error) if version >= PRE_LIBRARY_SCHEMA && consult_cause(&error).is_some() => {
+                consult = Some(Consulta::of_opening(&error));
+            }
+            Err(error) => return Err(error),
         }
-        tx.commit()?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::BEFORE_JOURNAL.with(|h| h.borrow_mut().take()) {
+            pause();
+        }
+        conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        if consult.is_none() {
+            // Switching to WAL asks for the file alone: a lock, no room or a
+            // failing disk met here is the same cause as in the transaction
+            // above and has the same end.
+            if let Err(error) = conn.execute_batch("PRAGMA journal_mode=WAL;") {
+                let error = anyhow::Error::from(error);
+                if version >= PRE_LIBRARY_SCHEMA && consult_cause(&error).is_some() {
+                    consult = Some(Consulta::of_opening(&error));
+                } else {
+                    return Err(error);
+                }
+            }
+        }
         let mut store = Self {
             conn,
             suppress_remote: false,
@@ -842,63 +1305,58 @@ impl Store {
             replacement_notes: Default::default(),
             accept_bad_safety_copy: false,
             upgrade_notice: None,
+            consulta: None,
             device_dir: None,
             folder_role: crate::formatfloor::FolderRole::Desktop,
         };
-        store.ensure_tasks()?;
-        crate::tasks::backfill_task_uids(&mut store.conn)?;
-        store.ensure_files()?;
-        store.ensure_work_context()?;
-        store.ensure_page_text()?;
-        store.ensure_dossier()?;
-        store.ensure_templates()?;
-        store.ensure_trash()?;
-        store.ensure_intranet()?;
-        store.ensure_saiop()?;
-        crate::saiop::prune_dead_task_ids_once(&store.conn);
-        store.ensure_ai_config()?;
-        store.ensure_ai_consent()?;
-        store.ensure_draft_conferences()?;
-        store.ensure_attachments()?;
-        store.ensure_work_templates()?;
-        store.ensure_mail_accounts()?;
-        store.ensure_resources()?;
-        store.ensure_categories()?;
-        store.ensure_library_settings()?;
-        store.ensure_projects()?;
-        store.ensure_renumber_notices()?;
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(pause) = crate::idents::hooks::AFTER_ENSURE.with(|h| h.borrow_mut().take()) {
-            pause();
-        }
-        // The last word: the step to schema 22 (identities, pointers and the
-        // guard set over every table) stamps the library in one transaction,
-        // after a verified copy of exactly the state it locked.
-        //
-        // When the step cannot be done (no room, a measure of free space
-        // that fails, a copy or a write that fails: it rolls back), the
-        // library is NOT left closed: it opens as it was (schema 21, the
-        // way a Ponte before F2a used it, queue included), the person is
-        // told why, and the next opening tries again.
-        if upgrade {
-            if let Err(error) = store.migrate_to_library_schema(path, version == 0) {
-                store.upgrade_notice = Some(format!(
-                    "O acervo foi aberto como estava, na versão anterior, e nada foi perdido: a atualização desta versão do Ponte não pôde ser feita agora ({error:#}). Ela será tentada de novo na próxima vez que o Ponte abrir."
-                ));
+        if consult.is_none() {
+            if let Err(error) = store.ensure_steps() {
+                if version >= PRE_LIBRARY_SCHEMA && consult_cause(&error).is_some() {
+                    consult = Some(Consulta::of_opening(&error));
+                } else {
+                    return Err(error);
+                }
             }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if consult.is_none() {
+            if let Some(pause) = crate::idents::hooks::AFTER_ENSURE.with(|h| h.borrow_mut().take())
+            {
+                pause();
+            }
+        }
+        // The last word: the steps to schema 22 (identities, pointers) and to
+        // 23 (the Lixeira, the marks of the numbers) and the guard set over
+        // every table stamp the library in ONE transaction, after a verified
+        // copy of exactly the state it locked.
+        //
+        // When the update cannot be done (no room, a measure of free space
+        // that fails, a copy or a write that fails: it rolls back, the library
+        // stays as it was), the library is NOT left closed: it opens only for
+        // consulting (RF20), the person is told why, and the next opening
+        // tries again.
+        if upgrade && consult.is_none() {
+            match store.migrate_to_library_schema(path, version == 0) {
+                Ok(()) => forget_failures(path),
+                Err(error) => consult = Some(Consulta::of_update(path, &error)),
+            }
+        }
+        if let Some(consult) = consult {
+            return store.into_consult(path, consult);
         }
         let library_schema = store
             .conn
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         if library_schema >= LIBRARY_SCHEMA {
             store.ensure_write_guards()?;
+        }
+        if library_schema >= IDENTITIES_SCHEMA {
             crate::idents::install_insert_log(&store.conn)?;
-        } else if library_schema < SCHEMA_VERSION {
-            // Left before 22: the earlier steps are in place, as an opening
-            // before F2a stamped them.
-            store
-                .conn
-                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if library_schema < PRE_LIBRARY_SCHEMA {
+            // Left before 21: the earlier steps are in place, as an opening
+            // before F2a stamped them. No path stamps a number above what
+            // was physically built, and none puts one back down.
+            store.stamp_pre_library()?;
         }
         crate::idmap::init_watermark(&store.conn)?;
         // Lazy, idempotent: libraries imported before this feature gain the
@@ -910,6 +1368,99 @@ impl Store {
         // in place of the file is noticed before the library moves forward.
         store.note_host_history();
         Ok(store)
+    }
+
+    /// Stamps 21 on a library the `ensure_*` steps left before it (their
+    /// tables are in place, as an opening before F2a stamped them). The
+    /// number is read and written under ONE write lock, and only RAISES: a
+    /// library another opening moved meanwhile (22, 23) is never put back,
+    /// which would make the next opening draw its identities again.
+    fn stamp_pre_library(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = crate::idents::hooks::BEFORE_STAMP.with(|h| h.borrow_mut().take()) {
+            pause();
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if (1..PRE_LIBRARY_SCHEMA).contains(&version) {
+            tx.pragma_update(None, "user_version", PRE_LIBRARY_SCHEMA)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What the opening does once it is settled that the library is open only
+    /// to be looked at, in this order: the steps of the opening that write
+    /// were not run; a library the update left before 21 is stamped 21 (its
+    /// earlier steps are in place); the person is told once; then
+    /// `query_only` closes every write, whoever tries it.
+    fn into_consult(mut self, path: &Path, consult: Consulta) -> Result<Self> {
+        if consult.failures > 0 {
+            let _ = self.stamp_pre_library();
+        }
+        self.upgrade_notice = Some(consult.notice(path));
+        self.conn.pragma_update(None, "query_only", "ON")?;
+        self.consulta = Some(consult);
+        Ok(self)
+    }
+
+    /// "Tentar de novo": opens the library at `path` once more, which tries
+    /// the update again, and takes the new connection (and the state of the
+    /// opening: consult mode or not, the notice) in place of this one's. The
+    /// settings the application gave this store stay as they are.
+    pub fn retry_update(&mut self, path: &Path) -> Result<()> {
+        let mut fresh = Self::open(path)?;
+        std::mem::swap(&mut self.conn, &mut fresh.conn);
+        self.consulta = fresh.consulta.take();
+        self.upgrade_notice = fresh.upgrade_notice.take();
+        self.read_cache = Default::default();
+        Ok(())
+    }
+
+    /// The notice of the consult mode again (the first one is told once, by
+    /// `take_upgrade_notice`): for a screen opened after the first told.
+    pub fn consult_notice(&self) -> Option<String> {
+        let path = self.conn.path().map(PathBuf::from)?;
+        self.consulta.as_ref().map(|consult| consult.notice(&path))
+    }
+
+    /// Refuses, in the words of the notice, what writes (or sends) while the
+    /// library is open only to be looked at. Every entry that writes asks
+    /// this before it reads or writes the folder, the team or the library.
+    pub fn refuse_in_consult(&self) -> Result<()> {
+        ensure!(self.consulta.is_none(), "{CONSULT_PHRASE}");
+        Ok(())
+    }
+
+    /// The `ensure_*` steps of the opening: the tables and columns every
+    /// earlier version added, each in a transaction of its own; on a library
+    /// of 21 or more they write nothing.
+    fn ensure_steps(&mut self) -> Result<()> {
+        self.ensure_tasks()?;
+        crate::tasks::backfill_task_uids(&mut self.conn)?;
+        self.ensure_files()?;
+        self.ensure_work_context()?;
+        self.ensure_page_text()?;
+        self.ensure_dossier()?;
+        self.ensure_templates()?;
+        self.ensure_trash()?;
+        self.ensure_intranet()?;
+        self.ensure_saiop()?;
+        crate::saiop::prune_dead_task_ids_once(&self.conn);
+        self.ensure_ai_config()?;
+        self.ensure_ai_consent()?;
+        self.ensure_draft_conferences()?;
+        self.ensure_attachments()?;
+        self.ensure_work_templates()?;
+        self.ensure_mail_accounts()?;
+        self.ensure_resources()?;
+        self.ensure_categories()?;
+        self.ensure_library_settings()?;
+        self.ensure_projects()?;
+        self.ensure_renumber_notices()?;
+        Ok(())
     }
 
     /// Writes the guard triggers that are missing or differ from the expected
@@ -964,21 +1515,23 @@ impl Store {
         Ok(())
     }
 
-    /// The step to the library schema 22, in ONE transaction under the write
-    /// lock (`desenho-f2-v2.md` §2.5): with the version read again under
-    /// the lock (a library another process already moved to 22 is left as
-    /// it is), the space checked, the rows of every table counted, and a
-    /// copy of exactly that state made from a second, read-only connection
-    /// and verified (`quick_check`, version, every count) beside the library
-    /// in `backups`; then the tables of schema 22, an identity for every row
-    /// and the pointers of every document, every guard rewritten for every
-    /// table, and `user_version` 22. Any error rolls back to the library as
-    /// it was (the copy stays). A library created by this very opening has
-    /// nothing to copy.
+    /// The steps to the library schema 23 (22: identities and pointers, 23:
+    /// the Lixeira and the marks of the numbers), all the ones the library
+    /// lacks in ONE transaction under the write lock (`desenho-f2-v2.md`
+    /// §2.5, `desenho-fechamento-v4.md` §1.6): with the version read again
+    /// under the lock (a library another process already moved is left as it
+    /// is), the space checked, the rows of every table counted, and a copy
+    /// of exactly that state made from a second, read-only connection and
+    /// verified (`quick_check`, version, every count) beside the library in
+    /// `backups`; then the tables of each step, the guards written again for
+    /// every table, and `user_version` last. Any error rolls back to the
+    /// library as it was (the copy stays): no path stamps a number above
+    /// what was built. A library created by this very opening has nothing to
+    /// copy.
     fn migrate_to_library_schema(&mut self, db: &Path, created_now: bool) -> Result<()> {
         let stopped =
             |step: &str| format!("A atualização do acervo parou em “{step}”; nada foi alterado.");
-        // Already at 22 (every opening after the first): no write lock asked.
+        // Already at 23 (every opening after the first): no write lock asked.
         let seen: i64 = self
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -996,14 +1549,33 @@ impl Store {
         ensure!(version >= 1, "{}", stopped("versão do acervo"));
         let tables = library_tables(&tx).with_context(|| stopped("contagem das linhas"))?;
         let counts = table_counts(&tx, &tables).with_context(|| stopped("contagem das linhas"))?;
-        if !created_now {
+        // A library this very opening created has nothing to copy, but only
+        // while it is PROVED so under the lock: no number above the first
+        // steps of the opening and every table empty. Another process may
+        // have updated it, put content in it or gone back since the first
+        // read.
+        // (The opening itself writes one default row, in `saiop_settings`.)
+        let pristine = created_now
+            && version <= PRE_LIBRARY_SCHEMA
+            && counts
+                .iter()
+                .all(|(table, rows)| *rows == 0 || (table == "saiop_settings" && *rows <= 1));
+        // A stamp lower than the tables disagrees with them: the identities
+        // and the passages would be drawn again over rows that already have
+        // them (and proofs in the queue). Refused, and nothing is changed.
+        let physical = physical_schema(&tx).with_context(|| stopped("conferência do acervo"))?;
+        ensure!(
+            physical <= version,
+            "o número do acervo ({version}) não confere com as tabelas, que já são as do {physical}: o acervo não foi alterado e precisa de suporte"
+        );
+        if !pristine {
             // A copy an earlier attempt made of this very state is looked
             // for first: then no room for another copy is needed.
             let digest = state_digest(&tx).with_context(|| stopped("cópia de segurança"))?;
             let earlier = earlier_copy_of_state(db, version, &counts, &digest);
             let (size, _) = crate::auto_backup::needed_space(db);
-            // The step's own writes (identities, pointers, guards) and,
-            // without a copy, the copy too.
+            // The steps' own writes (identities, pointers, the Lixeira,
+            // guards) and, without a copy, the copy too.
             let needed = if earlier.is_some() {
                 size
             } else {
@@ -1031,20 +1603,16 @@ impl Store {
                     .with_context(|| stopped("cópia de segurança"))?;
             }
         }
+        if version < IDENTITIES_SCHEMA {
+            identities_step(&tx).with_context(|| stopped("identidades e proteções"))?;
+        }
+        if version < LIBRARY_SCHEMA {
+            lixeira_step(&tx).with_context(|| stopped("Lixeira e marcas de numeração"))?;
+        }
         (|| -> Result<()> {
-            tx.execute_batch(crate::idents::TABLES_SQL)?;
-            // Every guard goes first and is written again last: what 0.51
-            // showed is kept (review F3.1a-i, finding 4) in documents in the
-            // Lixeira too, whose guards would refuse the change, and the
-            // identities and pointers are written before any trigger exists.
+            // The guards go back last, over every table the steps left.
             let tables = library_tables(&tx)?;
-            let guards = Self::expected_guards(&tables);
-            for (name, _) in &guards {
-                tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name};"))?;
-            }
-            crate::idents::keep_shown_in_library(&tx)?;
-            tx.execute_batch(&crate::idents::backfill_sql())?;
-            for (_, sql) in &guards {
+            for (_, sql) in &Self::expected_guards(&tables) {
                 tx.execute_batch(sql)?;
             }
             tx.pragma_update(None, "user_version", LIBRARY_SCHEMA)?;
@@ -1056,7 +1624,7 @@ impl Store {
             }
             Ok(())
         })()
-        .with_context(|| stopped("identidades e proteções"))?;
+        .with_context(|| stopped("proteções"))?;
         tx.commit().with_context(|| stopped("gravação"))?;
         Ok(())
     }
@@ -2752,17 +3320,17 @@ fn finish_import_extras(
         return Ok(0);
     }
     let owner = crate::attachments::Owner::Document(receipt.document_id);
-    let present = crate::attachments::hashes_including_trash(tx, owner).map_err(&step)?;
+    let present = crate::attachments::hashes_including_trash(tx, owner).map_err(step)?;
     let to_add: &[crate::attachments::AttachmentInput<'_>] = if fresh || present.is_empty() {
         extras.attachments
     } else {
         &[]
     };
     if !to_add.is_empty() {
-        crate::record_import::injected_failure().map_err(&step)?;
+        crate::record_import::injected_failure().map_err(step)?;
     }
-    let added = crate::attachments::attach_missing(tx, actor, receipt.document_id, to_add)
-        .map_err(&step)?;
+    let added =
+        crate::attachments::attach_missing(tx, actor, receipt.document_id, to_add).map_err(step)?;
     if let Some(queue_actor) = extras.queue_actor {
         crate::intranet::queue_import_locally(
             tx,

@@ -1950,7 +1950,8 @@ mod tests {
         let document = {
             let mut store = Store::open(&path).unwrap();
             let receipt = store.import_capture(&sample_capture()).unwrap();
-            // Put a task in the trash, then downgrade the table to the 0.10 shape.
+            // Put a task in the trash, then downgrade the table to the 0.10 shape
+            // (and the library to 21: the update to 23 rebuilds the table again).
             let task = store
                 .save_task(&crate::tasks::Task::new(receipt.document_id))
                 .unwrap();
@@ -1982,7 +1983,10 @@ mod tests {
                     "CREATE TABLE trash_old(kind TEXT NOT NULL CHECK(kind IN ('document','capture','task')),item_id INTEGER NOT NULL,document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,deleted_at TEXT NOT NULL,PRIMARY KEY(kind,item_id));
                      INSERT INTO trash_old SELECT kind,item_id,document_id,deleted_at FROM trash;
                      DROP TABLE trash;
-                     ALTER TABLE trash_old RENAME TO trash;",
+                     ALTER TABLE trash_old RENAME TO trash;
+                     DROP TABLE item_ident; DROP TABLE current_pointer; DROP TABLE ident_state; DROP TABLE IF EXISTS ident_meta;
+                     DROP TABLE manual_number_high; DROP TABLE purge_marks;
+                     PRAGMA user_version=21;",
                 )
                 .unwrap();
             receipt.document_id

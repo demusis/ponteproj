@@ -191,13 +191,30 @@ fn migration_copies(db: &Path) -> Vec<PathBuf> {
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
                     let name = p.file_name().unwrap().to_string_lossy().into_owned();
-                    name.starts_with("antes-do-acervo-22-") && name.ends_with(".sqlite3")
+                    name.starts_with("antes-do-acervo-23-") && name.ends_with(".sqlite3")
                 })
                 .collect()
         })
         .unwrap_or_default();
     out.sort();
     out
+}
+
+/// The four columns every Lixeira has (kind, item, document, moment), as
+/// text, sorted.
+fn trash_four_columns(conn: &Connection) -> Vec<String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT kind||'|'||item_id||'|'||ifnull(document_id,'')||'|'||deleted_at FROM trash",
+        )
+        .unwrap();
+    let mut rows: Vec<String> = statement
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    rows.sort();
+    rows
 }
 
 /// A library (Local mode) with documents, versions, notes, an analysis, a
@@ -695,7 +712,7 @@ fn f2a_b6_trashed_document_with_note_and_analysis_migrates() {
         )
         .unwrap();
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
     let pointer = |s: &Store| -> Option<(Option<i64>, Option<i64>)> {
         use rusqlite::OptionalExtension;
         s.conn
@@ -977,7 +994,7 @@ fn f2a_m4_every_table_is_fenced_after_migration() {
                 assert!(fenced(&error), "{table}: {error}");
             } else {
                 // No row to fire on: the guard itself is checked.
-                let name = format!("ponte_guard_v22_{table}_{operation}");
+                let name = format!("ponte_guard_v23_{table}_{operation}");
                 let sql: String = old
                     .query_row(
                         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
@@ -985,7 +1002,7 @@ fn f2a_m4_every_table_is_fenced_after_migration() {
                         |r| r.get(0),
                     )
                     .unwrap_or_else(|_| panic!("sem {name}"));
-                assert!(sql.contains("ponte_client_schema() < 22"), "{sql}");
+                assert!(sql.contains("ponte_client_schema() < 23"), "{sql}");
                 fenced_by_text.push(format!("{table}.{operation}"));
             }
         }
@@ -1041,7 +1058,7 @@ fn f2a_m4_failure_inside_the_migration_keeps_21_and_its_guards() {
     );
     // Opened again, it migrates.
     drop(Store::open(&path).unwrap());
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
 }
 
 /// A9. The copy is the state the migration locked: another writer waits,
@@ -1070,6 +1087,8 @@ fn f2a_m4_copy_is_the_locked_state_and_restores_through_the_product() {
     test_support::downgrade_to_21(&path).unwrap();
     let before_conn = Connection::open(&path).unwrap();
     let before_counts = counts(&before_conn);
+    let trash_before = trash_four_columns(&before_conn);
+    assert!(!trash_before.is_empty());
     let before: BTreeMap<String, Vec<String>> = tables(&before_conn)
         .into_iter()
         .map(|t| {
@@ -1099,6 +1118,11 @@ fn f2a_m4_copy_is_the_locked_state_and_restores_through_the_product() {
     assert_eq!(copies.len(), 1, "{copies:?}");
     let copy_conn = Connection::open(&copies[0]).unwrap();
     assert_eq!(counts(&copy_conn), before_counts);
+    assert_eq!(
+        trash_four_columns(&copy_conn),
+        trash_before,
+        "a cópia bruta guarda a Lixeira como estava"
+    );
     drop(copy_conn);
     // Restored through "Restaurar cópia…".
     let home = path.parent().unwrap().to_path_buf();
@@ -1115,7 +1139,16 @@ fn f2a_m4_copy_is_the_locked_state_and_restores_through_the_product() {
         .collect();
     let mut differ = Vec::new();
     for (table, rows) in &before {
-        if dump(&restored, table) != *rows {
+        // The restored library is opened (and updated to 23) by the product:
+        // the Lixeira has its new columns; its four old columns are compared
+        // with what the library held BEFORE any update (`trash_before`), never
+        // with a library the update already went through.
+        let same = if table == "trash" {
+            trash_four_columns(&restored) == trash_before
+        } else {
+            dump(&restored, table) == *rows
+        };
+        if !same {
             differ.push(table.clone());
         }
     }
@@ -1128,7 +1161,7 @@ fn f2a_m4_copy_is_the_locked_state_and_restores_through_the_product() {
     assert!(differ.contains(&"offline_outbox".to_owned()), "{differ:?}");
     assert_eq!(
         test_support::user_version(&crate::paths::db_path_in(&built.folder)).unwrap(),
-        22
+        23
     );
 }
 
@@ -1166,7 +1199,7 @@ fn f2a_m4_a_process_that_started_at_21_never_writes_after_another_migrated() {
     crate::idents::hooks::AFTER_ENSURE.with(|h| h.borrow_mut().take());
     let p1 = p1.unwrap();
     let (idents, schema) = after_p2.borrow_mut().take().expect("P2 migrou");
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
     assert_eq!(all_idents(&p1.conn), idents, "P1 refez a migração");
     assert_eq!(schema_rows(&p1.conn), schema);
     assert_eq!(migration_copies(&path).len(), 1, "P1 fez outra cópia");
@@ -1429,14 +1462,14 @@ fn f2a_behaviour_unchanged() {
 }
 
 /// The installer's `--copia-antes-de-atualizar` copies a library of schema
-/// 21 (before the update) and one of schema 22 (a later update) as they are:
+/// 21 (before the update) and one of schema 23 (a later update) as they are:
 /// it never migrates, and both copies check out.
 #[test]
-fn f2a_the_installer_copy_works_on_a_21_and_a_22_library() {
+fn f2a_the_installer_copy_works_on_a_21_and_a_23_library() {
     let dir = tempfile::tempdir().unwrap();
     let path = library_with_content(dir.path(), "PonteProj");
     let data_dir = path.parent().unwrap().to_path_buf();
-    for (schema, stamp) in [(22, "20261123-100000"), (21, "20261123-100001")] {
+    for (schema, stamp) in [(23, "20261123-100000"), (21, "20261123-100001")] {
         if schema == 21 {
             test_support::downgrade_to_21(&path).unwrap();
         }
@@ -1464,7 +1497,7 @@ fn f2a_the_installer_copy_works_on_a_21_and_a_22_library() {
     // The 21 library, opened afterwards, migrates beside the installer's
     // copies without touching them.
     drop(Store::open(&path).unwrap());
-    assert_eq!(test_support::user_version(&path).unwrap(), 22);
+    assert_eq!(test_support::user_version(&path).unwrap(), 23);
     let names: Vec<String> = std::fs::read_dir(data_dir.join("backups"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

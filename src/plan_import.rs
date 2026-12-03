@@ -1376,21 +1376,7 @@ fn manual_steps(plan: &Plan, run: Option<&PlanRun>, elsewhere: bool) -> Vec<Stri
 }
 
 const CHANGED_PLAN: &str = "request_id: este identificador já foi usado por um plano diferente (o conteúdo do arquivo mudou desde a primeira execução). Para repetir o plano use o arquivo original; para um plano novo use um request_id novo.";
-pub(crate) const PLAN_TABLE: &str = "CREATE TABLE IF NOT EXISTS plan_import_log(
-                request_id TEXT PRIMARY KEY,
-                digest TEXT NOT NULL,
-                doc_created INTEGER NOT NULL DEFAULT 0,
-                tasks_created INTEGER NOT NULL DEFAULT 0,
-                note_step INTEGER NOT NULL DEFAULT 0,
-                categories_step INTEGER NOT NULL DEFAULT 0,
-                triage_step INTEGER NOT NULL DEFAULT 0,
-                triage_uid TEXT NOT NULL DEFAULT '',
-                target TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL,
-                entries TEXT NOT NULL DEFAULT '',
-                attachments_step INTEGER NOT NULL DEFAULT 0,
-                files BLOB
-            )";
+pub(crate) const PLAN_TABLE: &str = crate::storage::PLAN_IMPORT_LOG_SQL;
 /// The column a receipt of before the sections lacks (added when a plan is
 /// reserved; a dry run reads it as empty).
 const ENTRIES_COLUMN: &str =
@@ -2852,6 +2838,11 @@ impl Store {
     /// function of its screen, before the record and the tasks. The plan as
     /// a whole is never one transaction.
     pub fn import_plan(&mut self, plan: &Plan, dry_run: bool) -> Result<PlanResult> {
+        // A real run in a library open only for consulting writes nothing and
+        // synchronises nothing, before it reads or reserves anything.
+        if !dry_run {
+            self.refuse_in_consult()?;
+        }
         let filled = self.with_recorded_files(plan)?;
         let plan = filled.as_ref().unwrap_or(plan);
         let checked = check_plan(plan)?;
@@ -3621,7 +3612,7 @@ pub(crate) fn check_readable_as_is(db: &Path) -> Result<()> {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|e| friendly(e.into()))?;
     ensure!(
-        version >= crate::storage::SCHEMA_VERSION,
+        version >= crate::storage::PRE_LIBRARY_SCHEMA,
         "O acervo é de uma versão mais antiga do Ponte; abra o Ponte uma vez para atualizá-lo antes de usar --dry-run (a simulação não altera nada)."
     );
     Ok(())
@@ -3788,15 +3779,25 @@ mod tests {
     fn run_error(store: &mut Store, plan: &Plan) -> String {
         store.import_plan(plan, false).unwrap_err().to_string()
     }
+    /// Whether any receipt was written (the table itself exists since the
+    /// update to 23, empty).
     fn receipt_table(store: &Store) -> bool {
-        store
+        let exists: bool = store
             .conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='plan_import_log')",
                 [],
                 |r| r.get(0),
             )
-            .unwrap()
+            .unwrap();
+        exists
+            && store
+                .conn
+                .query_row("SELECT count(*) FROM plan_import_log", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+                > 0
     }
     /// Everything an invalid plan or a dry run must not touch (the last
     /// element is the number of rows of the receipt table).
@@ -4089,7 +4090,7 @@ mod tests {
             assert_eq!(traces(&store), before, "queued: {queued}");
             assert!(
                 !receipt_table(&store),
-                "not even the table, queued: {queued}"
+                "not even a receipt, queued: {queued}"
             );
 
             // A failure of the very first write leaves nothing either.

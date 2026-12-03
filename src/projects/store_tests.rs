@@ -820,7 +820,7 @@ fn an_older_client_saving_a_task_keeps_the_project_it_cannot_see() {
                 expected_version: None,
                 no_project: true,
             },
-            client_schema: crate::storage::SCHEMA_VERSION,
+            client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
             expected_generation: String::new(),
             mutation_uid: String::new(),
             idents: Vec::new(),
@@ -1164,6 +1164,9 @@ const DEAD_HOST: &str = "http://127.0.0.1:9";
 /// project on the tasks, nothing recorded of the copy it holds. Opening it
 /// again with this build upgrades it.
 fn as_left_by_schema_20(path: &std::path::Path) {
+    // The tables go back for real first: a stamp lower than the tables is
+    // refused by the update.
+    crate::idents::test_support::downgrade_to_21(path).unwrap();
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.create_scalar_function(
         "ponte_client_schema",
@@ -1351,7 +1354,7 @@ fn only_an_explicit_removal_takes_the_project_off_a_task_through_the_main_comput
                     expected_version: None,
                     no_project,
                 },
-                client_schema: crate::storage::SCHEMA_VERSION,
+                client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                 expected_generation: String::new(),
                 mutation_uid: String::new(),
                 idents: Vec::new(),

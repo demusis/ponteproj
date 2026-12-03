@@ -213,6 +213,12 @@ pub mod idrefs;
 mod lixeira_tests;
 /// The adoption mapping of a mapped library (F3.0b).
 pub mod mapper;
+/// N3a: the library at schema 23 and the consult mode (tests only).
+#[cfg(test)]
+mod n3a_tests;
+/// N3a, review: the findings of the independent review (tests only).
+#[cfg(test)]
+mod n3ar_tests;
 /// Pacote F2 + F3 (0.52.0): the features of 0.51.0 that create or edit
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]

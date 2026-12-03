@@ -227,7 +227,7 @@ fn check_schema(db: &Path) -> Result<()> {
             format!("Este acervo foi gravado por uma versão mais nova do Ponte; atualize o Ponte deste computador antes de exportar. {NOTHING_READ}"),
         ));
     }
-    if version < crate::storage::SCHEMA_VERSION {
+    if version < crate::storage::PRE_LIBRARY_SCHEMA {
         return Err(crate::cli_output::refusal(
             "versao_do_acervo",
             format!("O acervo é de uma versão anterior do Ponte; abra o Ponte uma vez para atualizá-lo antes de exportar. {NOTHING_READ}"),
@@ -282,7 +282,7 @@ fn idents_stable(store: &Store) -> Result<bool> {
     let version: i64 = store
         .conn
         .pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version < crate::storage::LIBRARY_SCHEMA || !crate::idents::has_idents(&store.conn)? {
+    if version < crate::storage::IDENTITIES_SCHEMA || !crate::idents::has_idents(&store.conn)? {
         return Ok(false);
     }
     let config = store.load_intranet_config()?;
@@ -581,7 +581,7 @@ impl<'a> Reader<'a> {
             "outcome": task.outcome,
             "proposal_id": task.proposal_id,
             "document_reference": document.as_ref().and_then(|k| k.reference.clone()),
-            "parent_uid": task.parent_task_id.map(&uid_of),
+            "parent_uid": task.parent_task_id.map(uid_of),
             "dependencies": task.dependencies.iter().map(|id| uid_of(*id)).collect::<Vec<_>>(),
             "version": self.store.item_version("task", task.id)?.version,
             "completed_at": task.completed_at,

@@ -96,6 +96,13 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_init<'local>(
         let key = env
             .convert_byte_array(&library_key)
             .context("Chave do acervo inválida.")?;
+        init_core(dir, member, key)
+    })
+}
+
+/// The body of `init`, on plain values (no JVM needed, so tests run it).
+fn init_core(dir: PathBuf, member: String, key: Vec<u8>) -> Result<Value> {
+    {
         let mut notice: Option<String> = None;
         let mut guard = STORE
             .lock()
@@ -119,7 +126,11 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_init<'local>(
             // the app, which shows it; the next opening tries again.
             notice = store.take_upgrade_notice();
             let mut cfg = store.load_intranet_config()?;
-            if cfg.mode != IntranetMode::SharedFolder || cfg.folder_writer.is_empty() {
+            // Open only to be looked at, nothing is saved: the first
+            // configuration waits for the update.
+            if store.consulta().is_none()
+                && (cfg.mode != IntranetMode::SharedFolder || cfg.folder_writer.is_empty())
+            {
                 cfg = IntranetConfig {
                     mode: IntranetMode::SharedFolder,
                     member_name: member.trim().to_owned(),
@@ -136,11 +147,20 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_init<'local>(
             let _ = store.prune_operations(OPERATION_DAYS);
             *guard = Some(store);
         }
-        Ok(match notice {
-            Some(text) => json!({ "aviso": text }),
-            None => json!({}),
+        // A library open only for consulting says so at EVERY `init`, not
+        // only at the first: the first may have been made by a process the
+        // alarm woke, which uses only `ok`, and the screen that opens next in
+        // the same process must not say "Pronto." over a library that
+        // refuses to write.
+        let consult = guard.as_ref().and_then(|store| store.consult_notice());
+        Ok(match (notice, consult) {
+            (notice, Some(again)) => {
+                json!({ "aviso": notice.unwrap_or(again), "consulta": true })
+            }
+            (Some(text), None) => json!({ "aviso": text }),
+            (None, None) => json!({}),
         })
-    })
+    }
 }
 
 /// One exchange with the local copy of the transport file at
@@ -174,6 +194,9 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
 /// partial file. When the copy changed, the answer carries `bytes`, the length
 /// of the file now at `path`, so the app can check what it will upload.
 fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result<Value> {
+    // Open only to be looked at: the transport file and the pending copies
+    // are not read, nothing is written, nothing is sent.
+    store.refuse_in_consult()?;
     // The phone never promotes the folder to the shared file of format 9,
     // and a stub asks the person to pick the new file (F2b).
     store.set_phone_role();
@@ -6434,11 +6457,11 @@ mod tests {
     }
 
     /// F2a: a phone library of schema 21 (Ponte de bolso 0.27), with a note
-    /// still queued, is moved to schema 22 by the core at opening (every row
+    /// still queued, is moved to schema 23 by the core at opening (every row
     /// gets its identity, the copy is kept beside it) and keeps exchanging
     /// the same format-8 file with a computer.
     #[test]
-    fn a_phone_library_of_schema_21_migrates_to_22_and_keeps_syncing() {
+    fn a_phone_library_of_schema_21_migrates_to_23_and_keeps_syncing() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Dir::new();
         let (mut computer, drive, id) = first_transport(&dir.0);
@@ -6461,13 +6484,13 @@ mod tests {
         let mut phone = Store::open(&path).unwrap();
         let (version, problems, idents) =
             ponteproj::idents::test_support::check_library(&path).unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(idents > 0);
         let copies: Vec<String> = std::fs::read_dir(dir.0.join("backups"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("antes-do-acervo-22-") && n.ends_with(".sqlite3"))
+            .filter(|n| n.starts_with("antes-do-acervo-23-") && n.ends_with(".sqlite3"))
             .collect();
         assert_eq!(copies.len(), 1, "{copies:?}");
 
@@ -6489,6 +6512,93 @@ mod tests {
         );
         let (_, problems, _) = ponteproj::idents::test_support::check_library(&path).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// N3a: a phone library of schema 22 whose update to 23 fails opens in
+    /// consult mode: the exchange refuses before it touches the transport
+    /// file or the pending copy, a write refuses with the phrase of the
+    /// notice, and nothing the person did is lost.
+    #[test]
+    fn n3a_phone_writes_refuse_in_consult() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        let (_computer, drive, id) = first_transport(&dir.0);
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        let work = dir.0.join("work.ponte");
+        std::fs::copy(&drive, &work).unwrap();
+        let work_s = work.display().to_string();
+        let pending = dir.0.join("pendente.ponte");
+        std::fs::write(&pending, b"copia pendente do celular").unwrap();
+        let pending_s = pending.display().to_string();
+        let path = dir.0.join("celular.sqlite3");
+        {
+            let mut phone = open(&dir.0, "celular.sqlite3", "Celular de teste");
+            sync_paths(&mut phone, &work_s, "", KEY).unwrap();
+            phone.save_note(id, "Nota feita antes").unwrap();
+        }
+        ponteproj::idents::test_support::downgrade_to_22(&path).unwrap();
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|_: &std::path::Path| {
+                anyhow::bail!("falha injetada (teste)")
+            }))
+        });
+        let mut phone = Store::open(&path).unwrap();
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| h.borrow_mut().take());
+        assert!(phone.consulta().is_some(), "o celular abre só para consulta");
+        let notice = phone.take_upgrade_notice().expect("o aplicativo é avisado");
+        assert!(notice.contains("só para consulta"), "{notice}");
+        let work_before = std::fs::read(&work).unwrap();
+        let error = sync_paths(&mut phone, &work_s, &pending_s, KEY).unwrap_err();
+        assert!(format!("{error:#}").contains("só para consulta"), "{error:#}");
+        assert_eq!(std::fs::read(&work).unwrap(), work_before);
+        assert_eq!(
+            std::fs::read(&pending).unwrap(),
+            b"copia pendente do celular",
+            "os pendentes ficam"
+        );
+        let error = phone.save_note(id, "Outra nota").unwrap_err();
+        assert!(format!("{error:#}").contains("só para consulta"), "{error:#}");
+        assert_eq!(
+            phone.load_document(id).unwrap().note,
+            "Nota feita antes",
+            "as telas de leitura funcionam"
+        );
+        drop(phone);
+        assert_eq!(
+            ponteproj::idents::test_support::user_version(&path).unwrap(),
+            22
+        );
+    }
+
+    /// N3a, review (finding 9): the app may open the library first in a
+    /// process the alarm woke, and consume the notice there. Every `init`
+    /// while the library is open only for consulting tells it again, with the
+    /// state, so the screen never says "Pronto." over a library that refuses
+    /// to write.
+    #[test]
+    fn n3ar_phone_init_tells_the_consult_state_every_time() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        drop(open(&dir.0, "acervo.sqlite3", "Celular de teste"));
+        ponteproj::idents::test_support::downgrade_to_22(&dir.0.join("acervo.sqlite3")).unwrap();
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|_: &std::path::Path| {
+                anyhow::bail!("falha injetada (teste)")
+            }))
+        });
+        let first = init_core(dir.0.clone(), "Celular de teste".into(), vec![0; 32]).unwrap();
+        ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| h.borrow_mut().take());
+        let second = init_core(dir.0.clone(), "Celular de teste".into(), vec![0; 32]).unwrap();
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for (which, answer) in [("primeiro", &first), ("segundo", &second)] {
+            assert_eq!(answer["consulta"], json!(true), "{which}: {answer}");
+            assert!(
+                answer["aviso"].as_str().unwrap_or("").contains("só para consulta"),
+                "{which}: {answer}"
+            );
+        }
     }
 
     // ---------------------------------------------------------- F2b --

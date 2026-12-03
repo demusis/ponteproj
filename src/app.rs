@@ -603,9 +603,7 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     let mut app = PonteApp::new(store, db_path);
     // The library opened as it was (its update could not be done now): the
     // person sees why; the next opening tries again.
-    if let Some(notice) = app.store.take_upgrade_notice() {
-        app.error(notice);
-    }
+    app.note_consult_state();
     app.library = backup::LibraryPlace::detect(&resolution, &data_dir);
     app.requests_dir = window.is_some().then_some(data_dir);
     // A recovery library being looked at gets no automatic copies.
@@ -620,43 +618,47 @@ pub fn run_opening(initial_document: Option<i64>, open_templates: bool) -> Resul
     if let Some(notice) = opening_notice {
         app.error(notice);
     }
-    // Personal templates of versions before 0.20 become work templates.
-    match app.store.migrate_personal_templates() {
-        Ok((0, problems)) if problems.is_empty() => {}
-        Ok((count, problems)) => {
-            if problems.is_empty() {
-                app.message(if count == 1 {
-                    "1 modelo pessoal de versões anteriores foi levado para a área Modelos.".to_owned()
+    // Nothing of what writes at the start runs while the library is open
+    // only for consulting.
+    if app.store.consulta().is_none() {
+        // Personal templates of versions before 0.20 become work templates.
+        match app.store.migrate_personal_templates() {
+            Ok((0, problems)) if problems.is_empty() => {}
+            Ok((count, problems)) => {
+                if problems.is_empty() {
+                    app.message(if count == 1 {
+                        "1 modelo pessoal de versões anteriores foi levado para a área Modelos.".to_owned()
+                    } else {
+                        format!("{count} modelos pessoais de versões anteriores foram levados para a área Modelos.")
+                    });
                 } else {
-                    format!("{count} modelos pessoais de versões anteriores foram levados para a área Modelos.")
-                });
-            } else {
-                app.error(format!(
-                    "{}; não foi possível converter os demais: {}",
-                    plural(
-                        count,
-                        "modelo antigo foi convertido",
-                        "modelos antigos foram convertidos"
-                    ),
-                    problems.join("; ")
-                ));
+                    app.error(format!(
+                        "{}; não foi possível converter os demais: {}",
+                        plural(
+                            count,
+                            "modelo antigo foi convertido",
+                            "modelos antigos foram convertidos"
+                        ),
+                        problems.join("; ")
+                    ));
+                }
             }
+            Err(error) => app.error(format!(
+                "Os modelos pessoais antigos não puderam ser convertidos: {error}"
+            )),
         }
-        Err(error) => app.error(format!(
-            "Os modelos pessoais antigos não puderam ser convertidos: {error}"
-        )),
-    }
-    // E-mails imported by 0.22–0.23 (numbered MANUAL-) get their own numbering.
-    match crate::storage::renumber_imported_emails(&mut app.store) {
-        Ok(0) => {}
-        Ok(count) => app.message(if count == 1 {
-            "1 e-mail importado antes desta versão passou a ter número próprio (EMAIL-ano/sequência).".to_owned()
-        } else {
-            format!("{count} e-mails importados antes desta versão passaram a ter número próprio (EMAIL-ano/sequência).")
-        }),
-        Err(error) => app.error(format!(
-            "Os e-mails importados não puderam receber número próprio: {error}"
-        )),
+        // E-mails imported by 0.22–0.23 (numbered MANUAL-) get their own numbering.
+        match crate::storage::renumber_imported_emails(&mut app.store) {
+            Ok(0) => {}
+            Ok(count) => app.message(if count == 1 {
+                "1 e-mail importado antes desta versão passou a ter número próprio (EMAIL-ano/sequência).".to_owned()
+            } else {
+                format!("{count} e-mails importados antes desta versão passaram a ter número próprio (EMAIL-ano/sequência).")
+            }),
+            Err(error) => app.error(format!(
+                "Os e-mails importados não puderam receber número próprio: {error}"
+            )),
+        }
     }
     app.load_ai_config();
     app.refresh();
@@ -1486,6 +1488,10 @@ struct PonteApp {
     exit_confirm: bool,
     allow_close: bool,
     notice: Option<Notice>,
+    /// What the band of a library open only for consulting says (set at the
+    /// opening and by "Tentar de novo"). The band, with its button, stays
+    /// while the library is in that mode: no notice replaces or closes it.
+    consult_text: Option<String>,
     backup_path: Option<PathBuf>,
     /// The automatic copy of the day (Ajustes ▸ Cópia de segurança).
     auto_copy: backup::AutoCopy,
@@ -1608,6 +1614,7 @@ impl PonteApp {
             exit_confirm: false,
             allow_close: false,
             notice: None,
+            consult_text: None,
             backup_path: None,
             auto_copy: Default::default(),
             library: Default::default(),
@@ -1732,13 +1739,94 @@ impl PonteApp {
         });
     }
 
+    /// Takes what the opening told into the band of the consult mode, and
+    /// leaves the exchange off while the library is in it: a window that says
+    /// "consulta" runs no synchronisation, lists no folder and cleans none,
+    /// as the window of a library that is only looked at.
+    fn note_consult_state(&mut self) {
+        if self.store.consulta().is_some() {
+            self.consult_text = self
+                .store
+                .take_upgrade_notice()
+                .or_else(|| self.store.consult_notice());
+            self.intranet.set_transport_off(true);
+        } else {
+            self.consult_text = None;
+            if let Some(notice) = self.store.take_upgrade_notice() {
+                self.error(notice);
+            }
+        }
+    }
+
     fn error(&mut self, text: impl Into<String>) {
+        let mut text = text.into();
+        // A write SQLite refused in a library open only for consulting is
+        // told in the words of the notice, not in SQLite's.
+        if self.store.consulta().is_some() && text.contains("readonly database") {
+            text = crate::storage::CONSULT_PHRASE.to_owned();
+        }
         self.notice = Some(Notice {
-            text: text.into(),
+            text,
             error: true,
             since: Instant::now(),
             action: None,
         });
+    }
+
+    /// "Tentar de novo": the update of the library again, in this window. What
+    /// comes of it (another failure, an error of the opening) is told in the
+    /// band of the consult mode, which stays; when the update works the band
+    /// goes and the exchange of the window starts again.
+    fn retry_library_update(&mut self) {
+        let db = self.db_path.clone();
+        match self.store.retry_update(&db) {
+            Ok(()) if self.store.consulta().is_some() => self.note_consult_state(),
+            Ok(()) => {
+                self.consult_text = None;
+                if !self.library.only_looking() {
+                    self.intranet.set_transport_off(false);
+                    self.intranet.initialize(&mut self.store, &db);
+                }
+                self.refresh();
+                self.message("O acervo foi atualizado e já pode ser alterado.");
+            }
+            Err(error) => {
+                let before = self.consult_text.take().unwrap_or_default();
+                self.consult_text = Some(format!(
+                    "Não foi possível abrir o acervo de novo: {error:#}. {before}"
+                ));
+            }
+        }
+    }
+
+    /// The band of the consult mode, under the one of the library: what
+    /// happened, and the button that tries the update again. It does not
+    /// close, and nothing else shown in the window takes its place.
+    fn consult_banner(&mut self, ui: &mut egui::Ui) {
+        if self.store.consulta().is_none() {
+            return;
+        }
+        let text = self.consult_text.clone().unwrap_or_default();
+        let palette = crate::theme::c();
+        let mut retry = false;
+        egui::Panel::top("acervo-so-consulta")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.warn_soft)
+                    .stroke(egui::Stroke::new(1.0, palette.warn))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Acervo aberto só para consulta")
+                        .font(crate::theme::font_strong(crate::theme::SIZE_BODY)),
+                );
+                ui.add(egui::Label::new(text).wrap());
+                retry = ui.add(crate::widgets::primary("Tentar de novo")).clicked();
+            });
+        if retry {
+            self.retry_library_update();
+        }
     }
 
     /// The button of a notice was pressed.
@@ -3957,6 +4045,9 @@ impl PonteApp {
         if self.worker.is_some()
             || self.pdf_reader.busy()
             || self.library.only_looking()
+            // Open only for consulting nothing is removed, and the refusal
+            // of each removal would be a notice of its own.
+            || self.store.consulta().is_some()
             || !self.last_trash_purge.is_none_or(|at| at.elapsed() > DAILY)
         {
             return;
@@ -4216,6 +4307,7 @@ impl eframe::App for PonteApp {
         }
         let palette = crate::theme::c();
         self.library_banner(ui);
+        self.consult_banner(ui);
         egui::Panel::left("rail")
             .exact_size(88.0)
             .resizable(false)
@@ -5316,5 +5408,94 @@ mod idle_tests {
         // A search waiting for its pause.
         assert_eq!(idle_wait(MS(0), false, false, None, Some(MS(100))), MS(160));
         assert_eq!(idle_wait(MS(0), false, false, None, Some(MS(400))), MS(10));
+    }
+}
+
+/// N3a, review (`revisao-n3a.md`, findings 4 and 5): the window of a library
+/// open only for consulting.
+#[cfg(test)]
+mod n3ar_app_tests {
+    use super::PonteApp;
+    use crate::idents::test_support;
+    use crate::intranet::{IntranetConfig, IntranetMode};
+    use crate::n3a_tests::{
+        clear_the_hooks, db_in, fail_the_migration, folder_config, library, raw_as, version, KEY,
+    };
+    use crate::storage::Store;
+
+    /// A window over a library whose update to 23 failed (consult mode),
+    /// configured for a shared folder, with one item in the Lixeira that
+    /// outlived its retention.
+    fn consulting_window(dir: &tempfile::TempDir) -> PonteApp {
+        let path = db_in(dir.path());
+        library(&path, 22);
+        {
+            let mut store = Store::open(&path).unwrap();
+            let drive = dir.path().join("Drive").join("ponte-sync.ponte");
+            std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
+            store
+                .save_intranet_config(&folder_config("Casa", vec![drive.display().to_string()]))
+                .unwrap();
+            store.set_trash_retention_days(1).unwrap();
+        }
+        raw_as(&path, 99)
+            .execute("UPDATE trash SET deleted_at='2020-01-01T00:00:00Z'", [])
+            .unwrap();
+        test_support::downgrade_to_22(&path).unwrap();
+        fail_the_migration();
+        let store = Store::open(&path).unwrap();
+        clear_the_hooks();
+        assert!(store.consulta().is_some());
+        PonteApp::new(store, path)
+    }
+
+    /// Finding 4. In consult mode the window runs no synchronisation, lists no
+    /// folder and cleans no folder: its panel is turned off as the one of a
+    /// library that is only looked at; a second connection (the sync worker)
+    /// would update the library and send the queue under a window that says
+    /// "consulta".
+    #[test]
+    fn n3ar_the_window_in_consult_mode_runs_no_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = consulting_window(&dir);
+        app.apply_transport();
+        assert!(app.intranet.transport_is_off(), "o painel está desligado");
+        app.intranet.request_full_sync();
+        let db = app.db_path.clone();
+        app.intranet.refresh_client(&mut app.store, &db);
+        assert!(!app.intranet.syncing(), "nenhuma sincronização começou");
+        assert_eq!(version(&db), 22, "nenhuma outra conexão atualizou o acervo");
+        let _ = (KEY, IntranetConfig::default(), IntranetMode::Local);
+    }
+
+    /// Finding 5. The band of the consult mode (text and button) is not a
+    /// notice that anything replaces: other messages, the sweep of the Lixeira
+    /// and a failed try leave it where it is.
+    #[test]
+    fn n3ar_the_consult_band_survives_other_notices_the_sweep_and_a_failed_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = consulting_window(&dir);
+        app.note_consult_state();
+        assert!(app.consult_text.is_some(), "a faixa tem o texto do aviso");
+        app.error("outra coisa");
+        app.message("e outra");
+        assert!(app.consult_text.is_some());
+        // The sweep of the Lixeira (an item past its retention) does not even
+        // try: its refusal would be a notice of its own.
+        app.notice = None;
+        app.sweep_trash();
+        assert!(app.notice.is_none(), "a varredura não tenta em consulta");
+        // A try that fails again keeps the band, with the new text.
+        fail_the_migration();
+        app.retry_library_update();
+        clear_the_hooks();
+        assert!(app.store.consulta().is_some());
+        let text = app.consult_text.clone().expect("a faixa continua");
+        assert!(text.contains("falha injetada"), "{text}");
+        // A try that works takes the band away and the window works again.
+        app.retry_library_update();
+        assert!(app.store.consulta().is_none());
+        assert!(app.consult_text.is_none());
+        assert_eq!(version(&app.db_path), 23);
     }
 }

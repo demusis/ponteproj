@@ -335,6 +335,11 @@ impl PonteApp {
             self.store.set_transport_off(true);
             self.intranet.set_transport_off(true);
         }
+        // Open only for consulting (its update failed): the window runs no
+        // exchange either, until "Tentar de novo" works.
+        if self.store.consulta().is_some() {
+            self.intranet.set_transport_off(true);
+        }
     }
 
     /// The band at the top of the window: a recovery library being looked

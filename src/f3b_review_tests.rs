@@ -45,14 +45,14 @@ fn as_updated(store: &Store) {
     assert_eq!(meta(store, "mapped"), 0);
 }
 
-/// The library at `path`, put back at schema 21 and opened as a Ponte of
-/// this build opens it when its update cannot be done (the free space
-/// cannot be measured): it stays at 21 for this opening.
+/// The library at `path`, put back at schema 21 and opened as it is
+/// (`Store::open_as_is`, which never updates it): it stays at 21. A library
+/// whose update cannot be done opens only for consulting since N3a, where
+/// nothing here would run; the code that must not fail on a library without
+/// identities is exercised through this opening.
 fn open_at_21(path: &Path) -> Store {
     test_support::downgrade_to_21(path).unwrap();
-    hooks::FREE_SPACE.with(|h| *h.borrow_mut() = Some(Ok(0)));
-    let store = Store::open(path).unwrap();
-    hooks::FREE_SPACE.with(|h| h.borrow_mut().take());
+    let store = Store::open_as_is(path).unwrap();
     assert_eq!(
         test_support::user_version(path).unwrap(),
         21,

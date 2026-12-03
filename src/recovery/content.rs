@@ -346,8 +346,9 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
     ),
     entry("renumber_notices", "dedup", ContentType::Digest(SHA256)),
     entry("renumber_notices", "payload", ContentType::Lenient),
-    // The receipts of the command line (tables made when first used). The
-    // command line is the desktop's: the phone's library never has them.
+    // The receipts of the command line. The command line is the desktop's:
+    // the phone's library has the tables (schema 23 makes them) but never a
+    // row, and the types of their contents are not in its build.
     #[cfg(feature = "desktop")]
     entry(
         "plan_import_log",

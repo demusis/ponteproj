@@ -43,9 +43,7 @@ pub(crate) fn ready(tx: &Connection) -> Result<bool> {
     if made {
         return Ok(true);
     }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS gone_documents(ident TEXT PRIMARY KEY, gone_at TEXT NOT NULL);",
-    )?;
+    tx.execute_batch(crate::storage::GONE_DOCUMENTS_SQL)?;
     for (column, kind) in [
         // An operation that queued nothing was applied where it was made.
         ("outcome", "TEXT NOT NULL DEFAULT 'accepted'"),
