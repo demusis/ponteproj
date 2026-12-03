@@ -8159,9 +8159,10 @@ impl Store {
                     card.unresolved |= entry.refs.is_none();
                     sent.push((entry.id, entry.uid.clone()));
                 }
-                // Another copy's change, in the numbers of a result that is
-                // not adopted.
-                None => card.unresolved = true,
+                // Another copy's change is not recorded here: it is in no
+                // queue and nothing marks it, so the exchange that promotes
+                // reads it again and judges it then.
+                None => continue,
             }
             if !carded.contains(&card.mutation_uid) {
                 insert_conflict(&tx, &card)?;

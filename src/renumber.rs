@@ -3346,6 +3346,43 @@ mod tests {
     }
 
     #[test]
+    fn f4a_p5_records_only_this_computers_cards() {
+        let (mut p, _) = guard_with_a_lost_note(true, 1);
+        create(&mut p.a, "Só de A", "Texto de A");
+        rewrite_outbox(&p.a, |e| {
+            e.mutation = crate::intranet::IntranetMutation::SaveNote {
+                document_id: 999_999,
+                note: "Nota própria".into(),
+                expected_version: Some(0),
+            };
+            e.refs = None;
+        });
+        let notes = |s: &Store| {
+            s.list_sync_conflicts()
+                .unwrap()
+                .into_iter()
+                .filter_map(|c| match c.mutation {
+                    crate::intranet::IntranetMutation::SaveNote { note, .. } => Some(note),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        promotion(true);
+        let first = try_sync(&mut p.a);
+        let after_first = notes(&p.a);
+        let second = try_sync(&mut p.a);
+        promotion(false);
+        let first = first.unwrap();
+        assert!(!first.promoted && first.conflicts == 1, "{first:?}");
+        // The guard's change is judged again by the exchange that promotes.
+        assert_eq!(after_first, ["Nota própria"]);
+        assert!(second.unwrap().promoted);
+        let mut all = notes(&p.a);
+        all.sort();
+        assert_eq!(all, ["Nota de A", "Nota própria"]);
+    }
+
+    #[test]
     fn f4a_a_newer_guard_is_merged_into_the_promotion() {
         let (mut p, _) = guard_with_a_lost_note(false, 1);
         promotion(true);
