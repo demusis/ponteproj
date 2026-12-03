@@ -101,6 +101,36 @@ impl Drop for Team {
     }
 }
 
+/// The first queued change of the client, as a Ponte 0.53 main computer left
+/// it when it fell between the effect and the receipt: applied, and kept only
+/// in the durable log.
+pub(crate) fn applied_by_an_older_host(t: &mut Team) {
+    let entry = t.client.list_offline_outbox().unwrap()[0].clone();
+    let logged = t
+        .host
+        .run_logged(|store| store.execute_replayed(&entry.actor, entry.mutation.clone(), None))
+        .unwrap();
+    logged.result.unwrap();
+    let made = logged.inserted.unwrap();
+    let carried = entry.idents.iter().map(|s| (s.kind.clone(), 0, &s.ident));
+    let rows = made
+        .iter()
+        .map(|((kind, row), ident)| (kind.clone(), *row, ident));
+    t.host
+        .conn
+        .execute_batch(crate::storage::CARRY_LOG_SQL)
+        .unwrap();
+    for (kind, row, ident) in carried.chain(rows) {
+        t.host
+            .conn
+            .execute(
+                "INSERT INTO carry_log(uid,kind,row_id,ident) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![entry.uid, kind, row, ident],
+            )
+            .unwrap();
+    }
+}
+
 pub(crate) fn capture(number: &str, text: &str) -> crate::model::Capture {
     let mut c = crate::model::sample_capture();
     c.document_number = number.into();
@@ -428,11 +458,10 @@ fn f3_0a2_legacy_queue_entry_is_marked_legacy_in_the_journal() {
 
 // ------------------------------------------- adendo §5 (R2-05) --
 
-/// R2-05 / frozen rules 9 and 10. C creates X offline, then a note on X.
-/// The main computer's effect commits and it falls before the rekey (a
-/// crash: the connection drops with no answer), then it opens again. The
-/// retry completes the rekey from the durable log, never executes again,
-/// and the note resolves to X by C's identity (bound to X's, F3.0b).
+/// R2-05 / F5b. C creates X offline, then a note on X. The main computer
+/// falls before the rekey (a crash: the connection drops with no answer):
+/// the effect and the receipt are one transaction, so nothing is there. The
+/// retry applies it once, with C's identity, and the note lands on X.
 ///
 /// Red on `ea82162`: the drain sends `idents: Vec::new()`
 /// (`intranet.rs` ~4480), so X gets an identity of the main computer's
@@ -454,19 +483,15 @@ fn f3_0a2_host_crash_after_effect_before_rekey() {
     let first = t.client.sync_from_host(false);
     let fired = !hooks::CRASH_BEFORE_REKEY.disarm(&t.db);
     assert!(fired, "the main computer fell at the rekey");
-    // Before it opens again: X is there with the identity it got at the
-    // insert, and its log is pending.
-    let fallen: Vec<i64> = t
-        .host
-        .list_documents("")
-        .unwrap()
-        .into_iter()
-        .filter(|d| d.document_number == number)
-        .map(|d| d.id)
-        .collect();
-    assert_eq!(fallen.len(), 1, "the effect committed");
-    assert_ne!(ident(&t.host, "document", fallen[0]), mine);
-    assert!(count(&t.host, "SELECT count(*) FROM carry_log WHERE row_id>0") > 0);
+    // Before it opens again: nothing of X is there.
+    assert!(
+        !t.host
+            .list_documents("")
+            .unwrap()
+            .iter()
+            .any(|d| d.document_number == number),
+        "nothing committed"
+    );
     t.online();
     t.client.sync_from_host(false).unwrap();
     let on_host: Vec<i64> = t
@@ -478,15 +503,7 @@ fn f3_0a2_host_crash_after_effect_before_rekey() {
         .map(|d| d.id)
         .collect();
     assert_eq!(on_host.len(), 1, "X is unique");
-    // F3.0b: C is bound to the identity the insert gave X, never put in
-    // its place (a Sync in between may have published it).
-    let there = ident(&t.host, "document", on_host[0]);
-    assert_ne!(there, mine);
-    assert_eq!(
-        crate::idents::alias_of(&t.host.conn, "document", &mine).unwrap(),
-        Some(there),
-        "C bound to X's identity"
-    );
+    assert_eq!(ident(&t.host, "document", on_host[0]), mine);
     assert_eq!(t.host.load_document(on_host[0]).unwrap().note, "Nota em X");
     assert_eq!(t.cards(), 0, "{:?}", t.client.list_sync_conflicts());
     assert!(first.is_err(), "the main computer fell before the rekey");
@@ -694,11 +711,10 @@ fn f3_0a2r_empty_nine_base_still_resolves_the_proofs() {
     );
 }
 
-/// Finding 2 (BLOCKER) / frozen rule 10. The main computer commits the
-/// effect of a carried creation and its log, then its rekey fails with an
-/// error (it still answers). That is not a refusal: the client keeps the
-/// entry (attempted), asks its receipt next time and the creation gets its
-/// identity from the log; the note on it lands, no card.
+/// Finding 2 (BLOCKER) / F5b. The rekey of a carried creation fails with an
+/// error (the main computer still answers): nothing of it is kept. That is
+/// not a refusal: the client keeps the entry (attempted), asks its receipt
+/// next time and sends it again; the note on it lands, no card.
 ///
 /// Red on `3d26e5f`: the error after the effect is answered 400, so the
 /// client cards the creation and drops it; the note becomes a card too.
@@ -725,8 +741,12 @@ fn f3_0a2r_failure_after_the_effect_is_not_a_refusal() {
     assert_eq!(queue.len(), 2, "{queue:?}");
     assert!(queue[0].attempted);
     assert!(
-        count(&t.host, "SELECT count(*) FROM carry_log WHERE row_id>0") > 0,
-        "the log is pending"
+        !t.host
+            .list_documents("")
+            .unwrap()
+            .iter()
+            .any(|d| d.document_number == number),
+        "nothing committed"
     );
     t.client.sync_from_host(false).unwrap();
     let on_host: Vec<i64> = t
@@ -738,12 +758,7 @@ fn f3_0a2r_failure_after_the_effect_is_not_a_refusal() {
         .map(|d| d.id)
         .collect();
     assert_eq!(on_host.len(), 1, "X is unique");
-    // F3.0b: C bound to the identity X kept there, never in its place.
-    let there = ident(&t.host, "document", on_host[0]);
-    assert_eq!(
-        crate::idents::alias_of(&t.host.conn, "document", &mine).unwrap(),
-        Some(there)
-    );
+    assert_eq!(ident(&t.host, "document", on_host[0]), mine);
     assert_eq!(note_of(&t.host, on_host[0]), "Nota em X");
     assert_eq!(t.cards(), 0, "{:?}", t.client.list_sync_conflicts());
     assert_eq!(count(&t.host, "SELECT count(*) FROM carry_log"), 0);
@@ -1256,13 +1271,7 @@ fn f3_0b_completion_after_a_fall_keeps_the_published_identity() {
         .document_id;
     t.client.save_note(x, "Nota em X").unwrap();
     let c = ident(&t.client, "document", x);
-    t.online();
-    hooks::CRASH_BEFORE_REKEY.arm(&t.db);
-    assert!(t.client.sync_from_host(false).is_err());
-    assert!(
-        !hooks::CRASH_BEFORE_REKEY.disarm(&t.db),
-        "fell at the rekey"
-    );
+    applied_by_an_older_host(&mut t);
     t.online();
     let mut b = t.join("SERVIDOR-B");
     let on_host = t

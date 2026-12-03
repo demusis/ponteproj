@@ -1858,6 +1858,9 @@ pub mod hooks {
         pub static FAIL_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The next rekey fails once.
         pub static FAIL_REKEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Counts down the files of the e-mail being imported: attaching
+        /// the one that takes it from 1 fails.
+        pub static FAIL_MAIL_FILE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The date in the name of the copy made before the 21→22 step.
         pub static MIGRATION_STAMP: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Runs once when the copy before the 21→22 step is written and
@@ -1965,6 +1968,31 @@ pub mod hooks {
     pub(crate) fn fail_rekey_at(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         if FAIL_REKEY_AT.take(conn.path().map(std::path::Path::new)) {
             anyhow::bail!("falha injetada na troca de identidades do principal (teste)");
+        }
+        Ok(())
+    }
+
+    /// The library file of a main computer whose next change fails after
+    /// its effect and its receipt, before their commit.
+    pub static FAIL_BEFORE_COMMIT: Armed = Armed::new();
+
+    /// The library file of a main computer whose next change fails after
+    /// the commit, before the answer is formed.
+    pub static FAIL_AFTER_COMMIT: Armed = Armed::new();
+
+    pub(crate) fn fail_host(armed: &Armed, conn: &rusqlite::Connection) -> anyhow::Result<()> {
+        if armed.take(conn.path().map(std::path::Path::new)) {
+            anyhow::bail!("queda injetada no principal (teste)");
+        }
+        Ok(())
+    }
+
+    /// See [`FAIL_MAIL_FILE`].
+    pub(crate) fn fail_mail_file() -> anyhow::Result<()> {
+        let left = FAIL_MAIL_FILE.with(|h| h.get());
+        if left > 0 {
+            FAIL_MAIL_FILE.with(|h| h.set(left - 1));
+            anyhow::ensure!(left > 1, "falha injetada no anexo do e-mail (teste)");
         }
         Ok(())
     }

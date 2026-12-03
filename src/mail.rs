@@ -1811,6 +1811,11 @@ impl Store {
                 continue;
             }
             let description = file_description(attachment);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Err(error) = crate::idents::hooks::fail_mail_file() {
+                skipped.push(format!("{}: {error}", attachment.name));
+                continue;
+            }
             match self.add_attachment(
                 Owner::Document(receipt.document_id),
                 &sanitize_name(&attachment.name),
@@ -1867,6 +1872,11 @@ pub fn example_text(bytes: &[u8]) -> Result<String> {
 #[cfg(test)]
 #[path = "f5a_tests.rs"]
 mod f5a_tests;
+
+/// F5b of the 0.54 plan: the receipt in the same commit (tests only).
+#[cfg(test)]
+#[path = "f5b_tests.rs"]
+mod f5b_tests;
 
 #[cfg(test)]
 mod tests {

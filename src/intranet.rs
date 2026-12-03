@@ -14680,6 +14680,9 @@ fn process_rpc_at(
                     return Err(error);
                 }
             };
+            #[cfg(any(test, feature = "test-support"))]
+            crate::idents::hooks::fail_host(&crate::idents::hooks::FAIL_AFTER_COMMIT, &store.conn)
+                .map_err(not_a_refusal)?;
             // From here on the change is applied: a failure is not a refusal.
             carry_closed.map_err(not_a_refusal)?;
             logged.closed.map_err(not_a_refusal)?;
@@ -14735,6 +14738,8 @@ fn process_rpc_at(
                     )?;
                     crate::idents::end_carry(&tx, &mutation_uid)?;
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                crate::idents::hooks::fail_host(&crate::idents::hooks::FAIL_BEFORE_COMMIT, &tx)?;
                 tx.commit()?;
                 Ok((given, proof))
             };

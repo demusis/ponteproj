@@ -15,7 +15,7 @@ const QUESTION: &str = "mesmo identificador de e-mail (Message-ID) e o mesmo tex
 
 /// A message with the Message-ID [`MID`]: a plain and an HTML rendering of
 /// one text, and files.
-fn eml(text: &str, html: &str, files: &[(&str, &str)]) -> Vec<u8> {
+pub(super) fn eml(text: &str, html: &str, files: &[(&str, &str)]) -> Vec<u8> {
     let mut out = format!(
         "From: servidor.a@exemplo.org\r\nTo: servidor.b@exemplo.org\r\nSubject: Pedido de ORG-X\r\nDate: Tue, 3 Nov 2026 14:05:00 -0300\r\nMessage-ID: <{MID}>\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n--a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>{html}</p>\r\n--a--\r\n"
     );
@@ -42,7 +42,7 @@ fn m2() -> Vec<u8> {
 /// What a Ponte 0.53 sent to the library for a message: the request from the
 /// Message-ID (or, for a second content, from the content), no digest of the
 /// MIME; before 0.22 not even the digest of the text.
-fn legacy_capture(bytes: &[u8], content_key: bool, with_digest: bool) -> Capture {
+pub(super) fn legacy_capture(bytes: &[u8], content_key: bool, with_digest: bool) -> Capture {
     let parsed = parse(bytes).unwrap();
     let (text, _) = record_text(&parsed);
     let digest = content_digest(&text, &parsed.attachments);
@@ -80,14 +80,14 @@ fn legacy_import(store: &mut Store, bytes: &[u8], content_key: bool, with_digest
     id
 }
 
-fn local() -> (tempfile::TempDir, Store) {
+pub(super) fn local() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("acervo.sqlite3")).unwrap();
     (dir, store)
 }
 
 /// The e-mail records, by number.
-fn mails(store: &Store) -> Vec<(i64, String)> {
+pub(super) fn mails(store: &Store) -> Vec<(i64, String)> {
     let mut out: Vec<(i64, String)> = store
         .list_documents("")
         .unwrap()
@@ -98,7 +98,7 @@ fn mails(store: &Store) -> Vec<(i64, String)> {
     out.sort();
     out
 }
-fn files(store: &Store, id: i64) -> Vec<String> {
+pub(super) fn files(store: &Store, id: i64) -> Vec<String> {
     let mut out: Vec<String> = store
         .list_attachments(Owner::Document(id))
         .unwrap()
@@ -108,13 +108,13 @@ fn files(store: &Store, id: i64) -> Vec<String> {
     out.sort();
     out
 }
-fn cards(store: &Store) -> Vec<SyncConflict> {
+pub(super) fn cards(store: &Store) -> Vec<SyncConflict> {
     store.list_sync_conflicts().unwrap()
 }
-fn reasons(store: &Store) -> Vec<String> {
+pub(super) fn reasons(store: &Store) -> Vec<String> {
     cards(store).into_iter().map(|c| c.reason).collect()
 }
-fn question(store: &Store) -> SyncConflict {
+pub(super) fn question(store: &Store) -> SyncConflict {
     let all = cards(store);
     assert_eq!(all.len(), 1, "{:?}", reasons(store));
     assert!(all[0].reason.contains(QUESTION), "{}", all[0].reason);
