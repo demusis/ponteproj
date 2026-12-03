@@ -1002,6 +1002,8 @@ pub(crate) const SAME_MAIL_QUESTION: &str =
     "mesmo identificador de e-mail (Message-ID) e o mesmo texto";
 /// How the description of a file that came with a message starts.
 pub(crate) const MAIL_FILE: &str = "Anexo do e-mail (";
+/// How a card says some files of the message are only in the original.
+const NOT_KEPT: &str = "Não puderam ser guardados no aviso";
 const CANDIDATE_CHANGED: &str =
     "O registro desta pergunta mudou desde que ela foi feita. Crie outro registro, ou descarte o aviso e importe o e-mail de novo.";
 const CANDIDATE_GONE: &str = "O registro desta pergunta não pode ser reconhecido no acervo (foi excluído, ou ainda não chegou aqui). Sincronize e tente de novo, ou escolha criar outro registro.";
@@ -1487,7 +1489,10 @@ impl Store {
             let data = STANDARD.decode(file.data_base64.trim())?;
             contents.push(format!("{:x}", Sha256::digest(data)));
         }
+        // The card of a message whose files it could not all keep.
+        let partial = card.reason.contains(NOT_KEPT);
         let apply = |store: &mut Store| -> Result<()> {
+            let mut request = normalized(&capture.request_id);
             let record = if resolution == ConflictResolution::Merge {
                 match find_record(&store.conn, &capture)? {
                     Found::Same { document, .. } => document,
@@ -1511,6 +1516,7 @@ impl Store {
                     hasher.update(card.mutation_uid.as_bytes());
                     apart.request_id = uuid_from_digest(hasher);
                 }
+                request = normalized(&apart.request_id);
                 store.import_capture(&apart)?.document_id
             };
             // Each file the record never had, the Lixeira included. Those it
@@ -1533,6 +1539,10 @@ impl Store {
                 }
             }
             if left.is_empty() {
+                // The record has every file of the message now (F5b).
+                if !partial {
+                    crate::storage::write_mail_receipt(&store.conn, &request, contents.clone())?;
+                }
                 return crate::intranet::retire_conflict(&store.conn, card.id);
             }
             let names: Vec<_> = left.iter().map(|f| f.name.as_str()).collect();
@@ -1579,7 +1589,7 @@ impl Store {
         if !refused.is_empty() {
             let names: Vec<_> = refused.iter().map(|(name, _)| name.as_str()).collect();
             reason = format!(
-                "{reason} Não puderam ser guardados no aviso (tipo ou tamanho não aceito) e continuam só no e-mail original: {}.",
+                "{reason} {NOT_KEPT} (tipo ou tamanho não aceito) e continuam só no e-mail original: {}.",
                 names.join(", ")
             );
         }
@@ -1758,9 +1768,22 @@ impl Store {
                 return Err(self.keep_mail_question(&capture, &candidate.reason, &parsed)?);
             }
         }
-        let receipt = match self.import_capture(&capture) {
-            Ok(receipt) => receipt,
-            // One only the main computer can ask.
+        // The record, its files, the receipt of the import and, in the shared
+        // folder, their queue entries are ONE transaction (F5b). Connected to
+        // a main computer each of them is a request to it: importing again
+        // completes what one cut short left out.
+        let atomic = self
+            .client_config()?
+            .is_none_or(|cfg| cfg.mode == IntranetMode::SharedFolder);
+        let stored = if atomic {
+            self.in_one_transaction(|store| store.store_mail(&capture, &parsed, true))
+        } else {
+            self.store_mail(&capture, &parsed, false)
+        };
+        let stored = match stored {
+            Ok(stored) => stored,
+            // A question only the record there (here, or on the main
+            // computer) can raise: nothing was written.
             Err(error) if error.to_string().contains(SAME_MAIL_QUESTION) => {
                 return Err(self.keep_mail_question(&capture, &error.to_string(), &parsed)?);
             }
@@ -1770,72 +1793,131 @@ impl Store {
         if let Some(note) = clipped {
             notes.push(note);
         }
+        if stored.separate_record {
+            notes.push(
+                "Já havia no acervo outro e-mail com o mesmo identificador (Message-ID) e conteúdo diferente; este foi guardado como registro separado. Confira a origem.".to_owned(),
+            );
+        }
+        if !stored.proved {
+            notes.push(
+                "O registro já existente não pôde ser conferido neste computador; os anexos não foram acrescentados.".to_owned(),
+            );
+        }
+        Ok(MailImport {
+            already_imported: stored.receipt.effective_outcome() != ImportOutcome::Imported,
+            receipt: stored.receipt,
+            subject: fields.title,
+            separate_record: stored.separate_record,
+            attachments_added: stored.added,
+            attachments_skipped: stored.skipped,
+            notes,
+        })
+    }
+
+    /// Writes the record of a message and each of its files the record lacks.
+    /// With `atomic` (inside one transaction) only a file the library never
+    /// takes is left out; any other failure undoes the whole message.
+    fn store_mail(
+        &mut self,
+        capture: &Capture,
+        parsed: &ParsedMail,
+        atomic: bool,
+    ) -> Result<StoredMail> {
+        let receipt = self.import_capture(capture)?;
+        let request = normalized(&capture.request_id);
         // Another record holds the Message-ID: this message is one of its
         // own.
         let separate_record = !parsed.message_id.is_empty()
             && keyed_record(&self.conn, &request_id_for_message_id(&parsed.message_id))?
                 .is_some_and(|(holder, ..)| holder != receipt.document_id);
-        if separate_record {
-            notes.push(
-                "Já havia no acervo outro e-mail com o mesmo identificador (Message-ID) e conteúdo diferente; este foi guardado como registro separado. Confira a origem.".to_owned(),
-            );
-        }
         // Only a record this import made, or one proved to be this message,
         // may take its files.
-        let may_attach = receipt.effective_outcome() == ImportOutcome::Imported
-            || keyed_record(&self.conn, &normalized(&capture.request_id))?
+        let proved = receipt.effective_outcome() == ImportOutcome::Imported
+            || keyed_record(&self.conn, &request)?
                 .is_some_and(|(holder, ..)| holder == receipt.document_id);
-        if !may_attach {
-            notes.push(
-                "O registro já existente não pôde ser conferido neste computador; os anexos não foram acrescentados.".to_owned(),
-            );
-        }
-        let already_imported = receipt.effective_outcome() != ImportOutcome::Imported;
+        let owner = Owner::Document(receipt.document_id);
         // Files already there (by content) are skipped quietly, so a second
         // import completes what a first one could not attach.
         // Every file the record ever had counts, those in the Lixeira too: a
         // re-import completes what was never stored, never brings back
         // what the person threw away.
-        let present = crate::attachments::hashes_including_trash(
-            &self.conn,
-            Owner::Document(receipt.document_id),
-        )
-        .unwrap_or_default();
+        let mut present =
+            crate::attachments::hashes_including_trash(&self.conn, owner).unwrap_or_default();
         let mut added = 0usize;
         let mut skipped = Vec::new();
-        for attachment in parsed.attachments.iter().filter(|_| may_attach) {
-            if file_digests(&attachment.data)
-                .iter()
-                .any(|d| present.contains(d))
-            {
+        for attachment in parsed.attachments.iter().filter(|_| proved) {
+            let digests = file_digests(&attachment.data);
+            if digests.iter().any(|d| present.contains(d)) {
                 continue;
             }
+            let name = sanitize_name(&attachment.name);
             let description = file_description(attachment);
-            #[cfg(any(test, feature = "test-support"))]
-            if let Err(error) = crate::idents::hooks::fail_mail_file() {
+            if let Err(error) = crate::attachments::validate_file(&name, &attachment.data) {
                 skipped.push(format!("{}: {error}", attachment.name));
                 continue;
             }
-            match self.add_attachment(
-                Owner::Document(receipt.document_id),
-                &sanitize_name(&attachment.name),
-                &description,
-                &attachment.data,
-            ) {
-                Ok(_) => added += 1,
-                Err(error) => skipped.push(format!("{}: {error}", attachment.name)),
+            let stored = self.add_mail_file(owner, &name, &description, &attachment.data);
+            match stored {
+                Ok(_) => {
+                    added += 1;
+                    present.extend(digests.into_iter().take(1));
+                }
+                Err(error)
+                    if !atomic
+                        || crate::attachments::is_owner_full(&error)
+                        || crate::attachments::is_same_content(&error) =>
+                {
+                    skipped.push(format!("{}: {error}", attachment.name))
+                }
+                Err(error) => {
+                    return Err(error.context(format!(
+                        "O anexo “{}” não pôde ser guardado; nada deste e-mail foi gravado",
+                        attachment.name
+                    )))
+                }
             }
         }
-        Ok(MailImport {
+        // Never a receipt of a record that lacks a file of the message.
+        if proved && skipped.is_empty() {
+            let files = parsed
+                .attachments
+                .iter()
+                .map(|a| format!("{:x}", Sha256::digest(&a.data)));
+            let written = crate::storage::write_mail_receipt(&self.conn, &request, files);
+            if atomic {
+                written?;
+            }
+        }
+        Ok(StoredMail {
             receipt,
-            subject: fields.title,
-            already_imported,
             separate_record,
-            attachments_added: added,
-            attachments_skipped: skipped,
-            notes,
+            proved,
+            added,
+            skipped,
         })
     }
+
+    fn add_mail_file(
+        &mut self,
+        owner: Owner,
+        name: &str,
+        description: &str,
+        data: &[u8],
+    ) -> Result<i64> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::idents::hooks::fail_mail_file()?;
+        self.add_attachment(owner, name, description, data)
+    }
+}
+
+/// What [`Store::store_mail`] left in the library.
+struct StoredMail {
+    receipt: ImportReceipt,
+    separate_record: bool,
+    /// The record is proved to be this message.
+    proved: bool,
+    added: usize,
+    skipped: Vec<String>,
 }
 
 fn sanitize_name(name: &str) -> String {

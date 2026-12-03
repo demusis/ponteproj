@@ -2042,7 +2042,6 @@ impl Store {
                 false,
             )?;
             close_import_log(&tx, extras)?;
-            crate::idents::note_duplicate(&tx)?;
             tx.commit()?;
             return Ok((receipt, added));
         }
@@ -2113,7 +2112,6 @@ impl Store {
                     false,
                 )?;
                 close_import_log(&tx, extras)?;
-                crate::idents::note_duplicate(&tx)?;
                 tx.commit()?;
                 return Ok((receipt, added));
             }
@@ -2212,9 +2210,6 @@ impl Store {
             new_document,
         )?;
         close_import_log(&tx, extras)?;
-        if duplicate {
-            crate::idents::note_duplicate(&tx)?;
-        }
         tx.commit()
             .context("Não foi possível concluir a importação; tente de novo.")?;
         // The capture is already committed; a failure here must not undo the
@@ -3488,9 +3483,27 @@ pub(crate) fn write_import_receipt(
     request_key: &str,
     hashes: impl IntoIterator<Item = String>,
 ) -> Result<()> {
+    put_done_receipt(conn, request_key, &manifest_of(hashes))
+}
+
+/// The receipt of an e-mail, whose manifest says its version and lists the
+/// files of the MESSAGE, never those the record happens to have. It holds no
+/// file back: a message proved to be the record's completes each one the
+/// record lacks (F5b).
+pub(crate) fn write_mail_receipt(
+    conn: &rusqlite::Connection,
+    request_key: &str,
+    files: impl IntoIterator<Item = String>,
+) -> Result<()> {
+    let manifest =
+        serde_json::json!({"v": 2, "anexos": files.into_iter().collect::<BTreeSet<_>>()});
+    put_done_receipt(conn, request_key, &manifest.to_string())
+}
+
+fn put_done_receipt(conn: &rusqlite::Connection, request_key: &str, manifest: &str) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO import_receipts(request_id,manifest,completed_at,state) VALUES(?1,?2,?3,'done')",
-        params![request_key, manifest_of(hashes), now()],
+        params![request_key, manifest, now()],
     )?;
     Ok(())
 }

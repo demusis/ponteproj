@@ -1028,79 +1028,13 @@ pub(crate) fn stop_log(conn: &Connection) -> Result<()> {
     })
 }
 
-/// The TEMP trigger that writes, inside the very transaction of a change
-/// the main computer carries, every row it inserts into the durable log
-/// `carry_log` (adendo §5), under the change's uid.
-const CARRY_TRIGGER: &str = "ponte_carry_item_ident";
-
-/// Opens the durable log of the change `uid` that carries `carried`: the
-/// identities it carries are written first (row 0), then every row its
-/// effect inserts is written by the effect's own transaction. A crash
-/// after the effect and before the rekey leaves both, and the next arrival
-/// of the uid completes the rekey from them ([`complete_carry`]).
-pub(crate) fn open_carry(conn: &Connection, uid: &str, carried: &[SlotIdent]) -> Result<()> {
-    // A validated uuid (hex digits and dashes): safe as a literal.
-    anyhow::ensure!(
-        !uid.is_empty() && uid.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
-        "Identificação da alteração inválida."
-    );
-    ensure_carry_log(conn)?;
-    for slot in carried {
-        conn.execute(
-            "INSERT OR IGNORE INTO carry_log(uid,kind,row_id,ident) VALUES(?1,?2,0,?3)",
-            params![uid, slot.kind, slot.ident],
-        )?;
-    }
-    conn.execute_batch(&format!(
-        "CREATE TEMP TRIGGER IF NOT EXISTS {CARRY_TRIGGER} AFTER INSERT ON main.item_ident          BEGIN INSERT OR IGNORE INTO main.carry_log(uid,kind,row_id,ident) VALUES('{uid}',NEW.kind,NEW.row_id,NEW.ident); END;
-         CREATE TEMP TABLE IF NOT EXISTS {CARRY_OPEN}(uid TEXT NOT NULL);
-         DELETE FROM temp.{CARRY_OPEN};
-         INSERT INTO temp.{CARRY_OPEN}(uid) VALUES('{uid}');"
-    ))?;
-    Ok(())
-}
-
-/// The change whose durable log is open on this connection (one row).
-const CARRY_OPEN: &str = "ponte_carry_open";
-
-/// The kind of the mark a duplicate import leaves in the durable log.
+/// The kind of the mark a duplicate import left in the durable log.
+///
+/// The log (`carry_log`) was written by a Ponte up to 0.53, whose main
+/// computer committed the effect of a change before its rekey and receipt;
+/// since F5b they are one transaction, and the log is only read, to
+/// complete what such a Ponte left pending (frozen rule 10).
 const DUPLICATE_MARK: &str = "duplicate";
-
-/// Called by an import inside its own transaction when it lands on a version
-/// already there (a duplicate): with a durable log open, the log keeps that
-/// decision with the effect, so a completion after a fall gives no identity
-/// to what the duplicate inserted (frozen rule 9; review F3.0a2, finding 4).
-pub(crate) fn note_duplicate(conn: &Connection) -> Result<()> {
-    let open: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM temp.sqlite_master WHERE name=?1)",
-        [CARRY_OPEN],
-        |r| r.get(0),
-    )?;
-    if open {
-        conn.execute(
-            &format!(
-                "INSERT OR IGNORE INTO main.carry_log(uid,kind,row_id,ident) SELECT uid,?1,-1,'' FROM temp.{CARRY_OPEN}"
-            ),
-            [DUPLICATE_MARK],
-        )?;
-    }
-    Ok(())
-}
-
-/// The durable log lives on the main computer only: made there when a
-/// change first needs it.
-fn ensure_carry_log(conn: &Connection) -> Result<()> {
-    conn.execute_batch(crate::storage::CARRY_LOG_SQL)?;
-    Ok(())
-}
-
-/// Closes the durable log of this connection (the rows stay).
-pub(crate) fn close_carry(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS temp.{CARRY_TRIGGER}; DROP TABLE IF EXISTS temp.{CARRY_OPEN};"
-    ))?;
-    Ok(())
-}
 
 /// Whether the durable log was ever made in this library (never in one
 /// left at schema 21: a change that carries identities is not served
@@ -1951,7 +1885,7 @@ pub mod hooks {
 
     /// The library file of a main computer that falls (its connection
     /// thread panics, as a crash would: no answer) at its next rekey of a
-    /// carried change, after the change's own effect was committed.
+    /// carried change, after the change's own effect was written.
     pub static CRASH_BEFORE_REKEY: Armed = Armed::new();
 
     pub(crate) fn crash_before_rekey(conn: &rusqlite::Connection) {
@@ -1962,7 +1896,7 @@ pub mod hooks {
 
     /// The library file of a main computer whose next rekey of a carried
     /// change fails with an error (it still answers), after the change's
-    /// own effect was committed.
+    /// own effect was written.
     pub static FAIL_REKEY_AT: Armed = Armed::new();
 
     pub(crate) fn fail_rekey_at(conn: &rusqlite::Connection) -> anyhow::Result<()> {

@@ -351,6 +351,46 @@ fn f5b_refused_file_does_not_block_the_message() {
     assert!(receipts(&store).is_empty(), "{:?}", receipts(&store));
 }
 
+/// A proved message on a record with no room: what does not fit is said, the
+/// rest of the import stands and no receipt calls the record complete.
+#[test]
+fn f5b_full_record_says_what_did_not_fit() {
+    let (_dir, mut store) = local();
+    let id = store
+        .import_eml_bytes(&three())
+        .unwrap()
+        .receipt
+        .document_id;
+    let gone = store
+        .list_attachments(Owner::Document(id))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == "b.pdf")
+        .unwrap();
+    store
+        .conn
+        .execute("DELETE FROM attachments WHERE id=?1", [gone.id])
+        .unwrap();
+    for n in 2..crate::attachments::MAX_PER_OWNER {
+        store
+            .add_attachment(
+                Owner::Document(id),
+                &format!("x{n}.txt"),
+                "",
+                format!("arquivo {n}").as_bytes(),
+            )
+            .unwrap();
+    }
+    store
+        .conn
+        .execute("DELETE FROM import_receipts", [])
+        .unwrap();
+    let again = store.import_eml_bytes(&three()).unwrap();
+    assert_eq!(again.attachments_added, 0);
+    assert_eq!(again.attachments_skipped.len(), 1);
+    assert!(receipts(&store).is_empty(), "{:?}", receipts(&store));
+}
+
 /// In the folder each file is its own entry: one refused at the replay
 /// becomes a card with its bytes, and the record and the others go in.
 #[test]

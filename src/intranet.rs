@@ -14599,158 +14599,182 @@ fn process_rpc_at(
             #[cfg(any(test, feature = "test-support"))]
             crate::idents::hooks::before_mutate(store);
             let receipted = valid_mutation_uid(&mutation_uid);
-            // Already applied (its answer was lost on the way back): the same
-            // answer, and nothing is applied again, whatever happened to the
-            // item since.
-            if receipted {
-                if let Some(known) = known_mutation(store, &mutation_uid, &idents, v2, &epoch)
-                    .map_err(not_a_refusal)?
-                {
-                    return Ok(known);
+            let prepared = prepared_before_lock(store, &mutation, refs.as_ref(), &epoch);
+            // Whether a failure is the library refusing the change itself;
+            // any other leaves it with its sender, to be sent again.
+            let mut refused = false;
+            let mut frame_moved = String::new();
+            // The receipt asked, the proofs checked, the effect, the
+            // identities and the receipt are ONE transaction (RF6): a fall
+            // anywhere in it leaves nothing, and the answer is formed only
+            // after its commit.
+            let received = store.in_one_transaction(|store| {
+                // Already applied (its answer was lost on the way back): the
+                // same answer, and nothing is applied again, whatever
+                // happened to the item since.
+                if receipted {
+                    if let Some(known) = known_mutation(store, &mutation_uid, &idents)? {
+                        return Ok(Received::Known(known));
+                    }
                 }
-            }
-            // The proofs of a change of level 2 are checked, and each site
-            // resolved here, before anything runs (frozen rules 5–7): a
-            // number without identity holds only in the very frame it was
-            // captured in. `None` is a change an older Ponte queued.
-            let (mutation, target) = match &refs {
-                Some(refs) => {
-                    let here = crate::idrefs::FrameTag {
-                        epoch: epoch.clone(),
-                        revision: store.cabinet_revision()?,
-                    };
-                    let holds = refs.frame == here;
-                    match refs.resolve(&mutation, None, &store.conn, holds, Some(&epoch)) {
-                        // A manual edit's record is bound in the import's
-                        // own transaction (adendo §9).
-                        Ok((mutation, _, refs)) => {
-                            (mutation, crate::idrefs::ManualTarget::of(&refs))
+                // The proofs of a change of level 2 are checked, and each
+                // site resolved here, before anything runs (frozen rules
+                // 5–7): a number without identity holds only in the very
+                // frame it was captured in. `None` is a change an older
+                // Ponte queued.
+                let (mutation, target) = match &refs {
+                    Some(refs) => {
+                        let here = crate::idrefs::FrameTag {
+                            epoch: epoch.clone(),
+                            revision: store.cabinet_revision()?,
+                        };
+                        let holds = refs.frame == here;
+                        match refs.resolve(&mutation, None, &store.conn, holds, Some(&epoch)) {
+                            // A manual edit's record is bound in the import's
+                            // own transaction (adendo §9).
+                            Ok((mutation, _, refs)) => {
+                                (mutation, crate::idrefs::ManualTarget::of(&refs))
+                            }
+                            // Said as such, so the sender keeps it as a card
+                            // without any number (review F3.0a2, finding 7).
+                            Err(message) => return Ok(Received::Unproven(message)),
                         }
-                        // Said as such, so the sender keeps it as a card
-                        // without any number (review F3.0a2, finding 7).
-                        Err(message) => return Ok(RpcResponse::ProofRefused { message }),
+                    }
+                    None => (mutation, None),
+                };
+                let mutation = store
+                    .keep_unseen_fields(mutation, client_schema)
+                    .inspect_err(|_| refused = true)?;
+                let applied = mutation.clone();
+                // An edit that names no record is applied only in the frame
+                // its sender matched, checked inside this transaction (RF21).
+                let unproven = target.is_none() && crate::renumber::is_manual_edit(&applied);
+                if unproven {
+                    frame_moved = crate::renumber::unproven_edit(&applied, true);
+                    if frame.is_none() {
+                        return Ok(Received::Unproven(frame_moved.clone()));
                     }
                 }
-                None => (mutation, None),
-            };
-            let mutation = store.keep_unseen_fields(mutation, client_schema)?;
-            let applied = mutation.clone();
-            // An edit that names no record is applied only in the frame its
-            // sender matched, checked inside its transaction (RF21).
-            let unproven = target.is_none() && crate::renumber::is_manual_edit(&applied);
-            let moved = || RpcResponse::ProofRefused {
-                message: crate::renumber::unproven_edit(&applied, true),
-            };
-            if unproven && frame.is_none() {
-                return Ok(moved());
-            }
-            // The rows it inserts here take the identities they have on the
-            // client (V2), through a log that survives a crash after the
-            // change's own effect (adendo §5).
-            let durable = receipted && !idents.is_empty();
-            if durable {
-                crate::idents::open_carry(&store.conn, &mutation_uid, &idents)?;
-            }
-            store.expected_frame = frame.filter(|_| unproven);
-            // A file of a message its record already has (the Lixeira too).
-            let had = store.file_of_mail(&mutation, false)?;
-            let logged = replaying_to(&applied, leaves, || {
-                store.run_logged(|store| {
-                    if let Some(id) = had {
-                        Ok(MutationReply::Id(id))
-                    } else if idents.is_empty() {
-                        store.execute_bound(&actor, mutation, target.as_ref())
-                    } else {
-                        store.execute_replayed(&actor, mutation, target.as_ref())
+                // A file of a message its record already has (the Lixeira
+                // too).
+                let had = store
+                    .file_of_mail(&mutation, false)
+                    .inspect_err(|_| refused = true)?;
+                store.expected_frame = frame.filter(|_| unproven);
+                // The rows it inserts take the identities they have on the
+                // client (V2).
+                let logged = replaying_to(&applied, leaves, || {
+                    store.run_logged(|store| match had {
+                        Some(id) => Ok(MutationReply::Id(id)),
+                        None => store.execute_prepared(
+                            &actor,
+                            mutation,
+                            target.as_ref(),
+                            prepared,
+                            !idents.is_empty(),
+                        ),
+                    })
+                });
+                store.expected_frame = None;
+                let logged = logged?;
+                let reply = match logged.result {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        // Undone by the database itself (disk full, out of
+                        // memory): not the change being refused.
+                        refused = !store.conn.is_autocommit();
+                        logged.closed?;
+                        return Err(error);
                     }
-                })
-            });
-            store.expected_frame = None;
-            let carry_closed = crate::idents::close_carry(&store.conn);
-            let logged = logged?;
-            let reply = match logged.result {
-                Ok(reply) => reply,
-                Err(error) => {
-                    logged.closed?;
-                    carry_closed?;
-                    crate::idents::end_carry(&store.conn, &mutation_uid)?;
-                    if error.to_string() == crate::renumber::FRAME_MOVED {
-                        return Ok(moved());
+                };
+                ensure!(
+                    !store.conn.is_autocommit(),
+                    "{}",
+                    crate::storage::TRANSACTION_LOST
+                );
+                logged.closed?;
+                let inserted = logged.inserted?;
+                // What it created is read now, in the library where it was
+                // just applied, and kept with the answer: a repeat must give
+                // back these numbers, not what a later state would suggest.
+                let created = receipted
+                    .then(|| crate::idmap::created_ids(&*store, &applied, &reply).ok())
+                    .flatten();
+                // The proof names the rows it inserted, by their final
+                // identity (a duplicate import inserted none: frozen rule 9),
+                // and every id of the reply, by the kind its request names
+                // (adendo §6 rule 4).
+                let duplicate = duplicate_import(&reply);
+                let mut sites: Vec<_> = created
+                    .iter()
+                    .flatten()
+                    .filter(|_| !duplicate)
+                    .filter(|c| {
+                        inserted.contains_key(&(crate::idents::kind_of(c.kind).into(), c.id))
+                    })
+                    .map(|c| (c.kind, c.id))
+                    .collect();
+                for site in crate::idrefs::reply_sites(&applied, &reply) {
+                    if !sites.contains(&site) {
+                        sites.push(site);
                     }
-                    return Err(error);
                 }
-            };
-            #[cfg(any(test, feature = "test-support"))]
-            crate::idents::hooks::fail_host(&crate::idents::hooks::FAIL_AFTER_COMMIT, &store.conn)
-                .map_err(not_a_refusal)?;
-            // From here on the change is applied: a failure is not a refusal.
-            carry_closed.map_err(not_a_refusal)?;
-            logged.closed.map_err(not_a_refusal)?;
-            let inserted = logged.inserted.map_err(not_a_refusal)?;
-            // What it created is read now, in the library where it was just
-            // applied, and kept with the answer: a repeat must give back
-            // these numbers, not what a later state would suggest.
-            let created = receipted
-                .then(|| crate::idmap::created_ids(&*store, &applied, &reply).ok())
-                .flatten();
-            // The proof names the rows it inserted, by their final identity
-            // (a duplicate import inserted none: frozen rule 9), and every id
-            // of the reply, by the kind its request names (adendo §6 rule 4).
-            let duplicate = duplicate_import(&reply);
-            let mut sites: Vec<_> = created
-                .iter()
-                .flatten()
-                .filter(|_| !duplicate)
-                .filter(|c| inserted.contains_key(&(crate::idents::kind_of(c.kind).into(), c.id)))
-                .map(|c| (c.kind, c.id))
-                .collect();
-            for site in crate::idrefs::reply_sites(&applied, &reply) {
-                if !sites.contains(&site) {
-                    sites.push(site);
-                }
-            }
-            // The rekey, the receipt and the end of the log commit together.
-            type Settled = (Vec<crate::idents::SlotIdent>, Vec<crate::idrefs::Ref>);
-            let settle = || -> Result<Settled> {
-                let tx = store.conn.unchecked_transaction()?;
                 let given: Vec<_> =
-                    crate::idents::rekey(&tx, &idents, &applied, &reply, &inserted)?
+                    crate::idents::rekey(&store.conn, &idents, &applied, &reply, &inserted)?
                         .applied
                         .into_iter()
                         .map(|(slot, _)| slot)
                         .collect();
-                let proof = crate::idrefs::prove(&tx, sites.clone(), true)?;
+                let proof = crate::idrefs::prove(&store.conn, sites, true)?;
                 // A message joined to the record here: the sender's later
                 // changes of its own copy resolve to this record.
                 if crate::mail::joined_by(&applied, &reply) {
                     let made = created.as_deref().unwrap_or_default();
-                    crate::idents::bind_inserted(&tx, &idents, made, &proof)?;
+                    crate::idents::bind_inserted(&store.conn, &idents, made, &proof)?;
                 }
+                let receipt = StoredReceipt {
+                    reply,
+                    created,
+                    idents: given,
+                    proof,
+                };
                 if receipted {
-                    store.record_mutation_receipt(
-                        &mutation_uid,
-                        &StoredReceipt {
-                            reply: reply.clone(),
-                            created: created.clone(),
-                            idents: given.clone(),
-                            proof: proof.clone(),
-                        },
-                    )?;
-                    crate::idents::end_carry(&tx, &mutation_uid)?;
+                    store.record_mutation_receipt(&mutation_uid, &receipt)?;
+                    crate::idents::end_carry(&store.conn, &mutation_uid)?;
                 }
                 #[cfg(any(test, feature = "test-support"))]
-                crate::idents::hooks::fail_host(&crate::idents::hooks::FAIL_BEFORE_COMMIT, &tx)?;
-                tx.commit()?;
-                Ok((given, proof))
+                crate::idents::hooks::fail_host(
+                    &crate::idents::hooks::FAIL_BEFORE_COMMIT,
+                    &store.conn,
+                )?;
+                Ok(Received::Applied(receipt))
+            });
+            let receipt = match received {
+                Ok(Received::Applied(receipt)) => receipt,
+                Ok(Received::Known(known)) => {
+                    return answer_known(store, known, v2, &epoch).map_err(not_a_refusal)
+                }
+                Ok(Received::Unproven(message)) => {
+                    return Ok(RpcResponse::ProofRefused { message })
+                }
+                Err(error) if refused && error.to_string() == crate::renumber::FRAME_MOVED => {
+                    return Ok(RpcResponse::ProofRefused {
+                        message: frame_moved,
+                    })
+                }
+                Err(error) if refused => return Err(error),
+                Err(error) => return Err(not_a_refusal(error)),
             };
-            let (given, proof) = match settle() {
-                Ok(settled) => settled,
-                // The log keeps it: the next arrival of the uid completes it.
-                Err(error) if durable => return Err(not_a_refusal(error)),
-                // Without the receipt a repeated send would only be applied
-                // again, as before: the change itself is already done.
-                Err(_) => (Vec::new(), Vec::new()),
-            };
+            // From here on the change is applied: a failure is not a refusal.
+            #[cfg(any(test, feature = "test-support"))]
+            crate::idents::hooks::fail_host(&crate::idents::hooks::FAIL_AFTER_COMMIT, &store.conn)
+                .map_err(not_a_refusal)?;
+            let StoredReceipt {
+                reply,
+                created,
+                idents: given,
+                proof,
+            } = receipt;
             #[cfg(any(test, feature = "test-support"))]
             let proof = if crate::idents::hooks::DROP_PROOF
                 .take(store.conn.path().map(std::path::Path::new))
@@ -14783,12 +14807,66 @@ fn process_rpc_at(
                 valid_mutation_uid(&mutation_uid),
                 "Identificação da alteração inválida."
             );
-            // It may be applied: a failure here is not a refusal either.
-            Ok(known_mutation(store, &mutation_uid, &idents, v2, &epoch)
-                .map_err(not_a_refusal)?
-                .unwrap_or(RpcResponse::NotApplied))
+            // Answered by what is committed: no change is half way through
+            // while it is read. It may be applied: a failure here is not a
+            // refusal either.
+            let known = store
+                .in_one_transaction(|store| known_mutation(store, &mutation_uid, &idents))
+                .map_err(not_a_refusal)?;
+            Ok(match known {
+                Some(known) => answer_known(store, known, v2, &epoch).map_err(not_a_refusal)?,
+                None => RpcResponse::NotApplied,
+            })
         }
     }
+}
+
+/// The slow part of a change the main computer received (the PDFs of an
+/// import, the text of a file), read before the write lock is taken. `None`
+/// when there is none, or it cannot be read yet: the change then does it
+/// itself, and says its own refusal.
+fn prepared_before_lock(
+    store: &Store,
+    mutation: &IntranetMutation,
+    refs: Option<&crate::idrefs::Refs>,
+    epoch: &str,
+) -> Option<Prepared> {
+    match mutation {
+        IntranetMutation::ImportBundle { .. } => store.prepare_slow_part(mutation).ok().flatten(),
+        IntranetMutation::ExtractAttachmentText { .. } => {
+            let here = match refs {
+                Some(refs) => {
+                    let frame = crate::idrefs::FrameTag {
+                        epoch: epoch.to_owned(),
+                        revision: store.cabinet_revision().ok()?,
+                    };
+                    let holds = refs.frame == frame;
+                    refs.resolve(mutation, None, &store.conn, holds, Some(epoch))
+                        .ok()?
+                        .0
+                }
+                None => mutation.clone(),
+            };
+            store.prepare_slow_part(&here).ok().flatten()
+        }
+        _ => None,
+    }
+}
+
+/// What the one transaction of a change received gave.
+enum Received {
+    /// Applied before, under its uid.
+    Known(Known),
+    /// One of its items could not be proven: nothing was written.
+    Unproven(String),
+    Applied(StoredReceipt),
+}
+
+/// What the main computer knows of a change it applied before.
+enum Known {
+    Receipt(StoredReceipt),
+    /// The full answer is gone.
+    Applied(Vec<crate::idents::Bound>),
 }
 
 /// Whether `reply` is an import that landed on a version already there.
@@ -14796,20 +14874,19 @@ fn duplicate_import(reply: &MutationReply) -> bool {
     matches!(reply, MutationReply::Receipt(r) if r.duplicate)
 }
 
-/// What the main computer answers for a change it may have applied under
+/// What the main computer knows of a change it may have applied under
 /// `uid` (adendo §5 rule 3), whether it came as `Mutate` or `ReceiptOf`:
-/// its receipt; else a carry whose effect committed without its rekey,
-/// completed now with the compact record and answered `AlreadyApplied`;
-/// else the compact record alone; `None`: never applied here. A change
-/// sent before its rows existed on the sender (its answer lost) brings
-/// their identities `carried` later: the rows it inserted here take them.
+/// its receipt; else a carry a Ponte 0.53 left pending (its effect committed
+/// without its rekey), completed now with the compact record and answered
+/// `AlreadyApplied`; else the compact record alone; `None`: never applied
+/// here. A change sent before its rows existed on the sender (its answer
+/// lost) brings their identities `carried` later: the rows it inserted here
+/// take them. Runs inside the caller's transaction.
 fn known_mutation(
-    store: &mut Store,
+    store: &Store,
     uid: &str,
     carried: &[crate::idents::SlotIdent],
-    v2: bool,
-    epoch: &str,
-) -> Result<Option<RpcResponse>> {
+) -> Result<Option<Known>> {
     if let Some(receipt) = store.mutation_receipt(uid)? {
         // The rows it inserted keep the identities they have here (they may
         // be published already); the sender's are bound to them. A
@@ -14818,36 +14895,47 @@ fn known_mutation(
             let created = receipt.created.as_deref().unwrap_or_default();
             crate::idents::bind_inserted(&store.conn, carried, created, &receipt.proof)?;
         }
-        let mut snapshot = served_snapshot(store, v2, epoch)?;
-        snapshot.generation = store.host_generation()?;
-        corrupt_for_test(store, &mut snapshot);
-        return Ok(Some(RpcResponse::Mutated {
-            revision: snapshot.revision,
-            reply: receipt.reply,
-            snapshot: Box::new(snapshot),
-            created: receipt.created,
-            idents: receipt.idents,
-            proof: receipt.proof,
-        }));
+        return Ok(Some(Known::Receipt(receipt)));
     }
     if crate::idents::carry_pending(&store.conn, uid)? {
-        let tx = store.conn.unchecked_transaction()?;
-        crate::idents::complete_carry(&tx, uid)?;
-        tx.execute(
+        crate::idents::complete_carry(&store.conn, uid)?;
+        store.conn.execute(
             "INSERT OR IGNORE INTO applied_mutations(uid,created_at) VALUES(?1,?2)",
             params![uid, now_iso()],
         )?;
-        tx.commit()?;
     }
     // Applied once, and the full answer is gone: it must not be applied
     // again, and the sender can only be told so.
     if store.mutation_was_applied(uid)? {
-        return Ok(Some(RpcResponse::AlreadyApplied {
-            revision: store.cabinet_revision()?,
-            bound: crate::idents::bound_to(&store.conn, carried)?,
-        }));
+        return Ok(Some(Known::Applied(crate::idents::bound_to(
+            &store.conn,
+            carried,
+        )?)));
     }
     Ok(None)
+}
+
+/// The answer for a change applied before, formed from what is committed.
+fn answer_known(store: &mut Store, known: Known, v2: bool, epoch: &str) -> Result<RpcResponse> {
+    Ok(match known {
+        Known::Receipt(receipt) => {
+            let mut snapshot = served_snapshot(store, v2, epoch)?;
+            snapshot.generation = store.host_generation()?;
+            corrupt_for_test(store, &mut snapshot);
+            RpcResponse::Mutated {
+                revision: snapshot.revision,
+                reply: receipt.reply,
+                snapshot: Box::new(snapshot),
+                created: receipt.created,
+                idents: receipt.idents,
+                proof: receipt.proof,
+            }
+        }
+        Known::Applied(bound) => RpcResponse::AlreadyApplied {
+            revision: store.cabinet_revision()?,
+            bound,
+        },
+    })
 }
 
 /// Tests: the main computer named by `idents::hooks::CORRUPT_MUTATED`
