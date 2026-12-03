@@ -2944,19 +2944,80 @@ mod tests {
         assert_eq!(text_of(&p.b, &number), "Texto editado por B");
     }
 
-    /// KNOWN LIMIT, NOT FIXED in this release (review of item 2, round 3,
-    /// blocker 2, which already existed before this branch): the record's
-    /// creation was renumbered by another computer and has left the journal
-    /// of the copy, and the only version both computers still shared was
-    /// purged there. The queued edit then has nothing in common with the
-    /// copy to prove which record it is, and goes by number, to the record
-    /// that holds the old number. Telling this case from an ordinary edit of
-    /// a legacy record would need the identity carried in the edit itself (a
-    /// format change planned for a later release).
-    #[test]
-    #[ignore = "limite conhecido: criação renumerada fora do diário e única versão em comum apagada (revisão do item 2, rodada 3, bloqueio 2)"]
-    fn an_edit_with_no_version_in_common_never_lands_on_the_holder_of_the_old_number() {
+    // ---- F4a: an edit goes only where it is proved to belong ---------------
+
+    fn promotion(on: bool) {
+        crate::idents::hooks::PROMOTION.with(|c| c.set(on));
+    }
+
+    fn try_sync(store: &mut Store) -> anyhow::Result<crate::intranet::FolderSyncReport> {
+        let cfg = store.load_intranet_config().unwrap();
+        store.sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+    }
+
+    fn edit(store: &mut Store, title: &str, text: &str) {
+        let id = id_of(store, title);
+        store
+            .update_manual_document(id, &fields(title, text))
+            .unwrap();
+    }
+
+    fn card_texts(store: &Store) -> Vec<(String, bool)> {
+        store
+            .list_sync_conflicts()
+            .unwrap()
+            .iter()
+            .filter_map(|c| crate::renumber::manual_edit_in(c).map(|e| (e.text, c.unresolved)))
+            .collect()
+    }
+
+    /// Rewrites queued changes, as an entry an older Ponte left would be, or
+    /// one that no longer applies.
+    fn rewrite_outbox(store: &Store, change: impl Fn(&mut crate::intranet::OutboxEntry)) {
+        for entry in store.list_offline_outbox().unwrap() {
+            let mut changed = entry.clone();
+            change(&mut changed);
+            store
+                .conn
+                .execute(
+                    "UPDATE offline_outbox SET payload=?1 WHERE id=?2",
+                    rusqlite::params![
+                        crate::protection::seal(&serde_json::to_vec(&changed).unwrap()).unwrap(),
+                        entry.id
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    /// A pair of computers, both holding the records `titles`, in step.
+    fn pair_with(titles: &[&str]) -> Pair {
+        let mut p = pair();
+        for title in titles {
+            create(&mut p.a, title, "Texto compartilhado");
+        }
+        sync(&mut p.a);
+        sync(&mut p.b);
+        sync(&mut p.a);
+        sync(&mut p.b);
+        p
+    }
+
+    fn drive_of(store: &Store) -> std::path::PathBuf {
+        store.load_intranet_config().unwrap().folder_files[0]
+            .clone()
+            .into()
+    }
+
+    /// The scenario of [`an_edit_with_no_version_in_common_never_lands_on_the_holder_of_the_old_number`]:
+    /// Y's creation left the journal and its only shared version was purged.
+    fn no_version_in_common(nine: bool) -> (Folders, i64, String) {
         let mut f = Folders::new();
+        if nine {
+            promotion(true);
+            f.sync_a(Where::Both);
+            f.sync_b(Where::Both);
+        }
         crate::sharedfolder::set_journal_cap_for_test(6);
         let (_, x_number) = create(&mut f.a, "Registro de A", "Texto de A");
         busy_work(&mut f.a, 4);
@@ -2982,7 +3043,429 @@ mod tests {
         // B edits Y, which it still shows under the old number.
         f.b.update_manual_document(y, &fields("Registro de B", "Texto de B, editado"))
             .unwrap();
+        (f, y, x_number)
+    }
+
+    #[test]
+    fn an_edit_with_no_version_in_common_never_lands_on_the_holder_of_the_old_number() {
+        // Format 8, no proof: a card with the text, nothing written anywhere.
+        let (mut f, _, x_number) = no_version_in_common(false);
         f.sync_b(Where::Both);
         assert_eq!(text_of(&f.b, &x_number), "Texto de A");
+        assert_eq!(
+            card_texts(&f.b),
+            vec![("Texto de B, editado".to_owned(), true)]
+        );
+        let y = number_of(&f.b, "Registro de B").unwrap();
+        assert_eq!(text_of(&f.b, &y), "Texto de B, v2");
+    }
+
+    /// Guard: with the proofs of format 9 the edit reaches Y wherever it is.
+    #[test]
+    fn f4a_an_edit_with_no_version_in_common_reaches_its_record_in_format_9() {
+        let (mut f, _, x_number) = no_version_in_common(true);
+        f.sync_b(Where::Both);
+        promotion(false);
+        assert_eq!(text_of(&f.b, &x_number), "Texto de A");
+        let y = number_of(&f.b, "Registro de B").unwrap();
+        assert_ne!(y, x_number);
+        assert_eq!(text_of(&f.b, &y), "Texto de B, editado");
+    }
+
+    #[test]
+    fn f4a_legacy_edit_after_creation_in_same_replay_follows_it() {
+        let mut p = pair();
+        let (x_number, _) = collide(&mut p);
+        edit(&mut p.b, "Registro de B", "Texto de B, editado");
+        sync(&mut p.b);
+        assert!(card_texts(&p.b).is_empty(), "{:?}", card_texts(&p.b));
+        assert_eq!(text_of(&p.b, &x_number), "Texto de A");
+        let y = number_of(&p.b, "Registro de B").unwrap();
+        assert_eq!(text_of(&p.b, &y), "Texto de B, editado");
+    }
+
+    #[test]
+    fn f4a_legacy_edit_on_the_identical_frame_is_applied() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        edit(&mut p.b, "Registro compartilhado", "Texto de B");
+        sync(&mut p.b);
+        assert!(card_texts(&p.b).is_empty(), "{:?}", card_texts(&p.b));
+        sync(&mut p.a);
+        let n = number_of(&p.a, "Registro compartilhado").unwrap();
+        assert_eq!(text_of(&p.a, &n), "Texto de B");
+    }
+
+    #[test]
+    fn f4a_legacy_edit_frame_moved_is_a_card() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        edit(&mut p.b, "Registro compartilhado", "Texto de B");
+        create(&mut p.a, "Registro novo de A", "Texto novo");
+        sync(&mut p.a);
+        sync(&mut p.b);
+        assert_eq!(card_texts(&p.b), vec![("Texto de B".to_owned(), true)]);
+        let n = number_of(&p.b, "Registro compartilhado").unwrap();
+        assert_eq!(text_of(&p.b, &n), "Texto compartilhado");
+    }
+
+    /// Two mirrors at one revision with other records at one provisional
+    /// number: B's copy wins, and A's edit of its own record never lands on
+    /// B's.
+    #[test]
+    fn f4a_same_revision_other_content_is_not_identical_frame() {
+        let mut f = Folders::new();
+        crate::sharedfolder::set_journal_cap_for_test(3);
+        let (_, x_number) = create(&mut f.a, "Registro de A", "Texto de A");
+        busy_work(&mut f.a, 5);
+        f.sync_a(Where::Drive);
+        let (_, y_number) = create(&mut f.b, "Registro de B", "Texto de B");
+        assert_eq!(x_number, y_number);
+        busy_work(&mut f.b, 5);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        f.sync_b(Where::Pen);
+        let revision = |path: &std::path::Path| {
+            crate::sharedfolder::read_header(path)
+                .unwrap()
+                .unwrap()
+                .revision
+        };
+        assert_eq!(revision(&f.drive), revision(&f.pen), "the scenario");
+        let before = f.b.load_document(id_of(&f.b, "Registro de B")).unwrap();
+        edit(&mut f.a, "Registro de A", "Texto de A, editado");
+        f.sync_a(Where::Both);
+        assert_eq!(
+            card_texts(&f.a),
+            vec![("Texto de A, editado".to_owned(), true)]
+        );
+        let after = f.a.load_document(id_of(&f.a, "Registro de B")).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&after.capture).unwrap(),
+            serde_json::to_vec(&before.capture).unwrap(),
+            "B's record is untouched"
+        );
+    }
+
+    /// A client whose changes carry no proofs (queued before the identities).
+    fn legacy_team_queue(t: &mut Team) {
+        rewrite_outbox(&t.client, |e| e.refs = None);
+        crate::idents::set_meta(&t.client.conn, "mapped", 0).unwrap();
+    }
+
+    fn team_with(titles: &[&str]) -> Team {
+        let mut t = Team::new();
+        for title in titles {
+            create(&mut t.host, title, "Texto compartilhado");
+        }
+        t.client.sync_from_host(false).unwrap();
+        t
+    }
+
+    #[test]
+    fn f4a_team_legacy_edit_identical_frame_only_first_in_session() {
+        let mut t = team_with(&["Primeiro", "Segundo"]);
+        t.offline();
+        edit(&mut t.client, "Primeiro", "Texto do primeiro");
+        edit(&mut t.client, "Segundo", "Texto do segundo");
+        legacy_team_queue(&mut t);
+        t.online();
+        t.client.sync_from_host(false).unwrap();
+        let on_host = |title: &str| text_of(&t.host, &number_of(&t.host, title).unwrap());
+        assert_eq!(on_host("Primeiro"), "Texto do primeiro");
+        assert_eq!(on_host("Segundo"), "Texto compartilhado");
+        assert_eq!(
+            card_texts(&t.client),
+            vec![("Texto do segundo".to_owned(), true)]
+        );
+        assert!(t.client.list_offline_outbox().unwrap().is_empty());
+    }
+
+    /// Another client writes between the client's `Sync` and its `Mutate`:
+    /// the main computer, inside the change's transaction, refuses.
+    #[test]
+    fn f4a_team_frame_checked_inside_host_transaction() {
+        for other_writes in [true, false] {
+            let mut t = team_with(&["Registro compartilhado"]);
+            t.offline();
+            edit(&mut t.client, "Registro compartilhado", "Texto do cliente");
+            legacy_team_queue(&mut t);
+            t.online();
+            if other_writes {
+                crate::idents::hooks::arm_before_mutate(
+                    &t.db,
+                    Box::new(|host| {
+                        let id = host.list_documents("").unwrap()[0].id;
+                        host.save_note(id, "Nota de outro cliente").unwrap();
+                    }),
+                );
+            }
+            t.client.sync_from_host(false).unwrap();
+            let number = number_of(&t.host, "Registro compartilhado").unwrap();
+            if other_writes {
+                assert_eq!(text_of(&t.host, &number), "Texto compartilhado");
+                assert_eq!(
+                    card_texts(&t.client),
+                    vec![("Texto do cliente".to_owned(), true)]
+                );
+            } else {
+                assert_eq!(text_of(&t.host, &number), "Texto do cliente");
+                assert!(card_texts(&t.client).is_empty());
+            }
+        }
+    }
+
+    /// A team client's offline creation and edit, both without proofs: the
+    /// edit follows the creation, the frame being the one its answer gave.
+    #[test]
+    fn f4a_team_legacy_edit_follows_its_creation() {
+        let mut t = Team::new();
+        t.offline();
+        create(&mut t.client, "Registro do cliente", "Texto do cliente");
+        edit(&mut t.client, "Registro do cliente", "Texto editado");
+        legacy_team_queue(&mut t);
+        t.online();
+        t.client.sync_from_host(false).unwrap();
+        assert!(
+            card_texts(&t.client).is_empty(),
+            "{:?}",
+            card_texts(&t.client)
+        );
+        let number = number_of(&t.host, "Registro do cliente").unwrap();
+        assert_eq!(text_of(&t.host, &number), "Texto editado");
+    }
+
+    /// The form saves into the identity it captured: request ids that now
+    /// lead elsewhere prove nothing.
+    #[test]
+    fn f4a_form_saves_by_identity_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+        let (x, x_number) = create(&mut s, "Registro X", "Texto de X");
+        let (y, y_number) = create(&mut s, "Registro Y", "Texto de Y");
+        crate::idents::set_origin(&s.conn, "adopted", Some("linhagem"), Some("epoca")).unwrap();
+        let opened = s.manual_record_ref(x).unwrap();
+        s.conn
+            .execute(
+                "UPDATE requests SET document_id=?1, capture_id=(SELECT max(id) FROM captures WHERE document_id=?1) WHERE document_id=?2",
+                [y, x],
+            )
+            .unwrap();
+        s.update_manual_document_expecting(x, Some(&opened), &fields("Registro X", "Texto novo"))
+            .unwrap();
+        assert_eq!(text_of(&s, &x_number), "Texto novo");
+        assert_eq!(text_of(&s, &y_number), "Texto de Y");
+        // Its identity is gone: refused, whatever the row and number say.
+        s.conn
+            .execute(
+                "UPDATE item_ident SET ident='outra-identidade' WHERE kind='document' AND row_id=?1",
+                [x],
+            )
+            .unwrap();
+        let error = s
+            .update_manual_document_expecting(x, Some(&opened), &fields("Registro X", "Perdido"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("O registro mudou ao sincronizar"), "{error}");
+        assert_eq!(text_of(&s, &x_number), "Texto novo");
+    }
+
+    /// A library whose identities were never shared: the form saves while
+    /// the copy it matched is the same, and refuses once it moved.
+    #[test]
+    fn f4a_form_of_a_provisional_library_needs_the_same_frame() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        let id = id_of(&p.b, "Registro compartilhado");
+        let opened = p.b.manual_record_ref(id).unwrap();
+        p.b.update_manual_document_expecting(
+            id,
+            Some(&opened),
+            &fields("Registro compartilhado", "Texto de B"),
+        )
+        .unwrap();
+        sync(&mut p.b);
+        let error =
+            p.b.update_manual_document_expecting(
+                id,
+                Some(&opened),
+                &fields("Registro compartilhado", "Texto atrasado"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("O registro mudou ao sincronizar"), "{error}");
+    }
+
+    #[test]
+    fn f4a_old_card_offers_copy_only() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        edit(&mut p.b, "Registro compartilhado", "Texto de B");
+        let entry = p.b.list_offline_outbox().unwrap().remove(0);
+        let mut card = crate::intranet::build_sync_conflict(
+            &entry,
+            "Recusada por uma versão anterior.",
+            None,
+            crate::intranet::Named::InCopy,
+        );
+        card.identity =
+            p.b.manual_record_ref(id_of(&p.b, "Registro compartilhado"))
+                .unwrap()
+                .identity;
+        card.refs = None;
+        crate::intranet::insert_conflict(&p.b.conn, &card).unwrap();
+        let stored = p.b.list_sync_conflicts().unwrap().remove(0);
+        assert!(p.b.conflict_info(&stored).reapply_unsafe);
+        for resolution in [
+            crate::intranet::ConflictResolution::KeepLocal,
+            crate::intranet::ConflictResolution::Merge,
+        ] {
+            let error =
+                p.b.resolve_sync_conflict(stored.id, resolution)
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("versão anterior"), "{error}");
+        }
+        p.b.resolve_sync_conflict(stored.id, crate::intranet::ConflictResolution::KeepHost)
+            .unwrap();
+    }
+
+    // ---- F4a: format 8 is only read to be promoted --------------------------
+
+    fn bytes_of(path: &std::path::Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn f4a_no_format_8_write_while_promotion_waits() {
+        let mut f = Folders::new();
+        create(&mut f.a, "Registro de A", "Texto de A");
+        let drive = bytes_of(&f.drive);
+        let guard = f.dir.path().join("a.sqlite3-guarda.ponte");
+        let kept = bytes_of(&guard);
+        std::fs::remove_dir_all(f.pen.parent().unwrap()).unwrap();
+        promotion(true);
+        let mut cfg = f.a.load_intranet_config().unwrap();
+        cfg.folder_files = vec![f.drive.display().to_string(), f.pen.display().to_string()];
+        f.a.save_intranet_config(&cfg).unwrap();
+        let result = try_sync(&mut f.a);
+        promotion(false);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Sincronize antes de atualizar o arquivo da pasta:")
+                && error.contains("Pendrive")
+                && error.contains("nada foi gravado na pasta"),
+            "{error}"
+        );
+        assert_eq!(bytes_of(&f.drive), drive);
+        assert_eq!(bytes_of(&guard), kept);
+        assert_eq!(f.a.list_offline_outbox().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn f4a_p5_refusal_becomes_local_card_and_next_exchange_promotes() {
+        let mut p = pair_with(&["Primeiro", "Segundo"]);
+        sync(&mut p.a);
+        sync(&mut p.b);
+        edit(&mut p.b, "Primeiro", "Texto do primeiro");
+        edit(&mut p.b, "Segundo", "Texto do segundo");
+        // The second one no longer applies: it names a document that is not
+        // there.
+        rewrite_outbox(&p.b, |e| {
+            use crate::intranet::IntranetMutation;
+            if matches!(&e.mutation, IntranetMutation::ImportCapture { capture } if capture.title == "Segundo")
+            {
+                e.mutation = IntranetMutation::SaveNote {
+                    document_id: 999_999,
+                    note: "Texto do segundo".into(),
+                    expected_version: Some(0),
+                };
+                e.refs = None;
+            }
+        });
+        let drive = drive_of(&p.b);
+        let before = bytes_of(&drive);
+        promotion(true);
+        let report = sync(&mut p.b);
+        assert!(!report.promoted && report.conflicts == 1, "{report:?}");
+        assert_eq!(bytes_of(&drive), before, "nothing went to the folder");
+        assert!(!crate::sharedfolder::nine_path(&drive).exists());
+        assert_eq!(p.b.list_offline_outbox().unwrap().len(), 1);
+        let card = p.b.list_sync_conflicts().unwrap().remove(0);
+        assert!(card.unresolved);
+        assert!(
+            matches!(
+                &card.mutation,
+                crate::intranet::IntranetMutation::SaveNote { document_id: 999_999, note, .. }
+                    if note == "Texto do segundo"
+            ),
+            "the original envelope: {card:?}"
+        );
+        let report = sync(&mut p.b);
+        promotion(false);
+        assert!(report.promoted, "{report:?}");
+        let n = number_of(&p.b, "Primeiro").unwrap();
+        assert_eq!(text_of(&p.b, &n), "Texto do primeiro");
+    }
+
+    #[test]
+    fn f4a_too_big_for_9_stops_without_writing_8() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        sync(&mut p.a);
+        sync(&mut p.b);
+        edit(&mut p.b, "Registro compartilhado", "Texto de B");
+        let drive = drive_of(&p.b);
+        let before = bytes_of(&drive);
+        promotion(true);
+        crate::sharedfolder::set_write_limit_for_test(before.len() as u64 + 16);
+        let result = try_sync(&mut p.b);
+        crate::sharedfolder::set_write_limit_for_test(crate::sharedfolder::MAX_FILE_BYTES);
+        promotion(false);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("não cabe no arquivo novo") && error.contains("nada foi gravado"),
+            "{error}"
+        );
+        assert_eq!(bytes_of(&drive), before);
+        assert!(!crate::sharedfolder::nine_path(&drive).exists());
+        assert_eq!(p.b.list_offline_outbox().unwrap().len(), 1);
+    }
+
+    /// A computer that wrote before another one is merely behind: its guard
+    /// and the folder differ, and its first exchange promotes the folder.
+    #[test]
+    fn f4a_a_computer_behind_the_folder_still_promotes_it() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        sync(&mut p.a);
+        create(&mut p.b, "Registro de B", "Texto de B");
+        sync(&mut p.b);
+        promotion(true);
+        let report = sync(&mut p.a);
+        promotion(false);
+        assert!(report.promoted, "{report:?}");
+        assert!(number_of(&p.a, "Registro de B").is_some());
+    }
+
+    /// A computer joining a folder still at format 8 takes it in and writes
+    /// nothing, neither the folder nor its guard; the next exchange promotes.
+    #[test]
+    fn f4a_joining_a_format_8_folder_writes_nothing() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        let drive = drive_of(&p.a);
+        let before = bytes_of(&drive);
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Store::open(&dir.path().join("c.sqlite3")).unwrap();
+        c.save_intranet_config(&folder_config("Sala", vec![drive.display().to_string()]))
+            .unwrap();
+        c.seed_library_setting("holidays", "2026-12-24").unwrap();
+        promotion(true);
+        let cfg = c.load_intranet_config().unwrap();
+        c.sync_with_folders(&cfg, KEY, true, &crate::ai::Reporter::silent())
+            .unwrap();
+        assert_eq!(bytes_of(&drive), before);
+        assert!(!dir.path().join("c.sqlite3-guarda.ponte").exists());
+        assert!(number_of(&c, "Registro compartilhado").is_some());
+        let report = sync(&mut c);
+        assert!(report.promoted, "{report:?}");
+        assert_eq!(
+            c.library_setting("holidays").unwrap().as_deref(),
+            Some("2026-12-24")
+        );
+        promotion(false);
     }
 }
