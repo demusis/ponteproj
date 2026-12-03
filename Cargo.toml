@@ -61,6 +61,8 @@ required-features = ["desktop"]
 
 [dev-dependencies]
 tempfile = "3"
+# The authorizer, with which the tests see every statement a read runs.
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 
 [profile.release]
 opt-level = 2
