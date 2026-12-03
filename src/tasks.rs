@@ -2270,6 +2270,7 @@ mod planning_tests {
                 expected_frame: None,
                 offline_queued: 0,
                 host_unreachable_until: None,
+                host_level: None,
                 cascade_suppressed: false,
                 cascade_notes: Vec::new(),
                 read_cache: Default::default(),

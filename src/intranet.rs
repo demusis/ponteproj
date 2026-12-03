@@ -4301,18 +4301,27 @@ impl Store {
                 ((kind.as_str(), *row), ident.as_str())
             })
             .collect();
+        // A passage that comes with the row is kept (m1).
         for t in &snapshot.trash {
-            let key = idents
-                .get(&(t.kind.as_str(), t.item_id))
-                .map_or_else(|| format!("sem-ident:{}", t.item_id), |i| (*i).to_owned());
+            let passage = if t.passage.is_empty() {
+                let key = idents
+                    .get(&(t.kind.as_str(), t.item_id))
+                    .map_or_else(|| format!("sem-ident:{}", t.item_id), |i| (*i).to_owned());
+                crate::storage::legacy_passage(&t.kind, &key, &t.deleted_at)
+            } else {
+                t.passage.clone()
+            };
+            // The aliases are uuids or passages of legacy: no spaces.
             tx.execute(
-                "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO trash(kind,item_id,document_id,deleted_at,uid,passage,aliases) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     t.kind,
                     t.item_id,
                     t.document_id,
                     t.deleted_at,
-                    crate::storage::legacy_passage(&t.kind, &key, &t.deleted_at)
+                    t.uid,
+                    passage,
+                    t.aliases.join(" ")
                 ],
             )?;
         }
@@ -4354,11 +4363,13 @@ impl Store {
         // A copy that carries no identities (format 8) gave the passages of
         // its rows a provisional key: the identity this library now gives
         // the item is the key of the passage of legacy, as the update's.
-        if snapshot.idents.is_empty() && !snapshot.trash.is_empty() {
-            tx.execute(
-                "UPDATE trash SET passage=legacy_passage(kind,coalesce((SELECT i.ident FROM item_ident i WHERE i.kind=trash.kind AND i.row_id=trash.item_id),'sem-ident:'||item_id),deleted_at)",
-                [],
-            )?;
+        if snapshot.idents.is_empty() {
+            for t in snapshot.trash.iter().filter(|t| t.passage.is_empty()) {
+                tx.execute(
+                    "UPDATE trash SET passage=legacy_passage(kind,coalesce((SELECT i.ident FROM item_ident i WHERE i.kind=trash.kind AND i.row_id=trash.item_id),'sem-ident:'||item_id),deleted_at) WHERE kind=?1 AND item_id=?2",
+                    params![t.kind, t.item_id],
+                )?;
+            }
         }
         // Never below a number given before, here or in the copy.
         crate::idents::keep_id_floor(&tx, &floor, &snapshot.id_high)?;
@@ -5111,11 +5122,13 @@ impl Store {
                     Ok(RpcResponse::Snapshot(snap)) => {
                         // Checked before anything is translated against it.
                         crate::idents::check(&snap, None)?;
+                        store.note_host_level(&cfg, crate::sharedfolder::LEVEL);
                         Ok(Some(snap))
                     }
                     Ok(RpcResponse::Error { message }) => bail!("{message}"),
                     Ok(_) => Ok(None),
                     Err(RpcError::Unreachable(msg)) => {
+                        store.note_host_level(&cfg, 0);
                         store.note_host_reachability(false);
                         bail!("{msg}");
                     }
@@ -5387,6 +5400,11 @@ impl Store {
                         continue;
                     }
                 };
+                // A change the main computer may not even read holds the
+                // queue, itself and what follows it, never sent (RF2).
+                if self.waits_for_host_level(&cfg, &sent.mutation) {
+                    bail!("{HOST_NOT_LEVEL_3}");
+                }
                 // Before anything leaves: an identity of its own (an older
                 // Ponte's entry has none) and the attempt itself, both kept
                 // here, so a crash or a lost answer from now on is settled by
@@ -5588,6 +5606,7 @@ impl Store {
                 Ok(response)
             }
             Err(RpcError::Unreachable(msg)) => {
+                store.note_host_level(&cfg, 0);
                 store.note_host_reachability(false);
                 bail!("{msg}");
             }
@@ -5596,6 +5615,14 @@ impl Store {
         let mut response = ask(&mut *self, since)?;
         if let RpcResponse::Snapshot(snapshot) = &response {
             crate::idents::check(snapshot, None)?;
+        }
+        // A snapshot does not say the level, but who answered it to the
+        // envelope of this Ponte speaks at least that one (a lower one
+        // refuses).
+        match &response {
+            RpcResponse::UpToDate { level, .. } => self.note_host_level(&cfg, *level),
+            RpcResponse::Snapshot(_) => self.note_host_level(&cfg, crate::sharedfolder::LEVEL),
+            _ => {}
         }
         let broken = match &response {
             RpcResponse::UpToDate {
@@ -8825,6 +8852,10 @@ impl Store {
             // Older changes still wait (or this library still uses its own
             // numbers): this one goes after them, in order, with the next
             // synchronization.
+            self.refuse_unsent()?;
+            return self.queue_locally_as(&actor, mutation, None, target);
+        }
+        if self.waits_for_host_level(cfg, &mutation) {
             self.refuse_unsent()?;
             return self.queue_locally_as(&actor, mutation, None, target);
         }
@@ -13803,15 +13834,36 @@ fn send_rpc(cfg: &IntranetConfig, request: &RpcRequest) -> Result<RpcResponse> {
     }
 }
 
-/// Se a mudança só pode ir a um principal de nível 3 (RF2). As variantes
-/// que o são chegam em F4b e F6a.
-pub(crate) fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
+/// Se a mudança só pode ir a um principal de nível 3 (RF2): uma variante que
+/// um principal anterior nem lê. Nenhuma das de hoje; F4b e F6a acrescentam
+/// as delas aqui.
+fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(new) = crate::idents::hooks::NEW_VARIANT.with(|h| h.get()) {
+        return new(mutation);
+    }
     let _ = mutation;
     false
 }
 
 /// O que se diz quando uma variante nova espera.
 pub(crate) const HOST_NOT_LEVEL_3: &str = "O computador principal ainda é de uma versão anterior e não entende esta alteração. Atualize o Ponte no computador principal; a alteração continua guardada aqui.";
+
+impl Store {
+    /// Anota o nível do principal mostrado pela resposta a um `Sync` desta
+    /// sessão (0: o `Sync` falhou, e o que se sabia não vale mais).
+    fn note_host_level(&mut self, cfg: &IntranetConfig, level: u32) {
+        self.host_level = Some((cfg.host_url.clone(), level));
+    }
+
+    /// Se a mudança tem de esperar na fila: é uma variante nova, e nenhum
+    /// `Sync` desta sessão mostrou um principal de nível 3 neste endereço.
+    fn waits_for_host_level(&self, cfg: &IntranetConfig, mutation: &IntranetMutation) -> bool {
+        needs_host_level_3(mutation)
+            && !matches!(&self.host_level, Some((url, level))
+                if *url == cfg.host_url && *level >= crate::sharedfolder::NIVEL_DESTINO)
+    }
+}
 
 fn send_rpc_classified(
     cfg: &IntranetConfig,

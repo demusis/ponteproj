@@ -121,17 +121,12 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-/// Whether this build can take the content of a copy with `header`: a file
-/// of format 8 up to the content schema of the folder, one of format 9 up
-/// to its header schema (both the 0.53's until N3b2: the library's own 23
-/// is not the folder's).
+/// Whether this build can take the content of a copy with `header`: its
+/// schema is at most the one [`contract`] gives its format and level (the
+/// library's own 23 is only that of level 3).
 pub fn schema_readable(header: &Header) -> bool {
-    header.schema_version
-        <= if header.format >= FORMAT_9 {
-            crate::storage::FOLDER_HEADER_SCHEMA
-        } else {
-            crate::storage::FOLDER_CONTENT_SCHEMA
-        }
+    contract(header.format, header.level)
+        .is_some_and(|rule| header.schema_version <= rule.cabecalho)
 }
 
 /// Where the file of format 9 of the configured path `path` lives: beside
@@ -401,12 +396,16 @@ const DAMAGED: &str = "O arquivo de sincronização está incompleto ou danifica
 /// check of a Ponte 0.50/0.51, which refuses a file of format 9 or a stub
 /// before it reads anything else).
 pub(crate) fn read_header_up_to(path: &Path, newest: u32) -> Result<Option<Header>> {
+    read_header_within(path, newest, LEVEL)
+}
+
+fn read_header_within(path: &Path, newest: u32, level: u32) -> Result<Option<Header>> {
     let Some(line) = header_line(path)? else {
         return Ok(None);
     };
     let header: Header = serde_json::from_slice(&line[MAGIC.len()..]).context(DAMAGED)?;
     ensure!(
-        (1..=newest).contains(&header.format) && header.level <= LEVEL,
+        (1..=newest).contains(&header.format) && header.level <= level,
         "O arquivo de sincronização foi gravado por uma versão mais nova do Ponte. Atualize o Ponte."
     );
     Ok(Some(header))
@@ -475,7 +474,25 @@ fn bare_ponte_name(name: &str) -> bool {
 /// header the passphrase authenticates like any copy's. `None` when the file
 /// does not exist.
 pub fn read_any(path: &Path, password: &str) -> Result<Option<Found>> {
-    let Some(header) = read_header(path)? else {
+    read_any_within(path, password, LEVEL)
+}
+
+/// O arquivo foi lido, mas a senha não o autentica (ou o corpo está
+/// danificado): o que distingue isto de uma falha de leitura.
+#[derive(Debug)]
+struct SealRefused;
+
+impl std::fmt::Display for SealRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Senha de sincronização incorreta, ou arquivo danificado ou ainda sendo gravado pela nuvem. Confira a senha e espere a pasta terminar de sincronizar.")
+    }
+}
+
+impl std::error::Error for SealRefused {}
+
+/// [`read_any`] de um leitor que conhece os níveis até `level`.
+fn read_any_within(path: &Path, password: &str, level: u32) -> Result<Option<Found>> {
+    let Some(header) = read_header_within(path, NEWEST_FORMAT, level)? else {
         return Ok(None);
     };
     let size = std::fs::metadata(path)?.len();
@@ -503,7 +520,7 @@ pub fn read_any(path: &Path, password: &str) -> Result<Option<Found>> {
         .map_err(|_| anyhow::anyhow!(DAMAGED))?;
     let plain = key
         .open_in_place(nonce, ring::aead::Aad::from(&header_bytes), &mut body)
-        .map_err(|_| anyhow::anyhow!("Senha de sincronização incorreta, ou arquivo danificado ou ainda sendo gravado pela nuvem. Confira a senha e espere a pasta terminar de sincronizar."))?;
+        .map_err(|_| anyhow::Error::new(SealRefused))?;
     if !header.points_to.is_empty() {
         ensure!(header.format >= FORMAT_9, DAMAGED);
         let stub = unpack_stub(plain)?;
@@ -667,6 +684,20 @@ pub fn write_checked(
     )
 }
 
+/// O corpo de um marcador que aponta `moved_to`.
+fn stub_body(moved_to: &str) -> Result<Vec<u8>> {
+    let json = serde_json::to_vec(&StubBody {
+        moved_to: moved_to.to_owned(),
+    })?;
+    let mut body = Vec::with_capacity(json.len() + 32);
+    body.push(CONTAINER_VERSION);
+    put_u64(&mut body, json.len() as u64);
+    body.extend_from_slice(&json);
+    put_u64(&mut body, 0);
+    put_u64(&mut body, 0);
+    Ok(body)
+}
+
 /// Writes a stub at `path` that points to `moved_to` (a file name beside
 /// it), comparing the destination as [`write_checked`] does.
 pub fn write_stub(
@@ -680,15 +711,7 @@ pub fn write_stub(
         bare_ponte_name(moved_to),
         "Nome inválido para o arquivo do formato novo."
     );
-    let json = serde_json::to_vec(&StubBody {
-        moved_to: moved_to.to_owned(),
-    })?;
-    let mut body = Vec::with_capacity(json.len() + 32);
-    body.push(CONTAINER_VERSION);
-    put_u64(&mut body, json.len() as u64);
-    body.extend_from_slice(&json);
-    put_u64(&mut body, 0);
-    put_u64(&mut body, 0);
+    let body = stub_body(moved_to)?;
     let written_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     write_shaped(
         path,

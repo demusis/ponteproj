@@ -42,6 +42,20 @@ fn sem_destino(destino: &u32) -> bool {
     *destino == 0
 }
 
+impl Floor {
+    /// O piso depois de observar `seen`: o maior dos trios (formato, nível,
+    /// destino), e o destino nunca desce.
+    pub fn raised_by(self, seen: Floor) -> Floor {
+        if (seen.format, seen.level, seen.destino) <= (self.format, self.level, self.destino) {
+            return self;
+        }
+        Floor {
+            destino: self.destino.max(seen.destino),
+            ..seen
+        }
+    }
+}
+
 fn read_all(path: &Path) -> Result<BTreeMap<String, Floor>> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
@@ -144,10 +158,11 @@ pub fn raise(path: &Path, lineage: &str, floor: Floor) -> Result<()> {
 fn raise_locked(path: &Path, lineage: &str, floor: Floor) -> Result<()> {
     let mut all = read_all(path)?;
     let now = all.get(lineage).copied().unwrap_or_default();
-    if (now.format, now.level) >= (floor.format, floor.level) {
+    let raised = now.raised_by(floor);
+    if raised == now {
         return Ok(());
     }
-    all.insert(lineage.to_owned(), floor);
+    all.insert(lineage.to_owned(), raised);
     let parent = path
         .parent()
         .context("Caminho inválido para o formato mínimo das pastas.")?;

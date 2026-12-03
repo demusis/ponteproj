@@ -368,6 +368,9 @@ pub struct Store {
     /// While it lasts, saves are queued at once instead of waiting for a
     /// connection timeout on the interface thread.
     pub(crate) host_unreachable_until: Option<std::time::Instant>,
+    /// O endereço e o nível do principal, pela última resposta a um `Sync`
+    /// desta sessão (RF2). Nunca guardado.
+    pub(crate) host_level: Option<(String, u32)>,
     /// True while concluding the tasks of joined documents, so the nested
     /// saves do not start cascades of their own.
     pub(crate) cascade_suppressed: bool,
@@ -1226,6 +1229,7 @@ impl Store {
             expected_frame: None,
             offline_queued: 0,
             host_unreachable_until: None,
+            host_level: None,
             cascade_suppressed: false,
             cascade_notes: Vec::new(),
             read_cache: Default::default(),
@@ -1384,6 +1388,7 @@ impl Store {
             expected_frame: None,
             offline_queued: 0,
             host_unreachable_until: None,
+            host_level: None,
             cascade_suppressed: false,
             cascade_notes: Vec::new(),
             read_cache: Default::default(),

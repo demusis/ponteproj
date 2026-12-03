@@ -257,38 +257,90 @@ fn is_divergent_rest(rest: &str) -> bool {
         .is_some_and(|code| code.len() == 16 && code.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// O nome do destino `k` (3 ou mais) da raiz `raiz` (sem extensão).
-pub fn destination_name(raiz: &str, _k: u32) -> String {
-    format!("{raiz}.ponte")
+/// O nome do destino `k` (3 ou mais) da raiz `raiz` (sem extensão). O
+/// Ponte grava `-g` minúsculo: o classificador da 0.51 à 0.53 tomaria `-G3`
+/// por cópia em conflito do OneDrive (m3).
+pub fn destination_name(raiz: &str, k: u32) -> String {
+    format!("{raiz}-g{k}.ponte")
 }
 
-/// O que `candidate` é como nome de destino da raiz `raiz`.
+/// O que `candidate` é como nome de destino de uma raiz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NomeDeDestino {
     Destino(u32),
-    /// Parece um, mas o número não serve (V7): só vai para o cartão.
+    /// `-g` e algarismos que não formam um nome de destino (mais de nove,
+    /// zero à esquerda, menos que 3; V7): só vai para o cartão.
     ForaDoNumero,
     Outro,
 }
 
-pub fn destination_of(_raiz: &str, _candidate: &str) -> NomeDeDestino {
-    NomeDeDestino::Outro
+/// O número de um destino: até nove algarismos, sem zero à esquerda, 3 ou
+/// mais.
+fn destination_number(digits: &str) -> Option<u32> {
+    if digits.len() > 9 || digits.starts_with('0') {
+        return None;
+    }
+    digits.parse().ok().filter(|k| *k >= 3)
+}
+
+/// `candidate` como nome de destino da raiz `raiz`, lido sem distinguir
+/// maiúsculas, como o resto do classificador.
+pub fn destination_of(raiz: &str, candidate: &str) -> NomeDeDestino {
+    let Some((stem, ext)) = stem_and_ext(candidate) else {
+        return NomeDeDestino::Outro;
+    };
+    let digits = stem
+        .strip_prefix(raiz.to_lowercase().as_str())
+        .and_then(|rest| rest.strip_prefix("-g"))
+        .filter(|d| ext == "ponte" && !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    match digits.map(destination_number) {
+        Some(Some(k)) => NomeDeDestino::Destino(k),
+        Some(None) => NomeDeDestino::ForaDoNumero,
+        None => NomeDeDestino::Outro,
+    }
+}
+
+/// The destination name of `root` that `candidate` is built on ("Cópia de
+/// ponte-sync-g3", "ponte-sync-g3 (1)"), if any.
+fn destination_behind(root: &str, candidate: &str) -> Option<String> {
+    let (stem, _) = stem_and_ext(candidate)?;
+    let stem = ["cópia de ", "copia de ", "copy of "]
+        .iter()
+        .find_map(|prefix| stem.strip_prefix(prefix))
+        .unwrap_or(&stem);
+    let rest = stem
+        .strip_prefix(root.to_lowercase().as_str())?
+        .strip_prefix("-g")?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    destination_number(&rest[..end]).map(|k| destination_name(root, k))
 }
 
 /// What `candidate` is beside the configured file `real_name`, whose file of
-/// format 9 is `nine_name` (both bare names): a copy of either (see
-/// [`classify`]), never the file of format 9 itself, which holds the
-/// library. The one rule of the folder card, of the cleaning and of the
-/// promotion's wait for conflict copies (design F2 §3.4, P6).
+/// format 9 is `nine_name` (both bare names): a copy of either or of a
+/// destination `-g<k>` of the same root (RF18; see [`classify`]), never the
+/// file of format 9 nor a destination itself, which hold the library or the
+/// stubs older Pontes depend on. The one rule of the folder card, of the
+/// cleaning and of the promotion's wait for conflict copies (design F2 §3.4,
+/// P6).
 pub fn sibling_kind(real_name: &str, nine_name: &str, candidate: &str) -> Option<Sibling> {
     if candidate.eq_ignore_ascii_case(nine_name) {
         return None;
+    }
+    let root = &real_name[..real_name.rfind('.')?];
+    if matches!(destination_of(root, candidate), NomeDeDestino::Destino(_)) {
+        return None;
+    }
+    if let Some(destination) = destination_behind(root, candidate) {
+        return classify(&destination, candidate);
     }
     classify(nine_name, candidate).or_else(|| classify(real_name, candidate))
 }
 
 /// The names of the copies the cloud made (see [`sibling_kind`]) of the
-/// configured file `real` or of its file of format 9, in its folder, sorted.
+/// configured file `real`, of its file of format 9 or of a destination, in
+/// its folder, sorted.
 /// By name alone, so a copy the cloud has not finished bringing down counts
 /// too, and with no cap on the folder's size (the card lists only Ponte
 /// files, among the first [`MAX_ENTRIES`]): the promotion waits at least

@@ -105,9 +105,11 @@ fn is_ident(text: &str) -> bool {
 /// object a writer is about to publish and on every snapshot of format 9 or
 /// of the team protocol V2 before it is used:
 ///
-/// - format 9 ⇔ schema ≥ 22 ⇔ a non-empty epoch (`header` of a shared file;
-///   `None` for a snapshot of the team protocol V2, which always carries an
-///   epoch);
+/// - format 9 ⇔ a non-empty epoch (`header` of a shared file; `None` for a
+///   snapshot of the team protocol V2, which always carries one), and the
+///   schemas of the header and of the content are those
+///   `sharedfolder::contract` gives its format and level: each copy, donors
+///   included, by its own;
 /// - triples in strict order (kind, then row), so no duplicates;
 /// - known kinds, 32 lowercase hex digits, no identity twice;
 /// - exactly one triple per row projected (zero rows, zero triples).
@@ -118,7 +120,14 @@ pub fn check(
     let nine = match header {
         Some(h) => {
             let nine = h.format >= crate::sharedfolder::FORMAT_9;
-            if nine != (h.schema_version >= crate::storage::FOLDER_HEADER_SCHEMA) {
+            let fits = crate::sharedfolder::contract(h.format, h.level).is_some_and(|rule| {
+                (if nine {
+                    h.schema_version == rule.cabecalho
+                } else {
+                    h.schema_version <= rule.cabecalho
+                }) && snapshot.schema_version <= rule.conteudo
+            });
+            if !fits {
                 return Err(broken("formato e esquema não combinam"));
             }
             nine
@@ -1741,13 +1750,14 @@ pub mod hooks {
     type Fault = Box<dyn FnOnce(&std::path::Path) -> anyhow::Result<()>>;
     type Peek = Box<dyn FnMut(&crate::storage::Store)>;
     type PathHook = Box<dyn FnOnce(&std::path::Path)>;
+    type NewVariant = fn(&crate::intranet::IntranetMutation) -> bool;
     thread_local! {
         /// Runs once, in `Store::open`, after the `ensure_*` steps and before
         /// the 21→22 step.
         pub static AFTER_ENSURE: RefCell<Option<Pause>> = RefCell::new(None);
         /// Faz uma mutação de hoje valer como variante nova, que só vai a um
         /// principal de nível 3 (RF2): as variantes novas ainda não existem.
-        pub static NEW_VARIANT: std::cell::Cell<Option<fn(&crate::intranet::IntranetMutation) -> bool>> =
+        pub static NEW_VARIANT: std::cell::Cell<Option<NewVariant>> =
             const { std::cell::Cell::new(None) };
         /// Runs once in `Store::open`, after the version was read and right
         /// before the transaction of the opening begins.
