@@ -13850,6 +13850,38 @@ impl Drop for HostServer {
     }
 }
 
+/// The start of the main computer from the command line (`--serve`). It saves
+/// the configuration (Host mode), so it only goes on with the library opened
+/// normally: while it opens only for consulting nothing listens and nothing is
+/// saved; `wait` is told why, waits, and the opening is tried again (RF20).
+/// The clients see the main computer away and keep their queues.
+pub fn start_serving(
+    db_path: &std::path::Path,
+    bind_addr: Option<&str>,
+    mut wait: impl FnMut(&str),
+) -> Result<(HostServer, IntranetConfig)> {
+    let mut store = loop {
+        let mut store = Store::open(db_path)?;
+        if store.consulta().is_none() {
+            break store;
+        }
+        let notice = store.take_upgrade_notice().unwrap_or_default();
+        drop(store);
+        wait(&notice);
+    };
+    let mut config = store.load_intranet_config()?;
+    config.mode = IntranetMode::Host;
+    if let Some(addr) = bind_addr {
+        config.bind_addr = addr.to_owned();
+    }
+    if config.cabinet_token.trim().is_empty() {
+        config.cabinet_token = generate_token();
+    }
+    store.save_intranet_config(&config)?;
+    let server = HostServer::start(db_path.to_path_buf(), &config.bind_addr)?;
+    Ok((server, config))
+}
+
 /// Time a team request has to send its headers, and then its body (up to
 /// `MAX_HTTP_BODY`, so generous for a slow network).
 const HTTP_HEADER_TIME: Duration = Duration::from_secs(30);
@@ -14512,6 +14544,8 @@ struct SyncRequest {
 struct SyncWorker {
     requests: mpsc::Sender<SyncRequest>,
     outcomes: mpsc::Receiver<SyncOutcome>,
+    /// The window asked ("Tentar de novo") to open the library again.
+    reopen: Arc<AtomicBool>,
     /// Steps reported while a synchronization runs.
     progress: mpsc::Receiver<String>,
 }
@@ -14522,14 +14556,14 @@ impl SyncWorker {
         let (request_tx, request_rx) = mpsc::channel::<SyncRequest>();
         let (outcome_tx, outcome_rx) = mpsc::channel::<SyncOutcome>();
         let (progress_tx, progress_rx) = mpsc::channel::<String>();
+        let reopen = Arc::new(AtomicBool::new(false));
+        let asked = reopen.clone();
         std::thread::Builder::new()
             .name("ponte-sync".into())
             .spawn(move || {
                 let mut store: Option<Store> = None;
                 for request in request_rx {
-                    if store.is_none() {
-                        store = Store::open_service(&db_path).ok();
-                    }
+                    keep_sync_library(&mut store, &db_path, asked.swap(false, Ordering::SeqCst));
                     let reporter = crate::ai::Reporter::new(
                         progress_tx.clone(),
                         Arc::new(AtomicBool::new(false)),
@@ -14561,7 +14595,27 @@ impl SyncWorker {
             requests: request_tx,
             outcomes: outcome_rx,
             progress: progress_rx,
+            reopen,
         })
+    }
+
+    /// The next exchange opens the library again first, without waiting.
+    fn reopen(&self) {
+        self.reopen.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "desktop")]
+/// The library the synchronization worker keeps, before an exchange: opened
+/// when there is none; open only for consulting, opened again by the rule of
+/// [`Store::retry_if_due`], or at once when the window `asked`.
+fn keep_sync_library(store: &mut Option<Store>, db_path: &std::path::Path, asked: bool) {
+    if asked && store.as_ref().is_none_or(|s| s.consulta().is_some()) {
+        *store = Store::open(db_path).ok();
+    } else if let Some(store) = store {
+        store.retry_if_due();
+    } else {
+        *store = Store::open_service(db_path).ok();
     }
 }
 
@@ -14761,6 +14815,14 @@ impl IntranetPanel {
     #[cfg(test)]
     pub(crate) fn draft_folder_key(&mut self) -> &mut String {
         &mut self.draft.folder_key
+    }
+
+    /// "Tentar de novo" of the window: the synchronization worker, which
+    /// keeps a library of its own, opens it again too.
+    pub fn reopen_sync_library(&self) {
+        if let Some(worker) = &self.sync {
+            worker.reopen();
+        }
     }
 
     /// Whether this window is serving as the main computer.

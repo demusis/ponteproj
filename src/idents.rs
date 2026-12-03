@@ -1814,6 +1814,10 @@ pub mod hooks {
         /// Runs once inside the 21→22 transaction, after the guards were
         /// rewritten and before the commit; an error aborts the migration.
         pub static BEFORE_MIGRATION_COMMIT: RefCell<Option<Fault>> = RefCell::new(None);
+        /// How far ahead the clock of the new tries of the update runs on
+        /// this thread (N3a2: at most one a minute).
+        pub static RETRY_CLOCK_AHEAD: std::cell::Cell<std::time::Duration> =
+            const { std::cell::Cell::new(std::time::Duration::ZERO) };
         /// Runs once before the shadows of the consult mode are made; an
         /// error makes them fail.
         pub static BEFORE_SHADOWS: RefCell<Option<Fault>> = RefCell::new(None);

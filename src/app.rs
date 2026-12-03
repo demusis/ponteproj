@@ -1779,6 +1779,7 @@ impl PonteApp {
     /// goes and the exchange of the window starts again.
     fn retry_library_update(&mut self) {
         let db = self.db_path.clone();
+        self.intranet.reopen_sync_library();
         match self.store.retry_update(&db) {
             Ok(()) if self.store.consulta().is_some() => self.note_consult_state(),
             Ok(()) => {

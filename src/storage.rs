@@ -12,7 +12,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The library schema this build writes. 15 added the recursos; 16 adds the
 /// facts, proposals and run of an analysis and the proposal ids of the tasks,
@@ -77,6 +77,53 @@ pub const CONSULT_PHRASE: &str = "O acervo está aberto só para consulta: nada 
 /// holds the lock (and is updating it).
 const LOCK_REASON: &str =
     "Outra janela do Ponte está atualizando o acervo; tente de novo em instantes.";
+
+/// How long a try of the update that failed for a cause other than the lock
+/// keeps this process from trying again on its own: the proof that lets the
+/// verified copy be used again reads the whole library.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The last try, by library file, that left it only for consulting for a
+/// cause other than the lock: when it was and what it found. One per process.
+static FAILED_TRIES: std::sync::Mutex<std::collections::BTreeMap<String, (Instant, Consulta)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn clock() -> Instant {
+    #[cfg(any(test, feature = "test-support"))]
+    let now = Instant::now() + crate::idents::hooks::RETRY_CLOCK_AHEAD.with(|h| h.get());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let now = Instant::now();
+    now
+}
+
+/// What the try of the library `file` found, when it failed (not for the
+/// lock) less than [`RETRY_INTERVAL`] ago.
+fn tried_recently(file: &str) -> Option<Consulta> {
+    let tries = FAILED_TRIES.lock().unwrap_or_else(|e| e.into_inner());
+    tries
+        .get(file)
+        .filter(|(at, _)| clock().saturating_duration_since(*at) < RETRY_INTERVAL)
+        .map(|(_, consult)| consult.clone())
+}
+
+/// Notes how a try of the library `file` ended (`None`: it opened normally).
+/// The lock is never noted: the next try is not delayed for it. A library in
+/// memory (no file) is never noted.
+fn note_try(file: &str, ended: Option<&Consulta>) {
+    if file.is_empty() {
+        return;
+    }
+    let mut tries = FAILED_TRIES.lock().unwrap_or_else(|e| e.into_inner());
+    match ended {
+        None => {
+            tries.remove(file);
+        }
+        Some(consult) if !consult.lock => {
+            tries.insert(file.to_owned(), (clock(), consult.clone()));
+        }
+        Some(_) => {}
+    }
+}
 
 /// A small file beside the library that counts the failures of the update
 /// (outside SQLite, which is only readable then).
@@ -1352,18 +1399,35 @@ impl Store {
         // stays as it was), the library is NOT left closed: it opens only for
         // consulting (RF20), the person is told why, and the next opening
         // tries again.
+        let file = store.conn.path().unwrap_or_default().to_owned();
+        // A library opened again and again (`open_service`: the main computer
+        // at each request, the jobs of the window) keeps to the minute of a
+        // try that failed: it opens for consulting without another one.
+        let mut waiting = false;
         if upgrade && consult.is_none() {
-            match store.migrate_to_library_schema(path, version == 0) {
-                Ok(()) => forget_failures(path),
-                Err(error) => consult = Some(Consulta::of_update(path, &error)),
+            let recent = (!link_juntadas && version < LIBRARY_SCHEMA)
+                .then(|| tried_recently(&file))
+                .flatten();
+            if let Some(previous) = recent {
+                consult = Some(previous);
+                waiting = true;
+            } else {
+                match store.migrate_to_library_schema(path, version == 0) {
+                    Ok(()) => forget_failures(path),
+                    Err(error) => consult = Some(Consulta::of_update(path, &error)),
+                }
             }
         }
         if let Some(consult) = consult {
             // The new library made in memory (for the shadows) is whole or
             // nothing.
             ensure!(!in_memory(path), "{}", consult.reason);
+            if !waiting {
+                note_try(&file, Some(&consult));
+            }
             return store.into_consult(path, consult);
         }
+        note_try(&file, None);
         let library_schema = store
             .conn
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
@@ -1447,6 +1511,28 @@ impl Store {
         self.upgrade_notice = fresh.upgrade_notice.take();
         self.read_cache = Default::default();
         Ok(())
+    }
+
+    /// The rule of whoever keeps a library open for long, before a request
+    /// that writes (RF20): open only for consulting, it is opened again, which
+    /// tries the update again: at every request when the cause is the lock,
+    /// otherwise at most once every [`RETRY_INTERVAL`] in this process. "Tentar
+    /// de novo" does not wait ([`Store::retry_update`]). Answers whether the
+    /// library may be written now; when it may not, the request is refused by
+    /// its own entry and what waits stays where it was.
+    pub fn retry_if_due(&mut self) -> bool {
+        let Some(consult) = self.consulta.clone() else {
+            return true;
+        };
+        let file = self.conn.path().unwrap_or_default().to_owned();
+        if file.is_empty() || (!consult.lock && tried_recently(&file).is_some()) {
+            return false;
+        }
+        // A try that does not even open leaves this connection as it was.
+        if self.retry_update(Path::new(&file)).is_err() {
+            note_try(&file, Some(&consult));
+        }
+        self.consulta.is_none()
     }
 
     /// The notice of the consult mode again (the first one is told once, by

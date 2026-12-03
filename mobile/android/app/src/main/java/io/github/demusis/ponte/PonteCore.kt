@@ -8,6 +8,18 @@ class PonteCore {
     external fun init(dataDir: String, libraryKey: ByteArray, memberName: String): String
 
     /**
+     * The library open only for consulting (its update failed): "Tentar de novo" opens it again, without waiting.
+     * The three answer {"ok":true,"consulta":bool,"aviso":"..." (only while true)}.
+     */
+    external fun retryLibraryUpgrade(): String
+
+    /** The same before the exchange: tries at most once a minute, or at every call when the cause is the lock. */
+    external fun retryLibraryIfDue(): String
+
+    /** Tells the state, trying nothing. */
+    external fun libraryState(): String
+
+    /**
      * pendingPath is "" when there is no pending copy.
      * transportPath is the private working copy: the core rewrites it in place (atomically) when it changed.
      * Answer: {"ok":true,"written":bool,"bytes":N (only when written),"summary":"...","waiting":N,"conflicts":N}

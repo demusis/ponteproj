@@ -244,24 +244,18 @@ fn run() -> Result<()> {
             let _serving = ponteproj::recovery::hold_server_lock(
                 db_path.parent().context("Pasta do acervo inválida")?,
             )?;
-            let mut store = Store::open(&db_path)?;
-            // Its start saves the configuration (Host mode): a library open
-            // only to be looked at does not start, and says why.
-            if store.consulta().is_some() {
-                let notice = store.take_upgrade_notice().unwrap_or_default();
-                anyhow::bail!("O computador principal não foi iniciado. {notice}");
-            }
-            let mut config = store.load_intranet_config()?;
-            config.mode = ponteproj::intranet::IntranetMode::Host;
-            if let Some(addr) = args.get(1) {
-                config.bind_addr = addr.clone();
-            }
-            if config.cabinet_token.trim().is_empty() {
-                config.cabinet_token = ponteproj::intranet::generate_token();
-            }
-            store.save_intranet_config(&config)?;
-            let bind_addr = config.bind_addr.clone();
-            let server = ponteproj::intranet::HostServer::start(db_path, &bind_addr)?;
+            // Open only to be looked at, it does not listen yet: it says why
+            // and tries again once a minute.
+            let (server, config) = ponteproj::intranet::start_serving(
+                &db_path,
+                args.get(1).map(String::as_str),
+                |notice| {
+                    println!(
+                        "PonteProj: o computador principal ainda não foi iniciado. {notice} Nova tentativa em 60 segundos."
+                    );
+                    std::thread::sleep(ponteproj::storage::RETRY_INTERVAL);
+                },
+            )?;
             println!(
                 "PonteProj: computador principal ativo na rede interna em http://{}\nChave de acesso do gabinete: {}",
                 server.local_addr(),

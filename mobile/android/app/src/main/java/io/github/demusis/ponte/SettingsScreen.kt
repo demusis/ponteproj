@@ -92,7 +92,8 @@ internal fun SettingsScreen(
     onRemoveHolidayDay: (CustomDay) -> Unit = {},
     onCalendar: (Boolean) -> Unit = {},
     onCalendarChoice: (String) -> Unit = {},
-    onCalendarRefresh: () -> Unit = {}
+    onCalendarRefresh: () -> Unit = {},
+    onRetryLibrary: () -> Unit = {}
 ) {
     val c = Ponte.colors
     DetailScaffold(title = "Ajustes", onBack = onBack) {
@@ -107,6 +108,9 @@ internal fun SettingsScreen(
             }
 
             SectionHeader("Sincronização")
+            if (state.consultNotice.isNotEmpty()) {
+                ConsultBanner(ConsultBand(state.consultNotice, state.consultBusy, onRetryLibrary))
+            }
             FlatBlock {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {

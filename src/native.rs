@@ -580,14 +580,21 @@ pub fn handle_request(bytes: &[u8], store: &mut Store) -> (Value, Option<i64>) {
             None,
         );
     }
-    // Open only to be looked at: what would write the library is refused in
-    // the words of the notice; the reads (`ping`, `lookup`) go on.
+    // Open only to be looked at: before what writes, the update is tried
+    // again (the host keeps its library for the whole session, RF20); still
+    // so, it is refused in the words of the notice. The reads (`ping`,
+    // `lookup`) go on.
     if matches!(
         request.action.as_str(),
         "import_capture" | "import_bundle" | "import_record"
     ) {
+        store.retry_if_due();
         if let Err(refusal) = store.refuse_in_consult() {
-            return (error("library_unavailable", &format!("{refusal}")), None);
+            let mut message = refusal.to_string();
+            if let Some(consult) = store.consulta().filter(|c| c.lock) {
+                message = format!("{} {message}", consult.reason);
+            }
+            return (error("library_unavailable", &message), None);
         }
     }
     match request.action.as_str() {

@@ -146,6 +146,8 @@ internal fun MainShell(
     onArea: (Int) -> Unit = {},
     /** The filter of the list in front; null: this list has none and the icon is not drawn. */
     filter: ShellFilter? = null,
+    /** The library is open only for consulting: a fixed band under the title, with "Tentar de novo". */
+    consult: ConsultBand? = null,
     content: @Composable () -> Unit
 ) {
     val c = Ponte.colors
@@ -227,8 +229,26 @@ internal fun MainShell(
         } else {
             Spacer(Modifier.height(3.dp))
         }
+        if (consult != null) ConsultBanner(consult, maxLines = 4)
         Box(Modifier.weight(1f).fillMaxWidth()) { content() }
         BottomBar(state, onTab)
+    }
+}
+
+/** The band of the library open only for consulting. On the main screen the text is cut at [maxLines]; Ajustes shows it whole. */
+@Composable
+internal fun ConsultBanner(band: ConsultBand, maxLines: Int = Int.MAX_VALUE) {
+    val c = Ponte.colors
+    Column(
+        Modifier.fillMaxWidth().background(c.warningContainer).padding(start = 16.dp, end = 4.dp, top = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(ConsultRules.TITLE, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.warning)
+        Text(
+            band.text, Modifier.padding(end = 12.dp), fontSize = 13.sp, lineHeight = 18.sp, color = c.text,
+            maxLines = maxLines, overflow = TextOverflow.Ellipsis
+        )
+        TextAction(ConsultRules.RETRY, band.onRetry, Modifier.align(Alignment.End), enabled = !band.busy)
     }
 }
 

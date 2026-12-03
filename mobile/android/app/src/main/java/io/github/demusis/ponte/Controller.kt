@@ -290,6 +290,10 @@ internal object Controller {
         private set
     var settings by mutableStateOf(SettingsState())
         private set
+
+    /** The words of the band while the library is open only for consulting; empty otherwise. */
+    var consultNotice by mutableStateOf("")
+        private set
     var accountForm by mutableStateOf(AccountFormState())
         private set
     var setup by mutableStateOf(SetupState())
@@ -898,6 +902,7 @@ internal object Controller {
     fun render() {
         try {
             val busy = SyncRunner.running.get()
+            consultNotice = SyncRunner.consultNotice
             takeDocs()
             if (wasRunning && !busy) runEnded()
             wasRunning = busy
@@ -909,7 +914,7 @@ internal object Controller {
                 busy -> (if (text.startsWith("Preparando")) "Preparando…" else "Sincronizando…") to StatusKind.NEUTRAL
                 SyncRunner.statusError -> first to StatusKind.ERROR
                 pending -> "Alterações aguardando envio" to StatusKind.WAITING
-                text.startsWith("Sincronizado") || text.isEmpty() || text == "Pronto." ->
+                text.startsWith("Sincronizado") || text.isEmpty() || text == "Pronto." || text == ConsultRules.UPDATED ->
                     if (lastSync > 0) syncedLabel() to StatusKind.OK else "Ainda não sincronizado" to StatusKind.NEUTRAL
                 else -> first to StatusKind.WAITING
             }
@@ -973,6 +978,13 @@ internal object Controller {
         if (SyncRunner.statusError && stack.lastOrNull() != Route.Setup) {
             say(text.lineSequence().firstOrNull() ?: text, long = true)
         }
+        if (text == ConsultRules.UPDATED) say(text)
+    }
+
+    /** "Tentar de novo" of the band of the library open only for consulting. */
+    fun retryLibrary() {
+        if (!SyncRunner.retryLibrary(app)) say("Há uma operação em andamento. Tente de novo em instantes.")
+        render()
     }
 
     private fun syncedLabel(): String {
@@ -2778,6 +2790,8 @@ internal object Controller {
             mobileData = prefs.getBoolean("mobile_ok", false),
             accounts = mail.accounts,
             keyBroken = SyncRunner.keyBroken,
+            consultNotice = SyncRunner.consultNotice,
+            consultBusy = SyncRunner.running.get(),
             pending = SyncRunner.pendingFile(app).exists(),
             version = version(),
             lastStatus = SyncRunner.statusText,

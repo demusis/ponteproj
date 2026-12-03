@@ -763,6 +763,10 @@ internal data class MailState(
 }
 
 internal data class SettingsState(
+    /** The library is open only for consulting: the words of the band; empty otherwise. */
+    val consultNotice: String = "",
+    /** Something runs on the core: "Tentar de novo" waits. */
+    val consultBusy: Boolean = false,
     /** Name of the chosen Drive file, or empty when none. */
     val fileName: String = "",
     /** Its size in bytes, or -1. */

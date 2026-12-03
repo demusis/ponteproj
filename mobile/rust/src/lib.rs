@@ -25,6 +25,119 @@ const OPERATION_DAYS: i64 = 30;
 /// The one library of this app, opened by `init`.
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
+/// The data folder and the member name of the last `init`: what a library that
+/// is updated by a later try still needs (see `settle_library`).
+static PLACE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+fn place() -> Result<(PathBuf, String)> {
+    PLACE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("O acervo ficou indisponível; feche e abra o aplicativo."))?
+        .clone()
+        .context("O acervo ainda não foi aberto.")
+}
+
+/// [`with_store`] for a request that writes: the static keeps its library for
+/// as long as the process lives, so one open only for consulting is first
+/// opened again by the rule of [`Store::retry_if_due`] (N3a2). Still so, the
+/// request is refused by its own entry.
+fn with_writing_store<T>(work: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    with_store(|store| {
+        retry_upgrade(store, false)?;
+        work(store)
+    })
+}
+
+/// A library open only for consulting is opened again, which tries its update:
+/// by hand ("Tentar de novo") without waiting, otherwise by the rule.
+fn retry_upgrade(store: &mut Store, by_hand: bool) -> Result<()> {
+    if store.consulta().is_none() {
+        return Ok(());
+    }
+    let (dir, member) = place()?;
+    if by_hand {
+        store.retry_update(&dir.join("acervo.sqlite3"))?;
+    } else {
+        store.retry_if_due();
+    }
+    settle_library(store, &dir, &member)
+}
+
+/// Whether the library is open only for consulting, with the words of the
+/// notice: `{"consulta":true,"aviso":"..."}` or `{"consulta":false}`.
+fn consult_state(store: &Store) -> Value {
+    match store.consult_notice() {
+        Some(notice) => json!({"consulta": true, "aviso": notice}),
+        None => json!({"consulta": false}),
+    }
+}
+
+fn library_state() -> Result<Value> {
+    with_store(|store| Ok(consult_state(store)))
+}
+
+fn retry_library(by_hand: bool) -> Result<Value> {
+    with_store(|store| {
+        retry_upgrade(store, by_hand)?;
+        Ok(consult_state(store))
+    })
+}
+
+/// "Tentar de novo": opens the library again, which tries its update, without
+/// waiting. Answers as `libraryState`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_retryLibraryUpgrade<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    answer(&mut env, |_| retry_library(true))
+}
+
+/// The same before a request that writes (the synchronization asks before it
+/// downloads anything): at most once a minute unless the cause is the lock.
+#[no_mangle]
+pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_retryLibraryIfDue<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    answer(&mut env, |_| retry_library(false))
+}
+
+/// The state of the library, trying nothing.
+#[no_mangle]
+pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_libraryState<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    answer(&mut env, |_| library_state())
+}
+
+/// What the first opening of a library does once it may be written: makes it a
+/// member of the shared-folder mode under this phone's name and drops the old
+/// operation ids. Nothing while it is open only for consulting.
+fn settle_library(store: &mut Store, dir: &std::path::Path, member: &str) -> Result<()> {
+    if store.consulta().is_some() {
+        return Ok(());
+    }
+    let cfg = store.load_intranet_config()?;
+    if cfg.mode != IntranetMode::SharedFolder || cfg.folder_writer.is_empty() {
+        let cfg = IntranetConfig {
+            mode: IntranetMode::SharedFolder,
+            member_name: member.trim().to_owned(),
+            folder_files: vec![dir.join("ponte-sync.ponte").display().to_string()],
+            // The passphrase is typed in each session, never kept.
+            remember_folder_key: false,
+            folder_writer: uuid::Uuid::new_v4().simple().to_string(),
+            ..cfg
+        };
+        store.save_intranet_config(&cfg)?;
+    }
+    // Once per process start: the operation ids older than a month
+    // (the app asks about one only after a process death) go away.
+    let _ = store.prune_operations(OPERATION_DAYS);
+    Ok(())
+}
+
 fn with_store<T>(work: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
     let mut guard = STORE
         .lock()
@@ -125,26 +238,13 @@ fn init_core(dir: PathBuf, member: String, key: Vec<u8>) -> Result<Value> {
             // Opened as it was (its update could not be done now): said to
             // the app, which shows it; the next opening tries again.
             notice = store.take_upgrade_notice();
-            let mut cfg = store.load_intranet_config()?;
+            *PLACE
+                .lock()
+                .map_err(|_| anyhow::anyhow!("O acervo ficou indisponível."))? =
+                Some((dir.clone(), member.clone()));
             // Open only to be looked at, nothing is saved: the first
             // configuration waits for the update.
-            if store.consulta().is_none()
-                && (cfg.mode != IntranetMode::SharedFolder || cfg.folder_writer.is_empty())
-            {
-                cfg = IntranetConfig {
-                    mode: IntranetMode::SharedFolder,
-                    member_name: member.trim().to_owned(),
-                    folder_files: vec![dir.join("ponte-sync.ponte").display().to_string()],
-                    // The passphrase is typed in each session, never kept.
-                    remember_folder_key: false,
-                    folder_writer: uuid::Uuid::new_v4().simple().to_string(),
-                    ..cfg
-                };
-                store.save_intranet_config(&cfg)?;
-            }
-            // Once per process start: the operation ids older than a month
-            // (the app asks about one only after a process death) go away.
-            let _ = store.prune_operations(OPERATION_DAYS);
+            settle_library(&mut store, &dir, &member)?;
             *guard = Some(store);
         }
         // A library open only for consulting says so at EVERY `init`, not
@@ -182,7 +282,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
         let pending = text(env, &pending_path)?;
         let key = text(env, &passphrase)?;
         anyhow::ensure!(!key.is_empty(), "Digite a frase-senha da sincronização.");
-        with_store(|store| sync_paths(store, &path, &pending, &key))
+        with_writing_store(|store| sync_paths(store, &path, &pending, &key))
     })
 }
 
@@ -439,7 +539,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_saveNote<'local>(
 ) -> jstring {
     answer(&mut env, |env| {
         let note = text(env, &note)?;
-        with_store(|store| {
+        with_writing_store(|store| {
             store.save_note(document_id, &note)?;
             Ok(json!({}))
         })
@@ -489,7 +589,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_dismissRenumberNot
     id: jlong,
 ) -> jstring {
     answer(&mut env, |_| {
-        with_store(|store| {
+        with_writing_store(|store| {
             store.dismiss_renumber_notice(id)?;
             Ok(json!({ "remaining": store.pending_renumber_notices()?.len() }))
         })
@@ -782,7 +882,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_completeTask<'loca
     task_id: jlong,
 ) -> jstring {
     answer(&mut env, |_| {
-        with_store(|store| {
+        with_writing_store(|store| {
             store.complete_task(task_id)?;
             Ok(json!({}))
         })
@@ -796,7 +896,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_reopenTask<'local>
     task_id: jlong,
 ) -> jstring {
     answer(&mut env, |_| {
-        with_store(|store| {
+        with_writing_store(|store| {
             store.reopen_task(task_id)?;
             Ok(json!({}))
         })
@@ -816,7 +916,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_createTask<'local>
 ) -> jstring {
     answer(&mut env, |env| {
         let input = json_arg(env, &task_json_text)?;
-        with_store(|store| create_task(store, &input))
+        with_writing_store(|store| create_task(store, &input))
     })
 }
 
@@ -1134,7 +1234,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_createCategory<'lo
 ) -> jstring {
     answer(&mut env, |env| {
         let name = text(env, &name)?;
-        with_store(|store| create_category(store, &name, color))
+        with_writing_store(|store| create_category(store, &name, color))
     })
 }
 
@@ -1149,7 +1249,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_setDocumentCategor
     answer(&mut env, |env| {
         let uids = uid_list(&json_arg(env, &uids_json)?)
             .context("Dados inválidos vindos do aplicativo.")?;
-        with_store(|store| set_document_categories(store, document_id, &uids, version))
+        with_writing_store(|store| set_document_categories(store, document_id, &uids, version))
     })
 }
 
@@ -1400,7 +1500,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_saveProject<'local
 ) -> jstring {
     answer(&mut env, |env| {
         let input = json_arg(env, &project_json_text)?;
-        with_store(|store| save_project(store, &input))
+        with_writing_store(|store| save_project(store, &input))
     })
 }
 
@@ -1412,7 +1512,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_deleteProject<'loc
 ) -> jstring {
     answer(&mut env, |env| {
         let uid = text(env, &uid)?;
-        with_store(|store| delete_project(store, &uid))
+        with_writing_store(|store| delete_project(store, &uid))
     })
 }
 
@@ -1487,7 +1587,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_setHolidays<'local
 ) -> jstring {
     answer(&mut env, |env| {
         let chosen = text(env, &text_lines)?;
-        with_store(|store| save_holidays(store, &chosen))
+        with_writing_store(|store| save_holidays(store, &chosen))
     })
 }
 
@@ -1580,7 +1680,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_deleteTask<'local>
 ) -> jstring {
     answer(&mut env, |env| {
         let read = text(env, &read)?;
-        with_store(|store| delete_task(store, task_id, version, &read))
+        with_writing_store(|store| delete_task(store, task_id, version, &read))
     })
 }
 
@@ -1591,7 +1691,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_restoreTask<'local
     _class: JClass<'local>,
     task_id: jlong,
 ) -> jstring {
-    answer(&mut env, |_| with_store(|store| restore_task(store, task_id)))
+    answer(&mut env, |_| with_writing_store(|store| restore_task(store, task_id)))
 }
 
 /// One task as the task screen reads it.
@@ -1613,7 +1713,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_saveTask<'local>(
 ) -> jstring {
     answer(&mut env, |env| {
         let input = json_arg(env, &task_json_text)?;
-        with_store(|store| save_task(store, &input))
+        with_writing_store(|store| save_task(store, &input))
     })
 }
 
@@ -1629,7 +1729,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_relinkTask<'local>
 ) -> jstring {
     answer(&mut env, |env| {
         let read = text(env, &read)?;
-        with_store(|store| relink_task(store, task_id, document_id, version, &read))
+        with_writing_store(|store| relink_task(store, task_id, document_id, version, &read))
     })
 }
 
@@ -1809,7 +1909,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_createPhotoRecord<
     answer(&mut env, |env| {
         let mut input = json_arg(env, &fields_json)?;
         let image = text(env, &image_path)?;
-        with_store(|store| {
+        with_writing_store(|store| {
             create_photo_record(store, &mut input, &image)
         })
     })
@@ -2061,7 +2161,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_createRecord<'loca
     answer(&mut env, |env| {
         let input = json_arg(env, &fields_json)?;
         let file = text(env, &file_path)?;
-        with_store(|store| create_record(store, &input, &file))
+        with_writing_store(|store| create_record(store, &input, &file))
     })
 }
 
@@ -2085,7 +2185,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_attachFile<'local>
         let name = text(env, &name)?;
         let description = text(env, &description)?;
         let options = text(env, &options_json)?;
-        with_store(|store| attach_file_with(store, document_id, &path, &name, &description, &options))
+        with_writing_store(|store| attach_file_with(store, document_id, &path, &name, &description, &options))
     })
 }
 
@@ -2246,7 +2346,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_createRecordFromCa
 ) -> jstring {
     answer(&mut env, |env| {
         let input = json_arg(env, &fields_json)?;
-        with_store(|store| create_record_from_card(store, card_id, &input))
+        with_writing_store(|store| create_record_from_card(store, card_id, &input))
     })
 }
 
@@ -2261,7 +2361,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_attachFromCard<'lo
 ) -> jstring {
     answer(&mut env, |env| {
         let options = text(env, &options_json)?;
-        with_store(|store| attach_from_card(store, card_id, document_id, &options))
+        with_writing_store(|store| attach_from_card(store, card_id, document_id, &options))
     })
 }
 
@@ -2272,7 +2372,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_discardCard<'local
     _class: JClass<'local>,
     card_id: jlong,
 ) -> jstring {
-    answer(&mut env, |_| with_store(|store| discard_card(store, card_id)))
+    answer(&mut env, |_| with_writing_store(|store| discard_card(store, card_id)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2467,7 +2567,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_registerFollowUp<'
 ) -> jstring {
     answer(&mut env, |env| {
         let input = json_arg(env, &json_text)?;
-        with_store(|store| register_follow_up(store, &input))
+        with_writing_store(|store| register_follow_up(store, &input))
     })
 }
 
@@ -2480,7 +2580,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_scheduleFollowUp<'
 ) -> jstring {
     answer(&mut env, |env| {
         let input = json_arg(env, &json_text)?;
-        with_store(|store| schedule_follow_up(store, &input))
+        with_writing_store(|store| schedule_follow_up(store, &input))
     })
 }
 
@@ -2981,7 +3081,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_saveMailAccount<'l
 ) -> jstring {
     answer(&mut env, |env| {
         let input = json_arg(env, &account_json)?;
-        with_store(|store| {
+        with_writing_store(|store| {
             let str_of = |key: &str| input[key].as_str().unwrap_or("").to_owned();
             let mut account = ponteproj::imap::MailAccount {
                 uid: str_of("uid"),
@@ -3017,7 +3117,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_deleteMailAccount<
 ) -> jstring {
     answer(&mut env, |env| {
         let uid = text(env, &uid)?;
-        with_store(|store| {
+        with_writing_store(|store| {
             store.delete_mail_account(&uid)?;
             Ok(json!({}))
         })
@@ -3113,7 +3213,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_importMail<'local>
             name: account.name.clone(),
             address: account.user.trim().to_owned(),
         };
-        let results = with_store(|store| {
+        let results = with_writing_store(|store| {
             Ok(fetched
                 .into_iter()
                 .map(|(message_uid, bytes)| {

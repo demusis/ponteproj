@@ -103,7 +103,9 @@ internal fun AppRoot() {
                 onStatus = c::showStatus,
                 onSearch = c::openSearch,
                 onArea = c::selectSegment,
-                filter = shellFilter
+                filter = shellFilter,
+                consult = if (c.consultNotice.isEmpty()) null
+                    else ConsultBand(c.consultNotice, c.shell.syncing, c::retryLibrary)
             ) {
                 holder.SaveableStateProvider("tab:" + c.tab) {
                     // Pull the list down to sync, wherever a sync makes sense (E-mail has its own list and button).
@@ -342,7 +344,7 @@ private fun RouteScreen(route: Route) {
             onHolidayState = c::setHolidayState, onAddHolidayDay = c::addHolidayDay,
             onRemoveHolidayDay = c::removeHolidayDay,
             onCalendar = c::setCalendarEnabled, onCalendarChoice = c::chooseCalendar,
-            onCalendarRefresh = c::refreshCalendars
+            onCalendarRefresh = c::refreshCalendars, onRetryLibrary = c::retryLibrary
         )
         is Route.Account -> AccountFormScreen(
             state = c.accountForm, onBack = c::back, onSave = c::saveAccount, onDelete = c::askDeleteAccount

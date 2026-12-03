@@ -81,9 +81,9 @@ internal object SyncRunner {
     @Volatile var keyBroken = false
 
     /**
-     * What the core said at the last `init` when the library is open only for consulting (its update to the
-     * new schema failed): empty otherwise. While it is not empty nothing is downloaded, uploaded or written,
-     * and the screen says it; the retry button belongs to the next step of the design.
+     * What the core last said when the library is open only for consulting (its update to the new schema
+     * failed): empty otherwise. While it is not empty nothing is downloaded or uploaded, the writes are refused
+     * by the core, and the screens show it in a band with "Tentar de novo" ([retryLibrary]).
      */
     @Volatile var consultNotice = ""
     @Volatile var statusText = ""
@@ -117,6 +117,7 @@ internal object SyncRunner {
             } catch (e: Throwable) {
                 setStatus(PhoneWords.explain(e, fail, driveFile = true), true)
             } finally {
+                followConsult()
                 running.set(false)
                 changed()
             }
@@ -135,6 +136,8 @@ internal object SyncRunner {
             } catch (e: Throwable) {
                 val m = PhoneWords.explain(e, fail)
                 main.post { try { err(m) } catch (_: Throwable) { } }
+            } finally {
+                if (followConsult()) changed()
             }
         }
     }
@@ -153,6 +156,55 @@ internal object SyncRunner {
             } catch (e: Throwable) {
                 val m = PhoneWords.explain(e, fail)
                 main.post { try { err(m) } catch (_: Throwable) { } }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ library open only for consulting
+
+    /** Takes what the core answered about the library; true when it has just become writable. */
+    private fun takeConsult(answer: JSONObject): Boolean {
+        val before = consultNotice
+        consultNotice = ConsultRules.after(
+            answer.optBoolean("consulta", false), PhoneWords.adapt(answer.optString("aviso", "")), before
+        )
+        return before.isNotEmpty() && consultNotice.isEmpty()
+    }
+
+    /**
+     * After work on the worker: a write made the core try the update again, and it may have worked. Only reads
+     * the state, and only while the band is up. True when the band has just gone.
+     */
+    private fun followConsult(): Boolean {
+        if (consultNotice.isEmpty()) return false
+        return try {
+            val gone = takeConsult(check(core.libraryState()))
+            if (gone) refreshDocs()
+            gone
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** What the opening could not do while the library was only for consulting. */
+    private fun libraryUpdated(ctx: Context) {
+        adoptHolidays(ctx)
+        refreshDocs()
+    }
+
+    /** "Tentar de novo": the update of the library again, now. False when another task is running. */
+    fun retryLibrary(ctx: Context): Boolean {
+        val app = ctx.applicationContext
+        if (running.get()) return false
+        setStatus("Preparando…", false)
+        return submit(OPEN_FAILED) {
+            if (takeConsult(check(core.retryLibraryUpgrade()))) {
+                libraryUpdated(app)
+                setStatus(ConsultRules.UPDATED, false)
+            } else if (consultNotice.isNotEmpty()) {
+                setStatus(consultNotice, true)
+            } else {
+                setStatus("Pronto.", false)
             }
         }
     }
@@ -322,8 +374,10 @@ internal object SyncRunner {
         val pendings = SyncIo.pendingCopies(pending.parentFile ?: ctx.filesDir)
         SyncIo.withCleanup(listOf(work)) {
             if (!ready) throw CoreException("O acervo ainda não está pronto. Espere um instante e tente de novo.")
-            // Open only for consulting: the Drive file is not even downloaded (the core would refuse after
-            // it, and an access error could hide the reason), and the note typed stays where it is.
+            // Open only for consulting: the update is tried again first (also by the exchange in the
+            // background). Still so, the Drive file is not even downloaded (the core would refuse after it,
+            // and an access error could hide the reason), and the note typed and the pending copies stay.
+            if (consultNotice.isNotEmpty() && takeConsult(check(core.retryLibraryIfDue()))) libraryUpdated(ctx)
             if (consultNotice.isNotEmpty()) throw CoreException(consultNotice)
             if (note != null) check(core.saveNote(note.first, note.second))
 
