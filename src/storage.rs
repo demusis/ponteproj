@@ -219,6 +219,11 @@ fn note_failure(db: &Path, reason: &str) -> u32 {
 
 /// The update worked: the count of failures goes away.
 fn forget_failures(db: &Path) {
+    // A library in memory has no note beside it (and the name would be
+    // looked for in the working folder).
+    if db == Path::new(":memory:") {
+        return;
+    }
     let _ = std::fs::remove_file(failures_path(db));
 }
 
@@ -1133,6 +1138,13 @@ impl Store {
             (PRE_LIBRARY_SCHEMA..=LIBRARY_SCHEMA).contains(&version),
             "O acervo não está na versão desta cópia do Ponte (abra o Ponte e deixe-o atualizar o acervo antes de exportar)."
         );
+        // In this order: the functions, the shadows of what an older library
+        // lacks, `query_only` (which would refuse them).
+        register_passage_function(&conn)?;
+        if version < LIBRARY_SCHEMA {
+            crate::consult_shadows::install(&conn)?;
+        }
+        conn.pragma_update(None, "query_only", "ON")?;
         Ok(Self {
             conn,
             suppress_remote: true,
@@ -1394,13 +1406,16 @@ impl Store {
     /// What the opening does once it is settled that the library is open only
     /// to be looked at, in this order: the steps of the opening that write
     /// were not run; a library the update left before 21 is stamped 21 (its
-    /// earlier steps are in place); the person is told once; then
-    /// `query_only` closes every write, whoever tries it.
+    /// earlier steps are in place); the person is told once; the shadows of
+    /// what the library lacks are made (the SQL functions are registered
+    /// since the start); then `query_only` closes every write, whoever tries
+    /// it.
     fn into_consult(mut self, path: &Path, consult: Consulta) -> Result<Self> {
         if consult.failures > 0 {
             let _ = self.stamp_pre_library();
         }
         self.upgrade_notice = Some(consult.notice(path));
+        crate::consult_shadows::install(&self.conn)?;
         self.conn.pragma_update(None, "query_only", "ON")?;
         self.consulta = Some(consult);
         Ok(self)

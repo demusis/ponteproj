@@ -21,6 +21,8 @@ pub mod cli_output;
 /// `--sync`: the exchange with the shared folders without the window.
 #[cfg(feature = "desktop")]
 pub mod cli_sync;
+/// The shadows of schema 23 over a library read as it is (consult mode).
+mod consult_shadows;
 /// The comparable content of a record and of a task, and its SHA-256.
 #[cfg(feature = "desktop")]
 pub mod content_digest;
@@ -235,12 +237,12 @@ pub mod mapper;
 /// Tests only: the live heap bytes of the thread (a global allocator that counts).
 #[cfg(test)]
 mod mem_probe;
-/// N3a: the library at schema 23 and the consult mode (tests only).
-#[cfg(test)]
-mod n3a_tests;
 /// N3a1: the shadows of schema 23 in consult mode (tests only).
 #[cfg(test)]
 mod n3a1_tests;
+/// N3a: the library at schema 23 and the consult mode (tests only).
+#[cfg(test)]
+mod n3a_tests;
 /// N3a, review: the findings of the independent review (tests only).
 #[cfg(test)]
 mod n3ar_tests;
