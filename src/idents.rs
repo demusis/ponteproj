@@ -1985,6 +1985,11 @@ pub mod hooks {
             .count()
     }
 
+    /// Main computers (by library file) that answer `Ping` as a Ponte that
+    /// does not check the frame of an edit (0.53).
+    pub static WITHOUT_FRAME_CHECK: std::sync::Mutex<Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
     type MutateHook = Box<dyn FnOnce(&mut crate::storage::Store) + Send>;
 
     /// Runs once on the main computer of that library file, when a change

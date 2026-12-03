@@ -2961,15 +2961,7 @@ mod tests {
         edit(&mut p.b, "Registro compartilhado", "Texto de B");
         create(&mut p.a, "Registro novo de A", "Texto novo");
         sync(&mut p.a);
-        for e in p.b.list_offline_outbox().unwrap() {
-            eprintln!("QUEUE {e:?}");
-        }
-        eprintln!(
-            "B {:?} {:?}",
-            crate::idents::origin(&p.b.conn),
-            p.b.load_intranet_config().unwrap()
-        );
-        eprintln!("R {:?}", sync(&mut p.b));
+        sync(&mut p.b);
         assert_eq!(card_texts(&p.b), vec![("Texto de B".to_owned(), true)]);
         let n = number_of(&p.b, "Registro compartilhado").unwrap();
         assert_eq!(text_of(&p.b, &n), "Texto compartilhado");
@@ -3191,6 +3183,184 @@ mod tests {
         }
         p.b.resolve_sync_conflict(stored.id, crate::intranet::ConflictResolution::KeepHost)
             .unwrap();
+    }
+
+    /// A card made by this version for an edit that names no record is not
+    /// applied again either, and does not say it comes from an older one.
+    #[test]
+    fn f4a_a_card_of_this_version_does_not_blame_an_older_one() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        edit(&mut p.b, "Registro compartilhado", "Texto de B");
+        let entry = p.b.list_offline_outbox().unwrap().remove(0);
+        assert!(entry.refs.is_none(), "the scenario");
+        let card = crate::intranet::build_sync_conflict(
+            &entry,
+            "Recusada agora.",
+            None,
+            crate::intranet::Named::InCopy,
+        );
+        crate::intranet::insert_conflict(&p.b.conn, &card).unwrap();
+        let card = p.b.list_sync_conflicts().unwrap().remove(0);
+        let error =
+            p.b.resolve_sync_conflict(card.id, crate::intranet::ConflictResolution::KeepLocal)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("não diz com certeza"), "{error}");
+        assert!(!error.contains("versão anterior"), "{error}");
+    }
+
+    /// The copy matched is the same, but the row the form opened on holds
+    /// another record now: refused.
+    #[test]
+    fn f4a_form_refuses_a_row_that_changed_identity_in_the_same_frame() {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        let id = id_of(&p.b, "Registro compartilhado");
+        let opened = p.b.manual_record_ref(id).unwrap();
+        let changed = p
+            .b
+            .conn
+            .execute(
+                "UPDATE item_ident SET ident='outra-identidade' WHERE kind='document' AND row_id=?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the scenario");
+        let error =
+            p.b.update_manual_document_expecting(
+                id,
+                Some(&opened),
+                &fields("Registro compartilhado", "Perdido"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("O registro mudou ao sincronizar"), "{error}");
+    }
+
+    /// A main computer that does not say it checks frames (0.53) would apply
+    /// an edit without proofs by its number: it is never sent one.
+    #[test]
+    fn f4a_team_old_main_computer_never_gets_an_unproven_edit() {
+        let mut t = team_with(&["Primeiro"]);
+        crate::idents::hooks::WITHOUT_FRAME_CHECK
+            .lock()
+            .unwrap()
+            .push(t.db.clone());
+        // Queued without connection.
+        t.offline();
+        edit(&mut t.client, "Primeiro", "Texto da fila");
+        legacy_team_queue(&mut t);
+        t.online();
+        t.client.sync_from_host(false).unwrap();
+        assert_eq!(
+            card_texts(&t.client),
+            vec![("Texto da fila".to_owned(), true)]
+        );
+        assert!(t.client.list_offline_outbox().unwrap().is_empty());
+        // Made while connected.
+        t.client
+            .conn
+            .execute("UPDATE ident_state SET origin='provisional' WHERE id=1", [])
+            .unwrap();
+        let id = id_of(&t.client, "Primeiro");
+        let error = t
+            .client
+            .update_manual_document(id, &fields("Primeiro", "Texto na hora"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("versão anterior"), "{error}");
+        assert_eq!(card_texts(&t.client).len(), 2);
+        assert_eq!(crate::idents::hooks::rpc_count(&t.db, "Mutate"), 0);
+        let n = number_of(&t.host, "Primeiro").unwrap();
+        assert_eq!(text_of(&t.host, &n), "Texto compartilhado");
+    }
+
+    /// A folder at format 8 whose guard of A holds a note the folder lost:
+    /// another computer (`writes` changes) wrote over it from an older copy.
+    fn guard_with_a_lost_note(trash_there: bool, b_writes: usize) -> (Pair, i64) {
+        let mut p = pair_with(&["Registro compartilhado"]);
+        let drive = drive_of(&p.a);
+        let old = std::fs::read(&drive).unwrap();
+        let on_a = id_of(&p.a, "Registro compartilhado");
+        p.a.save_note(on_a, "Nota de A").unwrap();
+        sync(&mut p.a);
+        if b_writes == 1 {
+            create(&mut p.a, "Outro de A", "Texto");
+            sync(&mut p.a);
+        }
+        std::fs::write(&drive, old).unwrap();
+        if trash_there {
+            let on_b = id_of(&p.b, "Registro compartilhado");
+            p.b.trash_item(crate::trash::Target {
+                kind: crate::trash::Kind::Document,
+                id: on_b,
+            })
+            .unwrap();
+            sync(&mut p.b);
+        }
+        for n in 0..b_writes {
+            create(&mut p.b, &format!("Registro de B {n}"), "Texto");
+            sync(&mut p.b);
+        }
+        (p, on_a)
+    }
+
+    #[test]
+    fn f4a_a_refused_change_of_the_guard_never_blocks_the_promotion() {
+        let (mut p, _) = guard_with_a_lost_note(true, 1);
+        // B wrote twice (the trash and a record), A once more than the base.
+        promotion(true);
+        let report = try_sync(&mut p.a);
+        let again = try_sync(&mut p.a);
+        promotion(false);
+        let report = report.unwrap();
+        assert!(report.promoted, "{:?}", report.promotion_wait);
+        again.unwrap();
+        let cards = p.a.list_sync_conflicts().unwrap();
+        assert!(
+            cards.iter().any(|c| matches!(
+                &c.mutation,
+                crate::intranet::IntranetMutation::SaveNote { note, .. } if note == "Nota de A"
+            )),
+            "{cards:?}"
+        );
+    }
+
+    #[test]
+    fn f4a_a_newer_guard_is_merged_into_the_promotion() {
+        let (mut p, _) = guard_with_a_lost_note(false, 1);
+        promotion(true);
+        let report = try_sync(&mut p.a);
+        promotion(false);
+        let report = report.unwrap();
+        assert!(report.promoted, "{:?}", report.promotion_wait);
+        let on_a = id_of(&p.a, "Registro compartilhado");
+        assert_eq!(p.a.load_document(on_a).unwrap().note, "Nota de A");
+        assert!(number_of(&p.a, "Registro de B 0").is_some());
+    }
+
+    /// A translation left by a queue sent halfway to a main computer says
+    /// nothing in a folder: a change that needs it is a card.
+    #[test]
+    fn f4a_translations_of_a_team_never_move_a_folder_change() {
+        let mut p = pair_with(&["Primeiro", "Segundo"]);
+        let first = id_of(&p.b, "Primeiro");
+        let second = id_of(&p.b, "Segundo");
+        p.b.save_note(first, "Nota do primeiro").unwrap();
+        p.b.conn
+            .execute(
+                "INSERT INTO offline_id_map(kind,local_id,target_id) VALUES('document',?1,?2)",
+                [first, second],
+            )
+            .unwrap();
+        promotion(true);
+        let report = try_sync(&mut p.b);
+        let next = try_sync(&mut p.b);
+        promotion(false);
+        report.unwrap();
+        next.unwrap();
+        let on = |title: &str| p.b.load_document(id_of(&p.b, title)).unwrap().note;
+        assert_eq!(on("Segundo"), "", "never the other record");
+        assert_eq!(p.b.list_sync_conflicts().unwrap().len(), 1);
     }
 
     // ---- F4a: format 8 is only read to be promoted --------------------------
