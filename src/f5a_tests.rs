@@ -687,6 +687,102 @@ fn f5a_files_of_a_refused_confirmation_stay_in_its_card() {
     assert_eq!(mails(&b).len(), 2);
 }
 
+/// A refused confirmation takes to its card only the files of the record it
+/// confirmed: a later message with the same signature keeps its own. The card
+/// holds every file of the message, those the record already had too.
+#[test]
+fn f5a_refused_confirmation_takes_only_the_files_of_its_record() {
+    let (_dir, _path, mut a, mut b) = two();
+    // The record already has the first file of the message.
+    let old = a
+        .import_capture(&legacy_capture(&m2(), false, true))
+        .unwrap()
+        .document_id;
+    let first = &parse(&m2()).unwrap().attachments[0];
+    let description = format!("Anexo do e-mail ({})", first.mime);
+    a.add_attachment(Owner::Document(old), &first.name, &description, &first.data)
+        .unwrap();
+    fsync(&mut a);
+    fsync(&mut b);
+    for (store, choice) in [
+        (&mut a, ConflictResolution::KeepLocal),
+        (&mut b, ConflictResolution::Merge),
+    ] {
+        store.import_eml_bytes(&m2()).unwrap_err();
+        let card = question(store);
+        store.resolve_sync_conflict(card.id, choice).unwrap();
+    }
+    // Another message, with the very same bytes as a file of the first.
+    let other = String::from_utf8(eml("Outro assunto", "tres", &[("a.pdf", "anexo a")]))
+        .unwrap()
+        .replace(MID, "f5a-outro@exemplo.org");
+    let n = b
+        .import_eml_bytes(other.as_bytes())
+        .unwrap()
+        .receipt
+        .document_id;
+    let number = b.load_document(n).unwrap().capture.document_number;
+    fsync(&mut a);
+    fsync(&mut b);
+    fsync(&mut a);
+    let card = question(&b);
+    let mut kept: Vec<String> = card
+        .mail
+        .as_ref()
+        .unwrap()
+        .files
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["a.pdf", "b.pdf"]);
+    b.resolve_sync_conflict(card.id, ConflictResolution::KeepHost)
+        .unwrap();
+    fsync(&mut b);
+    fsync(&mut a);
+    for (who, store) in [("A", &a), ("B", &b)] {
+        let theirs = mails(store)
+            .into_iter()
+            .find(|m| {
+                let capture = store.load_document(m.0).unwrap().capture;
+                capture.metadata["mail_message_id"] == "f5a-outro@exemplo.org"
+            })
+            .unwrap_or_else(|| panic!("{who}: {number} is gone"));
+        assert_eq!(files(store, theirs.0), ["a.pdf"], "{who}");
+    }
+}
+
+/// With older changes still waiting, "É a mesma" asks to synchronize first.
+#[test]
+fn f5a_team_confirmation_behind_the_queue_asks_to_synchronize() {
+    let mut t = Team::new();
+    t.host
+        .import_capture(&legacy_capture(&m2(), false, true))
+        .unwrap();
+    t.client.sync_from_host(true).unwrap();
+    t.client.import_eml_bytes(&m2()).unwrap_err();
+    let card = question(&t.client);
+    t.offline();
+    t.client
+        .set_library_setting(
+            "holidays", "uf SP
+",
+        )
+        .unwrap();
+    t.online();
+    assert!(!t.client.list_offline_outbox().unwrap().is_empty());
+    let told = t
+        .client
+        .resolve_sync_conflict(card.id, ConflictResolution::Merge)
+        .unwrap_err()
+        .to_string();
+    assert!(told.contains("Sincronize primeiro"), "{told}");
+    t.client.sync_from_host(false).unwrap();
+    t.client
+        .resolve_sync_conflict(card.id, ConflictResolution::Merge)
+        .unwrap();
+}
+
 /// Parts that are not base64 travel with either line end.
 #[test]
 fn f5a_digest_ignores_line_ends_of_parts_sent_as_text() {
