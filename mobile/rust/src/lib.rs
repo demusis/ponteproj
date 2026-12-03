@@ -6601,6 +6601,119 @@ mod tests {
         }
     }
 
+    /// N3a2: the phone whose update fails keeps the band; "Tentar de novo"
+    /// while the cause is there keeps it, a write tries again at most once a
+    /// minute, and without the cause the library opens normally. What waits
+    /// to be sent is untouched in both states.
+    #[test]
+    fn n3a2_phone_consult_notice_and_retry() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        let path = dir.0.join("acervo.sqlite3");
+        {
+            let phone = open(&dir.0, "acervo.sqlite3", "Celular de teste");
+            drop(phone);
+        }
+        {
+            let mut phone = Store::open(&path).unwrap();
+            let fixture = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/capture.json"
+            );
+            let capture: ponteproj::model::Capture =
+                serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+            let id = phone.import_capture(&capture).unwrap().document_id;
+            phone.save_note(id, "Nota à espera de envio").unwrap();
+        }
+        ponteproj::idents::test_support::downgrade_to_22(&path).unwrap();
+        let pending = dir.0.join("pendente.ponte");
+        std::fs::write(&pending, b"copia pendente do celular").unwrap();
+        let queued = || {
+            Store::open_read_only(&path)
+                .unwrap()
+                .list_offline_outbox()
+                .unwrap()
+                .len()
+        };
+        let waiting = queued();
+        assert!(waiting > 0);
+        let fail = || {
+            ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(|_: &std::path::Path| {
+                    anyhow::bail!("falha injetada (teste)")
+                }))
+            })
+        };
+        let armed = || {
+            ponteproj::idents::hooks::BEFORE_MIGRATION_COMMIT
+                .with(|h| h.borrow_mut().take())
+                .is_some()
+        };
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        fail();
+        let first = init_core(dir.0.clone(), "Celular de teste".into(), vec![0; 32]).unwrap();
+        assert!(!armed());
+        assert_eq!(first["consulta"], json!(true), "{first}");
+
+        // A write right after: within the minute, no new try; refused.
+        fail();
+        let refused =
+            with_writing_store(|store| sync_paths(store, "nao-existe.ponte", "", KEY)).unwrap_err();
+        assert!(armed(), "nenhuma nova tentativa dentro de um minuto");
+        assert!(
+            format!("{refused:#}").contains("só para consulta"),
+            "{refused:#}"
+        );
+
+        // By hand, with the cause still there: tried, and the band stays.
+        fail();
+        let again = retry_library(true).unwrap();
+        assert!(!armed(), "o botão tenta sempre");
+        assert_eq!(again["consulta"], json!(true), "{again}");
+        assert!(again["aviso"]
+            .as_str()
+            .unwrap_or("")
+            .contains("só para consulta"));
+        assert_eq!(library_state().unwrap()["consulta"], json!(true));
+        assert_eq!(queued(), waiting);
+        assert_eq!(
+            std::fs::read(&pending).unwrap(),
+            b"copia pendente do celular"
+        );
+
+        // By hand, without it: the library opens normally.
+        let done = retry_library(true).unwrap();
+        assert_eq!(done["consulta"], json!(false), "{done}");
+        assert_eq!(library_state().unwrap()["consulta"], json!(false));
+        with_writing_store(|store| {
+            store.refuse_in_consult()?;
+            assert_eq!(store.list_offline_outbox()?.len(), waiting);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&pending).unwrap(),
+            b"copia pendente do celular"
+        );
+
+        // A minute after a failure, a write tries by itself and goes on.
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ponteproj::idents::test_support::downgrade_to_22(&path).unwrap();
+        fail();
+        init_core(dir.0.clone(), "Celular de teste".into(), vec![0; 32]).unwrap();
+        ponteproj::idents::hooks::RETRY_CLOCK_AHEAD
+            .with(|h| h.set(std::time::Duration::from_secs(61)));
+        with_writing_store(|store| store.refuse_in_consult()).unwrap();
+        ponteproj::idents::hooks::RETRY_CLOCK_AHEAD.with(|h| h.set(Default::default()));
+        assert_eq!(
+            ponteproj::idents::test_support::user_version(&path).unwrap(),
+            23
+        );
+        assert_eq!(queued(), waiting);
+        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     // ---------------------------------------------------------- F2b --
 
     fn promote_on() {

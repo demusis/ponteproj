@@ -17102,6 +17102,11 @@ fn option_card(ui: &mut egui::Ui, selected: bool, title: &str, line: &str) -> bo
     choice.clicked()
 }
 
+/// N3a2: the synchronization worker tries the update again (tests only).
+#[cfg(all(test, feature = "desktop"))]
+#[path = "n3a2_sync_tests.rs"]
+mod n3a2_sync_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -240,6 +240,9 @@ mod mem_probe;
 /// N3a1: the shadows of schema 23 in consult mode (tests only).
 #[cfg(test)]
 mod n3a1_tests;
+/// N3a2: the consult mode outside the window tries again (tests only).
+#[cfg(test)]
+mod n3a2_tests;
 /// N3a: the library at schema 23 and the consult mode (tests only).
 #[cfg(test)]
 mod n3a_tests;
