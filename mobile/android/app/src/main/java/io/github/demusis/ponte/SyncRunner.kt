@@ -196,8 +196,8 @@ internal object SyncRunner {
     fun retryLibrary(ctx: Context): Boolean {
         val app = ctx.applicationContext
         if (running.get()) return false
-        setStatus("Preparando…", false)
         return submit(OPEN_FAILED) {
+            setStatus("Preparando…", false)
             if (takeConsult(check(core.retryLibraryUpgrade()))) {
                 libraryUpdated(app)
                 setStatus(ConsultRules.UPDATED, false)

@@ -66,7 +66,7 @@ fn retry_upgrade(store: &mut Store, by_hand: bool) -> Result<()> {
 /// Whether the library is open only for consulting, with the words of the
 /// notice: `{"consulta":true,"aviso":"..."}` or `{"consulta":false}`.
 fn consult_state(store: &Store) -> Value {
-    match store.consult_notice() {
+    match store.phone_consult_notice() {
         Some(notice) => json!({"consulta": true, "aviso": notice}),
         None => json!({"consulta": false}),
     }
@@ -246,17 +246,19 @@ fn init_core(dir: PathBuf, member: String, key: Vec<u8>) -> Result<Value> {
             // configuration waits for the update.
             settle_library(&mut store, &dir, &member)?;
             *guard = Some(store);
+        } else if let Some(store) = guard.as_mut() {
+            // The screen opened again in the same process: a library still
+            // only for consulting is tried again, by the rule.
+            retry_upgrade(store, false)?;
         }
         // A library open only for consulting says so at EVERY `init`, not
         // only at the first: the first may have been made by a process the
         // alarm woke, which uses only `ok`, and the screen that opens next in
         // the same process must not say "Pronto." over a library that
         // refuses to write.
-        let consult = guard.as_ref().and_then(|store| store.consult_notice());
+        let consult = guard.as_ref().and_then(|store| store.phone_consult_notice());
         Ok(match (notice, consult) {
-            (notice, Some(again)) => {
-                json!({ "aviso": notice.unwrap_or(again), "consulta": true })
-            }
+            (_, Some(words)) => json!({ "aviso": words, "consulta": true }),
             (Some(text), None) => json!({ "aviso": text }),
             (None, None) => json!({}),
         })
@@ -6755,6 +6757,11 @@ mod tests {
         let first = init_core(dir.0.clone(), "Celular de teste".into(), vec![0; 32]).unwrap();
         assert!(!armed());
         assert_eq!(first["consulta"], json!(true), "{first}");
+        let words = first["aviso"].as_str().unwrap_or("");
+        assert!(
+            words.contains("Tentar de novo") && !words.contains("abra o Ponte"),
+            "{words}"
+        );
 
         // A write right after: within the minute, no new try; refused.
         fail();

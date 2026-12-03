@@ -1089,3 +1089,32 @@ fn n3a_every_writing_entry_refuses_in_consult() {
     assert_eq!(version(&path), 22);
     assert_eq!(outbox_len(&path), queued, "nada mudou na fila");
 }
+
+/// N3a2, review: the phone is never sent to what it does not have, and an
+/// update another process did is not waited for.
+#[test]
+fn n3a2_phone_words_and_update_done_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_in(dir.path());
+    library(&path, 22);
+    let mut held = None;
+    for _ in 0..2 {
+        fail_the_migration();
+        held = Some(Store::open(&path).unwrap());
+        clear_the_hooks();
+    }
+    let mut held = held.unwrap();
+    assert_eq!(held.consulta().unwrap().failures, 2);
+    let words = held.phone_consult_notice().unwrap();
+    assert!(words.contains("falhou de novo"), "{words}");
+    for absent in ["export-state", "Exportar", "cópia conferida"] {
+        assert!(!words.contains(absent), "{words}");
+    }
+    assert!(!held.retry_if_due(), "dentro do minuto não tenta");
+    drop(Store::open(&path).unwrap());
+    assert_eq!(version(&path), 23);
+    assert!(
+        held.retry_if_due(),
+        "já atualizado por outro: reabre na hora"
+    );
+}

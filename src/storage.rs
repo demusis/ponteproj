@@ -188,6 +188,22 @@ impl Consulta {
         }
     }
 
+    /// The same for the phone, which has no exports, no folder of copies
+    /// the person can open and no other window: only its button.
+    fn phone_notice(&self) -> String {
+        if self.failures >= 2 && !self.reason.contains("falta espaço") {
+            format!(
+                "A atualização do acervo falhou de novo pelo mesmo motivo ({}). O acervo continua só para consulta e nada foi perdido, inclusive as alterações que ainda não foram sincronizadas. Toque em “Tentar de novo” mais tarde; se continuar, procure o suporte com este aviso.",
+                self.reason
+            )
+        } else {
+            format!(
+                "Não foi possível atualizar o acervo agora ({}). Ele foi aberto só para consulta: nada pode ser gravado nem sincronizado até a atualização terminar, e nada foi perdido. Libere espaço, se for o caso, e toque em “Tentar de novo”.",
+                self.reason
+            )
+        }
+    }
+
     /// What the person is told, once.
     fn notice(&self, db: &Path) -> String {
         if self.failures >= 2 && !self.reason.contains("falta espaço") {
@@ -1525,7 +1541,15 @@ impl Store {
             return true;
         };
         let file = self.conn.path().unwrap_or_default().to_owned();
-        if file.is_empty() || (!consult.lock && tried_recently(&file).is_some()) {
+        // An update that failed here and that another process has done since:
+        // nothing to wait for.
+        let done_elsewhere = consult.failures > 0
+            && self
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .is_ok_and(|version| version >= LIBRARY_SCHEMA);
+        if file.is_empty() || (!consult.lock && !done_elsewhere && tried_recently(&file).is_some())
+        {
             return false;
         }
         // A try that does not even open leaves this connection as it was.
@@ -1540,6 +1564,11 @@ impl Store {
     pub fn consult_notice(&self) -> Option<String> {
         let path = self.conn.path().map(PathBuf::from)?;
         self.consulta.as_ref().map(|consult| consult.notice(&path))
+    }
+
+    /// [`Store::consult_notice`] in the words of the phone.
+    pub fn phone_consult_notice(&self) -> Option<String> {
+        self.consulta.as_ref().map(Consulta::phone_notice)
     }
 
     /// Refuses, in the words of the notice, what writes (or sends) while the
