@@ -1117,6 +1117,11 @@ pub fn example_text(bytes: &[u8]) -> Result<String> {
     Ok(text.trim().to_owned())
 }
 
+/// F5a of the 0.54 plan: request, source and record of an e-mail (tests only).
+#[cfg(test)]
+#[path = "f5a_tests.rs"]
+mod f5a_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

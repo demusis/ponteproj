@@ -1563,16 +1563,42 @@ mod tests {
             .iter()
             .any(|d| d.provisional));
     }
-    /// CONFIRMED, NOT FIXED in this release (review of item 2, blocker 5): two
-    /// different messages that carry the same request id (an e-mail's
-    /// Message-ID is only a label the sender chose) are taken for one record
-    /// when the second is replayed: the "prior request" branch of the import
-    /// answers with the first one, and the content of the second is lost from
-    /// the library (it only stays in this computer's guard copy and in the
-    /// queue's journal). Fixing it needs a content check in the replay path.
+    /// Two different messages that carry the same Message-ID (a label the
+    /// sender chose), each imported on one computer: both are records on
+    /// both, with no card (F5a).
     #[test]
-    #[ignore = "defeito confirmado, fora do escopo desta versão (revisão do item 2, bloqueio 5)"]
     fn two_different_messages_with_the_same_request_id_both_survive_the_exchange() {
+        let mut p = pair();
+        let eml = |subject: &str, text: &str| {
+            format!(
+                "From: servidor.a@exemplo.org
+Subject: {subject}
+Message-ID: <mesmo@exemplo.org>
+
+{text}
+"
+            )
+            .into_bytes()
+        };
+        p.a.import_eml_bytes(&eml("Mensagem de A", "Texto de A"))
+            .unwrap();
+        sync(&mut p.a);
+        p.b.import_eml_bytes(&eml("Mensagem de B", "Texto de B"))
+            .unwrap();
+        sync(&mut p.b);
+        sync(&mut p.a);
+        for store in [&p.a, &p.b] {
+            for title in ["Mensagem de A", "Mensagem de B"] {
+                assert!(number_of(store, title).is_some(), "{title} sumiu");
+            }
+            assert!(store.list_sync_conflicts().unwrap().is_empty());
+        }
+    }
+
+    /// Outside e-mail nothing changes: another creation under a request the
+    /// library holds is kept in a card, never joined (rule 9a).
+    #[test]
+    fn another_manual_creation_under_the_same_request_id_is_a_card() {
         let mut p = pair();
         let request_id = uuid::Uuid::new_v4().to_string();
         let make = |title: &str, text: &str| {
@@ -1580,25 +1606,16 @@ mod tests {
             capture.request_id = request_id.clone();
             capture
         };
-        p.a.import_capture(&make("Mensagem de A", "Texto de A"))
+        p.a.import_capture(&make("Registro de A", "Texto de A"))
             .unwrap();
         sync(&mut p.a);
-        p.b.import_capture(&make("Mensagem de B", "Texto de B"))
+        p.b.import_capture(&make("Registro de B", "Texto de B"))
             .unwrap();
         sync(&mut p.b);
-        sync(&mut p.a);
-        for store in [&p.a, &p.b] {
-            let titles: Vec<String> = store
-                .list_documents("")
-                .unwrap()
-                .into_iter()
-                .map(|d| d.title)
-                .collect();
-            assert!(
-                titles.iter().any(|t| t == "Mensagem de B"),
-                "a mensagem de B sumiu do acervo: {titles:?}"
-            );
-        }
+        assert!(number_of(&p.b, "Registro de A").is_some());
+        let cards = p.b.list_sync_conflicts().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].reason, crate::storage::REQUEST_OF_ANOTHER_RECORD);
     }
 
     /// A principal computer (host) and a client with its own library, on a
