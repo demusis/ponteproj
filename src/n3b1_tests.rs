@@ -420,6 +420,21 @@ fn n3b_root_drops_the_suffix_only_with_proof() {
 // ------------------------------------------------------------- classifier --
 
 #[test]
+fn n3b_computer_named_like_a_destination_is_still_a_conflict_copy() {
+    for name in [
+        "ponte-sync-G5PC.ponte",
+        "ponte-sync-G3LAPTOP.ponte",
+        "ponte-sync-G7_X.ponte",
+    ] {
+        assert_eq!(
+            sibling_kind("ponte-sync.ponte", "ponte-sync-formato9.ponte", name),
+            Some(Sibling::ConflictCopy),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn n3b_classifier_knows_destination_names() {
     const REAL: &str = "ponte-sync.ponte";
     const NINE: &str = "ponte-sync-formato9.ponte";

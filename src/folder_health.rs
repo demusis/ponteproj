@@ -332,10 +332,12 @@ pub fn sibling_kind(real_name: &str, nine_name: &str, candidate: &str) -> Option
     if matches!(destination_of(root, candidate), NomeDeDestino::Destino(_)) {
         return None;
     }
-    if let Some(destination) = destination_behind(root, candidate) {
-        return classify(&destination, candidate);
-    }
-    classify(nine_name, candidate).or_else(|| classify(real_name, candidate))
+    // A name that only begins like a destination (a computer called "G5PC")
+    // is still judged as a copy of the other two.
+    destination_behind(root, candidate)
+        .and_then(|destination| classify(&destination, candidate))
+        .or_else(|| classify(nine_name, candidate))
+        .or_else(|| classify(real_name, candidate))
 }
 
 /// The names of the copies the cloud made (see [`sibling_kind`]) of the
