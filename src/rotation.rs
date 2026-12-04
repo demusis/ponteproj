@@ -101,13 +101,35 @@ pub(crate) struct Session {
     pub(crate) rotated_to: Option<String>,
     /// A senha nova digitada duas vezes na janela.
     pub(crate) typed_twice: Option<String>,
+    /// A senha anterior digitada para a finalização (passo 5).
+    typed_old: Option<String>,
+    /// O plano em que a pessoa escolheu "Continuar sem ela".
+    without_old: Option<String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Finishing {
     pub(crate) plan: String,
     pub(crate) old_key: Option<String>,
+    /// A raiz de cada espelho, a do plano (nunca recalculada com a senha
+    /// nova a partir do nome configurado).
+    pub(crate) raizes: Vec<(PathBuf, String)>,
+    /// "Continuar sem ela": um nome anterior que não abre fica à parte.
+    pub(crate) without_old: bool,
 }
+
+/// A finalização precisa da senha que sai para um nome anterior que não
+/// abre com a nova.
+#[derive(Debug)]
+pub(crate) struct AsksOldPassword;
+
+impl std::fmt::Display for AsksOldPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(ASK_OLD)
+    }
+}
+
+impl std::error::Error for AsksOldPassword {}
 
 /// A retomada precisa da senha nova, que não está guardada nem na sessão.
 #[derive(Debug)]
@@ -147,9 +169,61 @@ pub(crate) struct Plan {
     revision: i64,
     mirrors: Vec<PlanMirror>,
     undoing: bool,
+    /// A prova da senha nova, sem ela (um plano de antes dela não tem).
+    #[serde(default)]
+    proof: Option<Proof>,
     /// Passou do ponto sem volta: guardado na fase, fora do selo.
     #[serde(skip)]
     committed: bool,
+}
+
+/// Um texto fixo selado com a senha nova: confere uma senha digitada sem
+/// guardar a senha (V5), mesmo sem nenhuma cópia do plano na pasta.
+#[derive(Clone, Serialize, Deserialize)]
+struct Proof {
+    salt: Vec<u8>,
+    nonce: Vec<u8>,
+    sealed: Vec<u8>,
+}
+
+const PROOF_TEXT: &[u8] = b"ponte-troca-de-senha-da-pasta";
+
+impl Proof {
+    fn new(password: &str) -> Result<Self> {
+        let salt = sharedfolder::random(16)?;
+        let nonce = sharedfolder::random(12)?;
+        let mut sealed = PROOF_TEXT.to_vec();
+        Self::key(password, &salt)?
+            .seal_in_place_append_tag(Self::nonce(&nonce)?, ring::aead::Aad::empty(), &mut sealed)
+            .map_err(|_| anyhow!("Não foi possível preparar a troca de senha."))?;
+        Ok(Self {
+            salt,
+            nonce,
+            sealed,
+        })
+    }
+
+    fn key(password: &str, salt: &[u8]) -> Result<ring::aead::LessSafeKey> {
+        let key = sharedfolder::derive_key(password, salt);
+        ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key)
+            .map(ring::aead::LessSafeKey::new)
+            .map_err(|_| anyhow!("Senha de sincronização inválida."))
+    }
+
+    fn nonce(bytes: &[u8]) -> Result<ring::aead::Nonce> {
+        ring::aead::Nonce::try_assume_unique_for_key(bytes)
+            .map_err(|_| anyhow!("Plano da troca de senha danificado."))
+    }
+
+    fn opens(&self, password: &str) -> bool {
+        let (Ok(key), Ok(nonce)) = (Self::key(password, &self.salt), Self::nonce(&self.nonce))
+        else {
+            return false;
+        };
+        let mut sealed = self.sealed.clone();
+        key.open_in_place(nonce, ring::aead::Aad::empty(), &mut sealed)
+            .is_ok_and(|plain| plain == PROOF_TEXT)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -360,6 +434,7 @@ impl Store {
             revision: cfg.synced_revision,
             mirrors,
             undoing: false,
+            proof: Some(Proof::new(nova)?),
             committed: false,
         };
         self.write_plan(&plan)?;
@@ -415,10 +490,17 @@ impl Store {
             if let Some(at) = owns.iter().position(|o| *o == Own::Unreadable) {
                 bail!("{} {RETRY}", marked[at].display());
             }
+            let proved = plan.proof.as_ref().map(|p| p.opens(typed));
             ensure!(
-                owns.iter().all(|o| *o == Own::Ours),
+                owns.iter().all(|o| *o == Own::Ours) && proved != Some(false),
                 "A senha digitada não abre as cópias que esta troca de senha já gravou na pasta. Digite a senha nova escolhida para ela, ou desista da troca."
             );
+            // Depois do ponto sem volta, uma senha sem prova nenhuma vale
+            // só digitada duas vezes.
+            let twice = self.rotation.typed_twice.take();
+            if plan.committed && proved.is_none() && marked.is_empty() {
+                ensure!(twice.as_deref() == Some(typed), ASK_TWICE);
+            }
             self.rotation.new_key = Some(typed.to_owned());
         }
         let mut new_key = plan
@@ -427,10 +509,11 @@ impl Store {
             .or_else(|| self.rotation.new_key.clone());
         if plan.committed {
             // Depois do ponto sem volta a senha da sessão pode já ser a nova.
-            let opens = plan
-                .mirrors
-                .iter()
-                .any(|m| plan.own(&plan.target(m), key) == Own::Ours);
+            let opens = plan.proof.as_ref().is_some_and(|p| p.opens(key))
+                || plan
+                    .mirrors
+                    .iter()
+                    .any(|m| plan.own(&plan.target(m), key) == Own::Ours);
             if new_key.is_none() && opens {
                 new_key = Some(key.to_owned());
             }
@@ -503,9 +586,11 @@ impl Store {
         new_key: &str,
         reporter: &Reporter,
     ) -> Result<RotationOutcome> {
-        let old_key = plan
-            .old_key
+        let old_key = self
+            .rotation
+            .typed_old
             .clone()
+            .or_else(|| plan.old_key.clone())
             .or_else(|| self.rotation.previous_key.clone())
             .or_else(|| (key != new_key).then(|| key.to_owned()));
         if !plan.committed {
@@ -563,8 +648,14 @@ impl Store {
             self.rotation.finishing = Some(Finishing {
                 plan: plan.id.clone(),
                 old_key: old_key.clone(),
+                raizes: plan
+                    .mirrors
+                    .iter()
+                    .map(|m| (m.folder.clone(), m.raiz.clone()))
+                    .collect(),
+                without_old: self.rotation.without_old.as_deref() == Some(plan.id.as_str()),
             });
-            let cfg = self.load_intranet_config()?;
+            let cfg = self.config_after_rotation(new_key)?;
             let report = self.sync_with_folders_inner(&cfg, new_key, false, reporter);
             self.rotation.finishing = None;
             match report {
@@ -579,13 +670,14 @@ impl Store {
                 Err(error) => return Err(error),
             }
         }
-        // 6. Feita quando cada espelho tem o `-g<M>` finalizado.
+        // 6. Feita quando cada espelho tem o `-g<M>` finalizado e, em cada
+        // nome anterior, o marcador da senha nova para ele.
         let done = plan.mirrors.iter().all(|m| {
             sharedfolder::read_hint(&plan.target(m)).is_some_and(|h| {
                 h.em_preparo.is_empty() && h.destino == plan.to && h.lineage == plan.lineage
             })
         });
-        ensure!(done, NOT_DONE);
+        ensure!(done && marked(plan, new_key), NOT_DONE);
         self.drop_plan()?;
         Ok(RotationOutcome::Concluida {
             destino: plan.to,
@@ -599,10 +691,24 @@ impl Store {
         &mut self,
         cfg: &IntranetConfig,
         key: &str,
-        _old: Option<&str>,
+        old: Option<&str>,
         reporter: &Reporter,
     ) -> Result<Option<RotationOutcome>> {
+        match old {
+            Some(old) => self.rotation.typed_old = Some(old.to_owned()),
+            None => self.rotation.without_old = self.own_plan_id(),
+        }
         self.resume_folder_rotation(cfg, key, None, reporter)
+    }
+
+    /// A configuração depois que a senha passou à nova: a gravada, com a
+    /// senha da sessão quando "Guardar a senha" está desligado.
+    pub(crate) fn config_after_rotation(&self, new_key: &str) -> Result<IntranetConfig> {
+        let mut cfg = self.load_intranet_config()?;
+        if cfg.folder_key.is_empty() {
+            cfg.folder_key = new_key.to_owned();
+        }
+        Ok(cfg)
     }
 
     /// "Desistir da troca": o plano sai sem a senha nova, e as cópias em
@@ -641,7 +747,9 @@ impl Store {
             Ok(Some(RotationOutcome::Desfeita { message })) => Ok(vec![message]),
             Ok(Some(RotationOutcome::Concluida { notes, .. })) => Ok(notes),
             Ok(_) => Ok(Vec::new()),
-            Err(error) if error.is::<AsksNewPassword>() => Err(error),
+            Err(error) if error.is::<AsksNewPassword>() || error.is::<AsksOldPassword>() => {
+                Err(error)
+            }
             Err(error) => Ok(vec![format!(
                 "A troca de senha da pasta não pôde continuar agora; a próxima sincronização tenta de novo. {error}"
             )]),
@@ -857,6 +965,8 @@ impl Store {
             self.conn.execute("DELETE FROM rotation_plan", [])?;
         }
         self.rotation.new_key = None;
+        self.rotation.typed_old = None;
+        self.rotation.without_old = None;
         Ok(())
     }
 
@@ -939,6 +1049,50 @@ fn forgotten_since(written_at: &str) -> Option<String> {
     let now = chrono::Utc::now() + chrono::Duration::days(clock_days());
     (now.signed_duration_since(at) > chrono::Duration::days(FORGOTTEN_DAYS))
         .then(|| at.format("%d/%m/%Y").to_string())
+}
+
+/// Se o nome anterior em `path` precisa do marcador da troca: diz ser desta
+/// linhagem (pela pista, que só escolhe), não é uma cópia em preparo e não
+/// é de um Ponte mais novo. Um arquivo curto ou vazio não tem pista e nunca
+/// prende a troca.
+pub(crate) fn must_mark(path: &Path, lineage: &str) -> bool {
+    sharedfolder::read_hint(path).is_some_and(|h| {
+        h.lineage == lineage
+            && h.em_preparo.is_empty()
+            && h.format <= sharedfolder::NEWEST_FORMAT
+            && h.level <= sharedfolder::LEVEL
+    })
+}
+
+/// Se cada nome anterior de cada espelho que precisa do marcador tem o da
+/// senha nova, para o destino M.
+fn marked(plan: &Plan, new_key: &str) -> bool {
+    plan.mirrors.iter().all(|m| {
+        let Ok(names) = names_in(&m.folder) else {
+            return false;
+        };
+        let olds = [
+            format!("{}.ponte", m.raiz),
+            format!("{}{}.ponte", m.raiz, sharedfolder::NINE_SUFFIX),
+        ];
+        let to = destination_name(&m.raiz, plan.to);
+        names
+            .iter()
+            .filter(|name| {
+                olds.iter().any(|o| o.eq_ignore_ascii_case(name))
+                    || matches!(destination_of(&m.raiz, name), NomeDeDestino::Destino(k) if k < plan.to)
+            })
+            .map(|name| m.folder.join(name))
+            .filter(|path| must_mark(path, &plan.lineage))
+            .all(|path| {
+                matches!(sharedfolder::read_any(&path, new_key),
+                    Ok(Some(Found::Moved { header, moved_to }))
+                        if header.lineage == plan.lineage
+                            && header.destino == plan.to
+                            && header.em_preparo.is_empty()
+                            && moved_to.eq_ignore_ascii_case(&to))
+            })
+    })
 }
 
 /// Os nomes de uma pasta; uma que não se lista é espelho fora (V8).

@@ -840,7 +840,9 @@ fn p4p2_old_password_asked_and_continue_without() {
     assert!(!has_task(&w.a, "Tarefa de B com a senha antiga"));
     assert!(!tasks_in(&g(&f, 4), NEW_A).contains(&"Tarefa de B com a senha antiga".to_owned()));
     assert!(
-        folder_bytes(&f).values().any(|bytes| *bytes == written_by_b),
+        folder_bytes(&f)
+            .values()
+            .any(|bytes| *bytes == written_by_b),
         "a cópia de B não ficou à parte: {:?}",
         files_in(&f)
     );
@@ -895,7 +897,10 @@ fn p4p2_plan_kept_until_every_marker() {
     std::fs::set_permissions(&g3, permissions).unwrap();
     sync_with(&mut w.a, NEW_A).unwrap();
     assert!(!has_plan(&w.a));
-    assert_eq!(marker_to(&g3, NEW_A).as_deref(), Some("ponte-sync-g4.ponte"));
+    assert_eq!(
+        marker_to(&g3, NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
 }
 
 /// Tira do plano gravado a prova da senha nova (um plano de antes dela).
@@ -942,10 +947,9 @@ fn p4p2_typed_password_after_point_of_no_return_needs_proof() {
     assert!(error.contains(crate::rotation::ASK_TWICE), "{error}");
     assert_eq!(folder_bytes(&f), before);
     w.a.rotation.typed_twice = Some(NEW_A.into());
-    let outcome = w
-        .a
-        .resume_folder_rotation(&cfg, KEY, Some(NEW_A), &silent())
-        .map(|o| o.unwrap());
+    let outcome =
+        w.a.resume_folder_rotation(&cfg, KEY, Some(NEW_A), &silent())
+            .map(|o| o.unwrap());
     assert_eq!(finished(outcome), 4);
     assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
     assert_eq!(
@@ -970,10 +974,9 @@ fn p4p2_typed_password_proved_by_plan() {
         .a
         .resume_folder_rotation(&cfg, KEY, Some("senha-errada-qualquer"), &silent())
         .is_err());
-    let outcome = w
-        .a
-        .resume_folder_rotation(&cfg, KEY, Some(NEW_A), &silent())
-        .map(|o| o.unwrap());
+    let outcome =
+        w.a.resume_folder_rotation(&cfg, KEY, Some(NEW_A), &silent())
+            .map(|o| o.unwrap());
     assert_eq!(finished(outcome), 4);
     assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
 }
@@ -984,12 +987,15 @@ fn p4p2_typed_password_proved_by_plan() {
 fn p4p2_guard_sealed_with_other_password_kept_aside() {
     let mut w = world();
     remember_off(&mut w.b);
-    work_only_in_guard(&mut w, "Tarefa que só a guarda de B tem");
+    add_task(&mut w.b, "Tarefa de B antes da troca");
+    sync_with(&mut w.b, KEY).unwrap();
     assert_eq!(finished(rotate(&mut w.a, KEY, NEW_A)), 4);
     let guard = w.b.guard_copy_path().unwrap();
     let old_guard = std::fs::read(&guard).unwrap();
     type_key(&mut w.b, NEW_A);
+    add_task(&mut w.b, "Tarefa de B com a senha nova");
     sync_with(&mut w.b, NEW_A).unwrap();
+    assert_ne!(std::fs::read(&guard).unwrap(), old_guard);
     let dir = guard.parent().unwrap();
     let kept = files_in(dir).into_iter().any(|name| {
         dir.join(&name) != guard && std::fs::read(dir.join(&name)).ok() == Some(old_guard.clone())

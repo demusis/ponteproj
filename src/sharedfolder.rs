@@ -535,6 +535,12 @@ impl std::fmt::Display for SealRefused {
 
 impl std::error::Error for SealRefused {}
 
+/// Se `error` é de um arquivo lido que a senha não autentica (e não de uma
+/// leitura que falhou, que se tenta de novo).
+pub(crate) fn seal_refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<SealRefused>())
+}
+
 /// [`read_any`] de um leitor que conhece os níveis até `level`.
 fn read_any_within(path: &Path, password: &str, level: u32) -> Result<Option<Found>> {
     let Some(header) = read_header_within(path, NEWEST_FORMAT, level)? else {
