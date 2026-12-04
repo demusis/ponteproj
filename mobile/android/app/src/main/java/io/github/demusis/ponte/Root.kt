@@ -434,6 +434,27 @@ private fun Dialogs() {
             confirmButton = { TextButton(onClick = { c.deleteAccount(d.account) }) { Text("Excluir", color = colors.error) } },
             dismissButton = { TextButton(onClick = close) { Text("Cancelar") } }
         )
+        is AppDialog.PickFile -> {
+            // Only in memory, like the password typed in Ajustes.
+            var pw by remember(d.request) { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = close,
+                title = { Text(FolderPassword.TITLE) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(d.request.message, style = MaterialTheme.typography.bodyMedium)
+                        if (d.request.newPassword) LabeledField(FolderPassword.NEW_PASSWORD_LABEL, pw, { pw = it }, password = true)
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { c.pickFolderFile(d.request, pw) },
+                        enabled = !d.request.newPassword || pw.isNotEmpty()
+                    ) { Text(FolderPassword.pickLabel(d.request.pointsTo)) }
+                },
+                dismissButton = { TextButton(onClick = close) { Text("Agora não") } }
+            )
+        }
         is AppDialog.MailPassword -> {
             // Never saved: gone when the question closes.
             var pw by remember(d.account.uid) { mutableStateOf("") }

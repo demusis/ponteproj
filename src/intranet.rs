@@ -6033,9 +6033,12 @@ impl Store {
         // A password change finishing now (§7.2, steps 4 and 5), and the
         // password that left, for this computer's own files.
         let finishing = self.rotation.finishing.clone();
-        let previous_key = (!phone)
-            .then(|| self.previous_folder_key(cfg, key))
-            .flatten();
+        // On the phone, the one the app gave (P4q): only for its own files.
+        let previous_key = self.previous_folder_key(cfg, key);
+        // The phone's pending copies read with the password that left, and
+        // the ones that open with no password it has (kept aside, unread).
+        let mut from_previous: Vec<sharedfolder::Copy> = Vec::new();
+        let mut unopened_pendings: Vec<PathBuf> = Vec::new();
         let own_plan = (!phone).then(|| self.own_plan_id()).flatten();
         // What each file read starts with (magic and header, salt and nonce
         // included): a writer compares it, byte for byte, right before it
@@ -6083,8 +6086,63 @@ impl Store {
                         crate::folder_health::destination_name("ponte-sync", PRIMEIRO_DESTINO)
                     );
                 }
-                expected.insert(path.clone(), sharedfolder::header_line(path)?);
+                if !picked {
+                    // A pending copy of this phone (P4q): read with this
+                    // password or, failing that, with the one it last
+                    // synchronized with (a donor, never a base). One that
+                    // opens with neither, or is spoiled, short or empty, is
+                    // kept aside unread and never stops the exchange; a read
+                    // that failed now is tried again next time.
+                    let line = match sharedfolder::header_line(path) {
+                        Err(error) if crate::rotation::transient(&error) => return Err(error),
+                        Err(_) => {
+                            unopened_pendings.push(path.clone());
+                            continue;
+                        }
+                        Ok(line) => line,
+                    };
+                    match sharedfolder::read_any(path, key) {
+                        Err(error)
+                            if !crate::rotation::transient(&error)
+                                && sharedfolder::seal_refused(&error) =>
+                        {
+                            match previous_key
+                                .as_deref()
+                                .map(|old| sharedfolder::read_any(path, old))
+                            {
+                                Some(Ok(Some(Found::Copy(copy))))
+                                    if copy.header.format >= sharedfolder::FORMAT_9 =>
+                                {
+                                    // Rewritten later only if still as read.
+                                    expected.insert(path.clone(), line);
+                                    from_previous.push(copy)
+                                }
+                                Some(Err(error)) if crate::rotation::transient(&error) => {
+                                    return Err(error)
+                                }
+                                _ => unopened_pendings.push(path.clone()),
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    expected.insert(path.clone(), line);
+                } else {
+                    expected.insert(path.clone(), sharedfolder::header_line(path)?);
+                }
                 match sharedfolder::read_any(path, key) {
+                    // §7.2 (V6): a copy in preparation is never a base.
+                    Ok(Some(Found::Copy(copy))) if picked && !copy.header.em_preparo.is_empty() => {
+                        bail!(crate::rotation::in_progress(&copy.header.written_at, true))
+                    }
+                    Err(_)
+                        if picked
+                            && sharedfolder::read_hint(path)
+                                .is_some_and(|hint| !hint.em_preparo.is_empty()) =>
+                    {
+                        let hint = sharedfolder::read_hint(path).unwrap_or_default();
+                        bail!(crate::rotation::in_progress(&hint.written_at, true))
+                    }
                     Ok(Some(Found::Copy(copy))) => {
                         ensure!(
                             !(picked
@@ -6111,11 +6169,12 @@ impl Store {
                                 hint.level >= LEVEL && !hint.points_to.is_empty()
                             }) =>
                     {
-                        bail!(
-                            "A senha da pasta mudou em outro aparelho. Digite a senha nova e escolha em Ajustes o arquivo {}. {}",
-                            sharedfolder::read_hint(path).unwrap_or_default().points_to,
-                            CLOUD_NOT_DONE
-                        )
+                        let to = sharedfolder::read_hint(path).unwrap_or_default().points_to;
+                        return Err(anyhow::Error::new(crate::rotation::PickFile::new(
+                            to.clone(),
+                            true,
+                            format!("A senha da pasta mudou em outro aparelho. Digite a senha nova e escolha em Ajustes o arquivo {to}. {CLOUD_NOT_DONE}"),
+                        )));
                     }
                     Err(error) => bail!("{}: {error}", path.display()),
                 }
@@ -6333,11 +6392,19 @@ impl Store {
         if phone && (!stubs.is_empty() || (nine_mode && nines.is_empty())) {
             // The phone never follows a stub by itself: the person picks
             // the new file once (its Drive permission is per file).
-            let name = stubs
-                .first()
-                .map(|(_, _, to)| to.clone())
+            let to = stubs.first().map(|(_, _, to)| to.clone());
+            let name = to
+                .clone()
                 .unwrap_or_else(|| format!("da pasta terminado em -g{destino}.ponte"));
-            bail!("O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo {name}, na mesma pasta do Drive.");
+            let message = format!("O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo {name}, na mesma pasta do Drive.");
+            match to {
+                Some(to) => {
+                    return Err(anyhow::Error::new(crate::rotation::PickFile::new(
+                        to, false, message,
+                    )))
+                }
+                None => bail!(message),
+            }
         }
         // The copies this exchange works with, and the old ones it only
         // takes changes from (design §3.5).
@@ -6727,9 +6794,12 @@ impl Store {
             }
         }
         if phone && nine_mode {
-            let (fresh, stale): (Vec<_>, Vec<_>) = std::mem::take(&mut nines)
-                .into_iter()
-                .partition(|c| c.header.level >= floor.level);
+            // A copy of an earlier destination (a pending one) is a donor too.
+            let (fresh, stale): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut nines).into_iter().partition(|c| {
+                    c.header.level >= floor.level
+                        && (c.header.level < LEVEL || c.header.destino >= floor.destino)
+                });
             if fresh.is_empty() {
                 bail!(
                     "A pasta foi atualizada, mas {} ainda não chegou a este computador. Espere a nuvem sincronizar e tente de novo.",
@@ -6746,6 +6816,33 @@ impl Store {
             absent.extend(stale_paths.iter().cloned());
             donors.extend(stale);
             copies = fresh;
+            // Read with the password that left (P4q): a donor, rewritten with
+            // this one like a stale copy (kept aside first).
+            for copy in std::mem::take(&mut from_previous) {
+                if copy.header.lineage == lineage
+                    && crate::idents::check(&copy.payload.snapshot, Some(&copy.header)).is_ok()
+                {
+                    stale_paths.push(copy.path.clone());
+                    absent.push(copy.path.clone());
+                    donors.push(copy);
+                } else {
+                    unopened_pendings.push(copy.path);
+                }
+            }
+        }
+        unopened_pendings.extend(from_previous.into_iter().map(|c| c.path));
+        for path in &unopened_pendings {
+            let aside = sharedfolder::keep_aside(path).with_context(|| {
+                format!(
+                    "A cópia pendente {} não pôde ser guardada à parte; nada foi substituído.",
+                    path.display()
+                )
+            })?;
+            report.notes.push(format!(
+                "A cópia pendente {} não abre com a senha atual nem com a anterior, ou está danificada; ela foi guardada em {} sem ser lida. O que só ela tinha não entrou: guarde a senha anterior da pasta.",
+                path.display(),
+                aside.display()
+            ));
         }
         if nine_mode {
             // The guard is this computer's last write; one of format 8, or

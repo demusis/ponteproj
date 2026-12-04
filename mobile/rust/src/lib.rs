@@ -163,6 +163,13 @@ fn error_answer(error: &anyhow::Error) -> Value {
     if find(&|e| e.is::<FileRefused>()) {
         value["code"] = json!("file_refused");
     }
+    // P4q: the file picked is a marker; the app asks for the file it
+    // points to, and for the new password when it does not open.
+    if let Some(pick) = error.chain().find_map(|e| e.downcast_ref::<ponteproj::rotation::PickFile>()) {
+        value["code"] = json!("pick_file");
+        value["points_to"] = json!(pick.points_to);
+        value["new_password"] = json!(pick.new_password);
+    }
     if let Some(gone) = error.chain().find_map(|e| e.downcast_ref::<TargetGone>()) {
         value["code"] = json!("target_gone");
         value["card_id"] = json!(gone.card_id);
@@ -278,13 +285,15 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
     transport_path: JString<'local>,
     pending_path: JString<'local>,
     passphrase: JString<'local>,
+    previous_passphrase: JString<'local>,
 ) -> jstring {
     answer(&mut env, |env| {
         let path = text(env, &transport_path)?;
         let pending = text(env, &pending_path)?;
         let key = text(env, &passphrase)?;
+        let previous = text(env, &previous_passphrase)?;
         anyhow::ensure!(!key.is_empty(), "Digite a frase-senha da sincronização.");
-        with_writing_store(|store| sync_paths(store, &path, &pending, &key))
+        with_writing_store(|store| sync_paths_with(store, &path, &pending, &key, &previous))
     })
 }
 
@@ -295,6 +304,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
 /// name, then rename), so a failed run leaves `path` exactly as it was and no
 /// partial file. When the copy changed, the answer carries `bytes`, the length
 /// of the file now at `path`, so the app can check what it will upload.
+#[cfg(test)]
 fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result<Value> {
     sync_paths_with(store, path, pending, key, "")
 }
@@ -311,7 +321,6 @@ fn sync_paths_with(
     key: &str,
     previous: &str,
 ) -> Result<Value> {
-    let _ = previous;
     // Open only to be looked at: the transport file and the pending copies
     // are not read, nothing is written, nothing is sent.
     store.refuse_in_consult()?;
@@ -341,6 +350,9 @@ fn sync_paths_with(
     // A good exchange stores them with the rest of its state.
     let mut cfg = store.load_intranet_config()?;
     cfg.folder_files = files;
+    // Only for this call: the phone's library never keeps a password
+    // ("Guardar a senha" off, `settle_library`).
+    cfg.folder_key_previous = if previous == key { String::new() } else { previous.to_owned() };
     let reporter = ponteproj::ai::Reporter::silent();
     let report = match store.sync_with_folders(&cfg, key, false, &reporter) {
         Ok(report) => report,

@@ -55,7 +55,11 @@ internal data class Doc(
 )
 
 /** Raised when the core answers {"ok":false}; [cardId]: the card that keeps a refused file (`target_gone`). */
-internal class CoreException(message: String, val code: String = "", val cardId: Long = 0L) : PonteException(message)
+internal class CoreException(
+    message: String, val code: String = "", val cardId: Long = 0L,
+    /** With [FolderPassword.CODE]: the file to pick, and whether the new password must be typed first. */
+    val pointsTo: String = "", val newPassword: Boolean = false
+) : PonteException(message)
 
 /** Raised when the Keystore cannot decrypt the stored library key. */
 internal class KeyUnavailableException(cause: Throwable?) : Exception("key unavailable", cause)
@@ -92,6 +96,21 @@ internal object SyncRunner {
 
     /** Kept only while the process lives; never saved in instance state. */
     @Volatile var passphrase = ""
+
+    /**
+     * The password this phone last synchronized with ("senha da última sincronização", P4q): only in memory,
+     * never saved; it opens this phone's own pending copies after the folder's password changed.
+     */
+    @Volatile var lastSynced = ""
+
+    /** What the last sync asked for (a marker in the Drive file): shown once by the screen, then cleared. */
+    @Volatile var pickRequest: PickRequest? = null
+
+    /** A password released from the fingerprint or PIN. */
+    fun released(pass: String) {
+        passphrase = pass
+        lastSynced = FolderPassword.seeded(lastSynced, pass)
+    }
 
     /** Set by the visible Activity (onResume) and cleared in onPause. UI thread only. */
     var listener: (() -> Unit)? = null
@@ -334,7 +353,8 @@ internal object SyncRunner {
             // The one place where the core's texts reach the screen: worded for the phone here.
             // "code" is optional (an older core never sends it): a machine-readable reason next to the text.
             throw CoreException(
-                PhoneWords.adapt(o.optString("error", "Não foi possível concluir a operação.")), o.s("code"), o.optLong("card_id")
+                PhoneWords.adapt(o.optString("error", "Não foi possível concluir a operação.")), o.s("code"), o.optLong("card_id"),
+                o.s("points_to"), o.optBoolean("new_password", false)
             )
         }
         return o
@@ -385,7 +405,15 @@ internal object SyncRunner {
             val original = readUri(ctx, uri, work)
 
             // b. let the core merge; it may rewrite the working file (atomically)
-            val r = check(core.sync(work.absolutePath, pendings.joinToString("\n") { it.absolutePath }, pass))
+            val r = try {
+                check(core.sync(work.absolutePath, pendings.joinToString("\n") { it.absolutePath }, pass,
+                    FolderPassword.previous(lastSynced, pass)))
+            } catch (e: CoreException) {
+                FolderPassword.request(e.code, e.pointsTo, e.newPassword, e.message ?: "")?.let { pickRequest = it }
+                throw e
+            }
+            // Only once no pending copy may still need the previous password (they were rewritten or sent).
+            lastSynced = FolderPassword.afterSync(lastSynced, pass, r.optBoolean("pending_settled", false))
             // What another device saved as holidays is in force here now.
             if (r.has("holidays")) mirrorHolidays(ctx, r.optString("holidays"))
             val summary = r.optString("summary")

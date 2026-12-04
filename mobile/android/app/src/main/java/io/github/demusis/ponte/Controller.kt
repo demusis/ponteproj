@@ -156,6 +156,9 @@ internal sealed class AppDialog {
 
     /** Turning off the calendar sync: what to do with the events already there. */
     object CalendarOff : AppDialog()
+
+    /** The Drive file became a marker (P4q): the new file to pick, and the new password when needed. */
+    data class PickFile(val request: PickRequest) : AppDialog()
 }
 
 /**
@@ -195,6 +198,8 @@ internal object Controller {
     private var fileUri: Uri? = null
     private var fileName = ""
     private var fileSize = -1L
+    /** The file a marker asked for, until the person picks one (its name is checked then). */
+    private var pickExpected = ""
     private var lastSync = 0L
 
     val snackbar = SnackbarHostState()
@@ -777,7 +782,7 @@ internal object Controller {
             Secrets.unlock(a, title) { pass, msg ->
                 if (pass != null) {
                     unlockBusy = false
-                    SyncRunner.passphrase = pass
+                    SyncRunner.released(pass)
                     unlocked()
                 } else if (Secrets.lastCancelled) {
                     unlockBusy = false
@@ -975,7 +980,11 @@ internal object Controller {
         reloadDocument()
         refreshOpenTask()
         refreshOpenAttendance()
-        if (SyncRunner.statusError && stack.lastOrNull() != Route.Setup) {
+        val pick = SyncRunner.pickRequest
+        SyncRunner.pickRequest = null
+        if (pick != null && dialog == null) {
+            dialog = AppDialog.PickFile(pick)
+        } else if (SyncRunner.statusError && stack.lastOrNull() != Route.Setup) {
             say(text.lineSequence().firstOrNull() ?: text, long = true)
         }
         if (text == ConsultRules.UPDATED) say(text)
@@ -1150,7 +1159,7 @@ internal object Controller {
         Secrets.unlock(a) { pass, _ ->
             promptDone(pass != null)
             if (pass != null) {
-                SyncRunner.passphrase = pass
+                SyncRunner.released(pass)
                 onOk(pass)
             } else {
                 syncRefused(SyncRefusal.PASSPHRASE_CANCELLED, auto)
@@ -3103,6 +3112,10 @@ internal object Controller {
             }
             ui {
                 if (fileUri == uri) {
+                    if (pickExpected.isNotEmpty() && name.isNotEmpty()) {
+                        FolderPassword.wrongPick(pickExpected, name)?.let { say(it, long = true) }
+                        pickExpected = ""
+                    }
                     fileName = name
                     fileSize = size
                     updateSettings()
@@ -3148,6 +3161,17 @@ internal object Controller {
         } catch (e: Throwable) {
             say("Não foi possível usar este arquivo. Escolha-o de novo.", long = true)
         }
+    }
+
+    /**
+     * "Escolher <arquivo>" of the marker's question: the new password typed there (if any) is used like the one
+     * typed in Ajustes, then Drive's picker opens. The file is checked by the core at the next sync.
+     */
+    fun pickFolderFile(request: PickRequest, newPassword: String) {
+        dialog = null
+        if (newPassword.isNotEmpty()) setPassphrase(newPassword)
+        pickExpected = request.pointsTo
+        pickFile()
     }
 
     /** The passphrase typed in Ajustes: kept in memory only. */

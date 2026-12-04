@@ -149,6 +149,29 @@ impl std::fmt::Display for PickFile {
 
 impl std::error::Error for PickFile {}
 
+impl PickFile {
+    pub(crate) fn new(points_to: String, new_password: bool, message: String) -> Self {
+        Self {
+            points_to,
+            new_password,
+            message,
+        }
+    }
+}
+
+/// A mensagem de uma troca em preparo noutro aparelho (V6); depois de 3 dias
+/// (a data do cabeçalho em claro), a saída. O celular, que escolhe o arquivo,
+/// ouve também que precisa escolher de novo o anterior.
+pub(crate) fn in_progress(written_at: &str, phone: bool) -> String {
+    match forgotten_since(written_at) {
+        Some(date) => format!(
+            "Uma troca de senha começou em {date} em outro aparelho e não terminou. Se aquele aparelho não voltar, digite de novo a senha anterior em Ajustes ▸ Equipe e sincronização: a pasta continua com ela.{}",
+            if phone { " No celular, escolha também de novo em Ajustes o arquivo que este aparelho usava antes." } else { "" }
+        ),
+        None => "Uma troca de senha está em andamento em outro aparelho; tente de novo em instantes.".to_owned(),
+    }
+}
+
 /// A retomada precisa da senha nova, que não está guardada nem na sessão.
 #[derive(Debug)]
 pub struct AsksNewPassword;
@@ -1028,10 +1051,7 @@ pub(crate) fn unopened(
         .find(|a| a.destino > here.destino && a.situacao == Situacao::EmPreparo)
     {
         let since = pending.pista.as_ref().map_or("", |p| p.written_at.as_str());
-        return Some(match forgotten_since(since) {
-            Some(date) => format!("Uma troca de senha começou em {date} em outro aparelho e não terminou. Se aquele aparelho não voltar, digite de novo a senha anterior em Ajustes ▸ Equipe e sincronização: a pasta continua com ela."),
-            None => "Uma troca de senha está em andamento em outro aparelho; tente de novo em instantes.".to_owned(),
-        });
+        return Some(in_progress(since, false));
     }
     let pointed = here
         .pista

@@ -21,22 +21,26 @@ internal object FolderPassword {
     const val NEW_PASSWORD_LABEL = "Senha nova da pasta"
 
     /** What goes to the core as the previous password: the last one synchronized with, when it is another. */
-    fun previous(lastSynced: String, current: String): String = ""
+    fun previous(lastSynced: String, current: String): String = if (lastSynced == current) "" else lastSynced
 
     /**
      * The last password synchronized with, after a sync that used [used]. It changes only when no pending copy is
      * left that may need the old one ([pendingSettled]); typing passwords never changes it.
      */
-    fun afterSync(lastSynced: String, used: String, pendingSettled: Boolean): String = lastSynced
+    fun afterSync(lastSynced: String, used: String, pendingSettled: Boolean): String =
+        if (pendingSettled || lastSynced.isEmpty()) used else lastSynced
 
     /** A password released from the fingerprint before any sync of this process: the last one, if none is known. */
-    fun seeded(lastSynced: String, released: String): String = lastSynced
+    fun seeded(lastSynced: String, released: String): String = lastSynced.ifEmpty { released }
 
     /** The request in the core's answer, or null when it is something else. */
-    fun request(code: String, pointsTo: String, newPassword: Boolean, message: String): PickRequest? = null
+    fun request(code: String, pointsTo: String, newPassword: Boolean, message: String): PickRequest? =
+        if (code == CODE && pointsTo.isNotEmpty()) PickRequest(pointsTo, newPassword, message) else null
 
-    fun pickLabel(name: String): String = ""
+    fun pickLabel(name: String): String = "Escolher $name"
 
     /** What the person is told when the file chosen is not the one asked for; null when it is (or unknown). */
-    fun wrongPick(expected: String, picked: String): String? = null
+    fun wrongPick(expected: String, picked: String): String? =
+        if (picked.isEmpty() || picked.equals(expected, ignoreCase = true)) null
+        else "O arquivo escolhido é $picked, não $expected. Escolha $expected, na mesma pasta do Drive."
 }
