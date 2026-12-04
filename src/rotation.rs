@@ -55,6 +55,8 @@ const CLOUD: &str = "Também pode ser que a nuvem ainda não tenha terminado de 
 pub(crate) const V1_CARD: &str = "abre com a senha que este computador já usava, mas diz ser de uma troca de senha que este computador não recebeu, e não foi usado. Se a senha da pasta foi trocada em outro aparelho, digite a nova em Ajustes ▸ Equipe e sincronização. Se a senha da pasta voltou a uma senha usada antes, troque-a de novo, por uma que a pasta nunca usou.";
 pub(crate) const TWO_ROTATIONS: &str = "Duas trocas de senha foram feitas ao mesmo tempo, em aparelhos que não se viam, e a pasta ficou com a senha definida no outro aparelho. Digite neste computador a senha definida lá; o trabalho deste computador entra a partir da cópia de segurança dele.";
 pub(crate) const OLD_COPY: &str = "Um aparelho gravou na pasta com a senha antiga depois da troca.";
+pub(crate) const ASK_OLD: &str = "Outro aparelho gravou na pasta com a senha anterior durante a troca. Digite a senha anterior para que esse trabalho entre.";
+pub(crate) const ASK_TWICE: &str = "Nenhuma cópia desta troca de senha na pasta confere a senha digitada. Digite a senha nova escolhida para ela duas vezes.";
 
 /// O texto da tela de troca de senha (§7.2): o que a troca faz e o que não.
 pub const SCREEN_TEXT: &[&str] = &[
@@ -97,6 +99,8 @@ pub(crate) struct Session {
     /// A senha nova de uma troca que passou do ponto sem volta nesta
     /// sessão, para a janela.
     pub(crate) rotated_to: Option<String>,
+    /// A senha nova digitada duas vezes na janela.
+    pub(crate) typed_twice: Option<String>,
 }
 
 #[derive(Clone)]
@@ -587,6 +591,18 @@ impl Store {
             destino: plan.to,
             notes,
         })
+    }
+
+    /// "Continuar a troca" com a senha anterior digitada, ou "Continuar sem
+    /// ela" (`old` vazio).
+    pub fn resume_with_old_folder_password(
+        &mut self,
+        cfg: &IntranetConfig,
+        key: &str,
+        _old: Option<&str>,
+        reporter: &Reporter,
+    ) -> Result<Option<RotationOutcome>> {
+        self.resume_folder_rotation(cfg, key, None, reporter)
     }
 
     /// "Desistir da troca": o plano sai sem a senha nova, e as cópias em

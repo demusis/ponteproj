@@ -8692,6 +8692,10 @@ impl Store {
                 }
             }
         }
+        #[cfg(test)]
+        if self.rotation.finishing.is_some() {
+            crate::rotation::hooks::hit("depois-dos-marcadores")?;
+        }
         // What each copy read is proved to be in the result: rewritten with
         // it, equal to it, or kept aside (for the phone: only such a pending
         // copy may be deleted).
@@ -16004,6 +16008,9 @@ fn write_http_json(stream: &mut TcpStream, status: u16, body: &RpcResponse) -> R
 struct SyncOutcome {
     result: std::result::Result<SyncDone, String>,
     manual: bool,
+    /// The folder's new password, when a change of it passed the point of
+    /// no return in this run (whatever came after): the window takes it.
+    folder_key: Option<String>,
 }
 
 #[cfg(feature = "desktop")]
@@ -16064,20 +16071,16 @@ impl SyncWorker {
                         Arc::new(AtomicBool::new(false)),
                     );
                     let busy = InFlight::sync();
-                    let result = match store.as_mut() {
-                        Some(store) => {
-                            run_sync(store, &request, &reporter).map_err(|e| e.to_string())
-                        }
-                        None => Err("Não foi possível abrir o acervo para sincronizar.".into()),
+                    let outcome = match store.as_mut() {
+                        Some(store) => serve_sync(store, &request, &reporter),
+                        None => SyncOutcome {
+                            result: Err("Não foi possível abrir o acervo para sincronizar.".into()),
+                            manual: request.manual,
+                            folder_key: None,
+                        },
                     };
                     drop(busy);
-                    if outcome_tx
-                        .send(SyncOutcome {
-                            result,
-                            manual: request.manual,
-                        })
-                        .is_err()
-                    {
+                    if outcome_tx.send(outcome).is_err() {
                         break;
                     }
                     if let Some(ctx) = &repaint {
@@ -16122,9 +16125,25 @@ pub struct SyncDone {
     /// What the person must know although the exchange worked (a safety copy
     /// that is not a good copy).
     pub notes: Vec<String>,
-    /// The folder's new password, when a change of it passed the point of
-    /// no return in this run: the window takes it as its own.
-    pub folder_key: Option<String>,
+}
+
+#[cfg(feature = "desktop")]
+/// One request served: the outcome for the window.
+fn serve_sync(
+    store: &mut Store,
+    request: &SyncRequest,
+    reporter: &crate::ai::Reporter,
+) -> SyncOutcome {
+    let result = run_sync(store, request, reporter).map_err(|e| e.to_string());
+    let folder_key = result
+        .is_ok()
+        .then(|| store.rotation.rotated_to.take())
+        .flatten();
+    SyncOutcome {
+        result,
+        manual: request.manual,
+        folder_key,
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -16196,7 +16215,6 @@ fn run_sync_inner(
                 changed: report.changed,
                 summary: report.summary(),
                 notes,
-                folder_key: store.rotation.rotated_to.take(),
             })
         }
         _ => {
@@ -16209,7 +16227,6 @@ fn run_sync_inner(
                 changed,
                 summary,
                 notes,
-                folder_key: None,
             })
         }
     }
@@ -16253,6 +16270,10 @@ pub struct IntranetPanel {
     rotation_new: String,
     rotation_confirm: String,
     rotation_next: Option<RotationAsk>,
+    /// The change asks the password that left ("Continuar sem ela").
+    rotation_old: bool,
+    /// The new password, typed twice: nothing in the folder proves it.
+    rotation_twice: bool,
     rotation_asks: bool,
     force_next_sync: bool,
     manual_sync: bool,
@@ -16974,14 +16995,19 @@ impl IntranetPanel {
                             None => ask = Some(RotationAsk::Rotate(self.rotation_new.clone())),
                         }
                     }
-                    if ask.is_some() {
-                        self.rotation_next = ask;
-                        self.error = false;
-                        self.message = "Trocando a senha da pasta…".into();
-                        self.request_full_sync();
+                    if let Some(ask) = ask {
+                        self.send_rotation(ask);
                     }
                 });
             });
+    }
+
+    /// The change asked goes with the next synchronization.
+    fn send_rotation(&mut self, ask: RotationAsk) {
+        self.rotation_next = Some(ask);
+        self.error = false;
+        self.message = "Trocando a senha da pasta…".into();
+        self.request_full_sync();
     }
 
     /// True while the form differs from the saved configuration (the
@@ -17352,18 +17378,18 @@ impl IntranetPanel {
         // by the worker; the last result stays on the card meanwhile.
         self.scan_invalid = true;
         self.refresh_draft_bookkeeping(store);
+        if let Some(key) = &outcome.folder_key {
+            // The folder's password changed: the window's too.
+            self.draft.folder_key = key.clone();
+            self.rotation_new.clear();
+            self.rotation_confirm.clear();
+        }
         if cfg.mode == IntranetMode::SharedFolder {
             match outcome.result {
                 Ok(done) => {
                     self.offline = false;
                     self.replace_confirmation = None;
                     self.rotation_asks = false;
-                    if let Some(key) = &done.folder_key {
-                        // The folder's password changed: the window's too.
-                        self.draft.folder_key = key.clone();
-                        self.rotation_new.clear();
-                        self.rotation_confirm.clear();
-                    }
                     self.last_sync_finished = Some((Instant::now(), done.changed));
                     self.last_summary = done.summary.clone();
                     let when = store
@@ -17426,7 +17452,6 @@ impl IntranetPanel {
                 changed,
                 summary,
                 notes,
-                ..
             }) => {
                 if !notes.is_empty() {
                     self.sticky_warning = Some(notes.join(" "));
@@ -25048,9 +25073,9 @@ mod tied_mirror_tests {
                     changed: true,
                     summary: sentence.into(),
                     notes: Vec::new(),
-                    folder_key: None,
                 }),
                 manual: true,
+                folder_key: None,
             },
         );
         assert!(
@@ -25071,9 +25096,9 @@ mod tied_mirror_tests {
                     changed: true,
                     summary: String::new(),
                     notes: Vec::new(),
-                    folder_key: None,
                 }),
                 manual: true,
+                folder_key: None,
             },
         );
         assert_eq!(
@@ -25166,5 +25191,104 @@ mod size_limit_tests {
         let written = sharedfolder::read(&drive, KEY).unwrap().unwrap();
         assert_eq!(written.blobs.attachments.len(), 1);
         assert!(store.list_offline_outbox().unwrap().is_empty());
+    }
+}
+
+/// P4p2, revisão: o que a janela recebe da troca de senha da pasta.
+#[cfg(all(test, feature = "desktop"))]
+mod p4p2_window_tests {
+    use super::*;
+
+    const KEY: &str = "senha-atual-de-teste";
+    const NEW: &str = "senha-nova-de-teste-123";
+
+    /// Um computador em dia numa pasta nova, no destino 3.
+    fn computer() -> (tempfile::TempDir, Store) {
+        crate::idents::hooks::PROMOTION.with(|c| c.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Drive");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut store = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+        store
+            .save_intranet_config(&IntranetConfig {
+                mode: IntranetMode::SharedFolder,
+                member_name: "Servidor A".into(),
+                folder_files: vec![folder.join("ponte-sync.ponte").display().to_string()],
+                folder_key: KEY.into(),
+                ..IntranetConfig::default()
+            })
+            .unwrap();
+        store
+            .import_capture(&crate::model::sample_capture())
+            .unwrap();
+        let cfg = store.load_intranet_config().unwrap();
+        store
+            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .unwrap();
+        (dir, store)
+    }
+
+    fn request(rotation: Option<RotationAsk>) -> SyncRequest {
+        SyncRequest {
+            force_full: true,
+            manual: true,
+            folder_key: None,
+            allow_replace: false,
+            accept_bad_copy: false,
+            rotation,
+        }
+    }
+
+    /// Revisão 8: a troca passou do ponto sem volta e a sincronização falhou
+    /// depois; a senha nova chega à janela mesmo assim.
+    #[test]
+    fn p4p2_new_password_reaches_window_after_failed_sync() {
+        let (_dir, mut store) = computer();
+        crate::rotation::hooks::at("depois-dos-marcadores", || {
+            anyhow::bail!("queda simulada")
+        });
+        let outcome = serve_sync(
+            &mut store,
+            &request(Some(RotationAsk::Rotate(NEW.into()))),
+            &crate::ai::Reporter::silent(),
+        );
+        assert!(outcome.result.is_err());
+        assert_eq!(outcome.folder_key.as_deref(), Some(NEW));
+        let cfg = store.load_intranet_config().unwrap();
+        let mut panel = IntranetPanel::default();
+        panel.apply_sync_outcome(&mut store, &cfg, outcome);
+        assert_eq!(panel.draft.folder_key, NEW);
+    }
+
+    /// Revisão 10: as senhas digitadas para a troca saem da tela quando o
+    /// pedido parte, qualquer que seja o resultado.
+    #[test]
+    fn p4p2_rotation_fields_cleared_when_sent() {
+        let mut panel = IntranetPanel::default();
+        panel.rotation_new = NEW.into();
+        panel.rotation_confirm = NEW.into();
+        panel.send_rotation(RotationAsk::GiveUp);
+        assert!(panel.rotation_new.is_empty() && panel.rotation_confirm.is_empty());
+        assert!(panel.rotation_next.is_some());
+    }
+
+    /// Revisões 2 e 5: a tela pede a senha anterior (com "Continuar sem
+    /// ela"), ou a senha nova duas vezes, conforme o pedido da troca.
+    #[test]
+    fn p4p2_screen_asks_old_password_or_twice() {
+        let (_dir, mut store) = computer();
+        let cfg = store.load_intranet_config().unwrap();
+        let failed = |message: &str| SyncOutcome {
+            result: Err(message.to_owned()),
+            manual: true,
+            folder_key: None,
+        };
+        let mut panel = IntranetPanel::default();
+        panel.apply_sync_outcome(&mut store, &cfg, failed(crate::rotation::ASK_OLD));
+        assert!(panel.rotation_old && !panel.rotation_twice);
+        panel.apply_sync_outcome(&mut store, &cfg, failed(crate::rotation::ASK_TWICE));
+        assert!(panel.rotation_asks && panel.rotation_twice && !panel.rotation_old);
+        panel.apply_sync_outcome(&mut store, &cfg, failed(crate::rotation::ASK_NEW));
+        assert!(panel.rotation_asks && !panel.rotation_twice && !panel.rotation_old);
     }
 }

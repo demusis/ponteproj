@@ -688,3 +688,340 @@ fn p4_text_never_promises_removal() {
         assert!(text.contains(sentence), "{text}");
     }
 }
+
+// ----------------------------------------------------------- revisão --
+
+const ASK_OLD: &str = "Outro aparelho gravou na pasta com a senha anterior durante a troca. Digite a senha anterior para que esse trabalho entre.";
+const NOT_DONE: &str = "A troca de senha da pasta ainda não terminou";
+
+/// Uma sessão nova de A (o acervo aberto de novo: a sessão se perde).
+fn reopen_a(w: World) -> World {
+    let World { dir, folder, a, b } = w;
+    drop(a);
+    let a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+    World { dir, folder, a, b }
+}
+
+fn remember_off(store: &mut Store) {
+    let mut cfg = store.load_intranet_config().unwrap();
+    cfg.remember_folder_key = false;
+    store.save_intranet_config(&cfg).unwrap();
+}
+
+/// "Continuar a troca" com a senha anterior digitada, ou "Continuar sem
+/// ela" (`None`).
+fn with_old(store: &mut Store, key: &str, old: Option<&str>) -> anyhow::Result<RotationOutcome> {
+    let cfg = store.load_intranet_config().unwrap();
+    store
+        .resume_with_old_folder_password(&cfg, key, old, &silent())
+        .map(|o| o.expect("havia um plano"))
+}
+
+/// Revisão 1: o plano retomado e concluído dentro de uma sincronização
+/// comum não deixa a configuração velha por cima da nova.
+#[test]
+fn p4p2_resume_in_normal_sync_keeps_new_password() {
+    let mut w = world();
+    hooks::at("gravada", || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err());
+    assert!(has_plan(&w.a));
+    add_task(&mut w.a, "Tarefa de A na troca retomada");
+    sync_with(&mut w.a, KEY).unwrap();
+    assert!(!has_plan(&w.a));
+    let cfg = w.a.load_intranet_config().unwrap();
+    assert_eq!(cfg.folder_key, NEW_A);
+    assert_eq!(cfg.folder_key_previous, KEY);
+    sync_with(&mut w.a, NEW_A).unwrap();
+}
+
+/// Uma queda depois do passo `step` (3, 4 ou 5), numa sessão nova, retomada
+/// por uma sincronização comum com a senha nova; com "Guardar a senha"
+/// desligado, a senha anterior é pedida quando um nome anterior ainda a usa.
+fn resume_after(step: &'static str, remember: bool) {
+    let mut w = world();
+    let f = w.folder.clone();
+    if !remember {
+        remember_off(&mut w.a);
+    }
+    add_task(&mut w.a, "Tarefa de A antes da troca");
+    add_task(&mut w.b, "Tarefa de B antes da troca");
+    sync_with(&mut w.b, KEY).unwrap();
+    hooks::at(step, || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err(), "{step}");
+    let mut w = reopen_a(w);
+    match sync_with(&mut w.a, NEW_A) {
+        Ok(_) => {}
+        Err(error) if !remember && error.to_string().contains(ASK_OLD) => {
+            assert_eq!(finished(with_old(&mut w.a, NEW_A, Some(KEY))), 4);
+            sync_with(&mut w.a, NEW_A).unwrap();
+        }
+        Err(error) => panic!("{step}: {error:#}"),
+    }
+    assert!(!has_plan(&w.a), "{step}");
+    assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
+    assert_eq!(
+        marker_to(&g(&f, 3), NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte"),
+        "{step}"
+    );
+    assert_eq!(floor(&w.a), 4);
+    let cfg = w.a.load_intranet_config().unwrap();
+    if remember {
+        assert_eq!(cfg.folder_key, NEW_A);
+        assert_eq!(cfg.folder_key_previous, KEY);
+    } else {
+        assert!(cfg.folder_key.is_empty() && cfg.folder_key_previous.is_empty());
+    }
+    let tasks = tasks_in(&g(&f, 4), NEW_A);
+    for title in ["Tarefa de A antes da troca", "Tarefa de B antes da troca"] {
+        assert!(tasks.contains(&title.to_owned()), "{step}: {tasks:?}");
+    }
+    type_key(&mut w.b, NEW_A);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert!(has_task(&w.b, "Tarefa de A antes da troca"));
+}
+
+#[test]
+fn p4p2_resume_after_step_3_remembered() {
+    resume_after("sem-volta", true);
+}
+
+#[test]
+fn p4p2_resume_after_step_3_not_remembered() {
+    resume_after("sem-volta", false);
+}
+
+#[test]
+fn p4p2_resume_after_step_4_remembered() {
+    resume_after("antes-dos-marcadores", true);
+}
+
+#[test]
+fn p4p2_resume_after_step_4_not_remembered() {
+    resume_after("antes-dos-marcadores", false);
+}
+
+#[test]
+fn p4p2_resume_after_step_5_remembered() {
+    resume_after("depois-dos-marcadores", true);
+}
+
+#[test]
+fn p4p2_resume_after_step_5_not_remembered() {
+    resume_after("depois-dos-marcadores", false);
+}
+
+/// Revisão 2: sessão nova sem a senha anterior, e B gravou o `-g3` com ela
+/// durante a troca. A troca pede a senha anterior sem gravar nada; com
+/// "Continuar sem ela", a cópia de B fica à parte, nunca juntada, e o
+/// marcador vai.
+#[test]
+fn p4p2_old_password_asked_and_continue_without() {
+    let mut w = world();
+    let f = w.folder.clone();
+    remember_off(&mut w.a);
+    hooks::at("sem-volta", || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err());
+    add_task(&mut w.b, "Tarefa de B com a senha antiga");
+    sync_with(&mut w.b, KEY).unwrap();
+    let written_by_b = std::fs::read(g(&f, 3)).unwrap();
+    let mut w = reopen_a(w);
+    let before = folder_bytes(&f);
+    let error = error_of(sync_with(&mut w.a, NEW_A));
+    assert!(error.contains(ASK_OLD), "{error}");
+    assert_eq!(folder_bytes(&f), before);
+    assert!(has_plan(&w.a));
+    assert_eq!(finished(with_old(&mut w.a, NEW_A, None)), 4);
+    assert!(!has_plan(&w.a));
+    assert_eq!(
+        marker_to(&g(&f, 3), NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
+    assert!(!has_task(&w.a, "Tarefa de B com a senha antiga"));
+    assert!(!tasks_in(&g(&f, 4), NEW_A).contains(&"Tarefa de B com a senha antiga".to_owned()));
+    assert!(
+        folder_bytes(&f).values().any(|bytes| *bytes == written_by_b),
+        "a cópia de B não ficou à parte: {:?}",
+        files_in(&f)
+    );
+}
+
+/// Revisão 3: um computador configurado com `<raiz>-g3.ponte` troca a senha
+/// pelos nomes da raiz do plano, nunca por `-g3-g4`.
+#[test]
+fn p4p2_configured_destination_name_rotates() {
+    let mut w = world();
+    let f = w.folder.clone();
+    let mut cfg = w.a.load_intranet_config().unwrap();
+    cfg.folder_files = vec![g(&f, 3).display().to_string()];
+    w.a.save_intranet_config(&cfg).unwrap();
+    sync_with(&mut w.a, KEY).unwrap();
+    assert_eq!(finished(rotate(&mut w.a, KEY, NEW_A)), 4);
+    assert!(!has_plan(&w.a));
+    assert!(
+        !files_in(&f).iter().any(|n| n.contains("-g3-g")),
+        "{:?}",
+        files_in(&f)
+    );
+    assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
+    assert_eq!(
+        marker_to(&g(&f, 3), NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
+    sync_with(&mut w.a, NEW_A).unwrap();
+}
+
+/// Revisão 4: o plano só sai com o marcador da senha nova em cada nome
+/// anterior; um marcador que não pôde ser gravado deixa a troca para a
+/// próxima sincronização, sem nada coberto sem leitura.
+#[test]
+fn p4p2_plan_kept_until_every_marker() {
+    let mut w = world();
+    let f = w.folder.clone();
+    let g3 = g(&f, 3);
+    let locked = g3.clone();
+    hooks::at("antes-dos-marcadores", move || {
+        let mut permissions = std::fs::metadata(&locked)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&locked, permissions)?;
+        Ok(())
+    });
+    let error = error_of(rotate(&mut w.a, KEY, NEW_A));
+    assert!(error.contains(NOT_DONE), "{error}");
+    assert!(has_plan(&w.a));
+    assert!(marker_to(&g3, NEW_A).is_none());
+    let mut permissions = std::fs::metadata(&g3).unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&g3, permissions).unwrap();
+    sync_with(&mut w.a, NEW_A).unwrap();
+    assert!(!has_plan(&w.a));
+    assert_eq!(marker_to(&g3, NEW_A).as_deref(), Some("ponte-sync-g4.ponte"));
+}
+
+/// Tira do plano gravado a prova da senha nova (um plano de antes dela).
+fn strip_proof(store: &Store) {
+    let sealed: Vec<u8> = store
+        .conn
+        .query_row("SELECT payload FROM rotation_plan", [], |r| r.get(0))
+        .unwrap();
+    let plain = crate::protection::unseal(&sealed).unwrap();
+    let mut plan: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    plan.as_object_mut().unwrap().remove("proof");
+    let sealed = crate::protection::seal(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    store
+        .conn
+        .execute("UPDATE rotation_plan SET payload=?1", [sealed])
+        .unwrap();
+}
+
+/// Revisão 5: depois do ponto sem volta, sem nenhuma cópia do plano na
+/// pasta, uma senha digitada só vale com prova; sem prova nenhuma, digitada
+/// duas vezes.
+#[test]
+fn p4p2_typed_password_after_point_of_no_return_needs_proof() {
+    let mut w = world();
+    let f = w.folder.clone();
+    remember_off(&mut w.a);
+    hooks::at("sem-volta", || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err());
+    let mut w = reopen_a(w);
+    std::fs::remove_file(g(&f, 4)).unwrap();
+    let error = error_of(sync_with(&mut w.a, KEY));
+    assert!(error.contains(crate::rotation::ASK_NEW), "{error}");
+    let before = folder_bytes(&f);
+    let cfg = w.a.load_intranet_config().unwrap();
+    assert!(w
+        .a
+        .resume_folder_rotation(&cfg, KEY, Some("senha-errada-qualquer"), &silent())
+        .is_err());
+    assert_eq!(folder_bytes(&f), before);
+    assert!(has_plan(&w.a));
+    // Um plano sem a prova: a senha nova, digitada duas vezes.
+    strip_proof(&w.a);
+    let error = error_of(w.a.resume_folder_rotation(&cfg, KEY, Some(NEW_A), &silent()));
+    assert!(error.contains(crate::rotation::ASK_TWICE), "{error}");
+    assert_eq!(folder_bytes(&f), before);
+    w.a.rotation.typed_twice = Some(NEW_A.into());
+    let outcome = w
+        .a
+        .resume_folder_rotation(&cfg, KEY, Some(NEW_A), &silent())
+        .map(|o| o.unwrap());
+    assert_eq!(finished(outcome), 4);
+    assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
+    assert_eq!(
+        marker_to(&g(&f, 3), NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
+}
+
+/// Revisão 5, com a prova: sem cópia do plano na pasta, a senha nova certa
+/// vale de uma vez.
+#[test]
+fn p4p2_typed_password_proved_by_plan() {
+    let mut w = world();
+    let f = w.folder.clone();
+    remember_off(&mut w.a);
+    hooks::at("sem-volta", || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err());
+    let mut w = reopen_a(w);
+    std::fs::remove_file(g(&f, 4)).unwrap();
+    let cfg = w.a.load_intranet_config().unwrap();
+    assert!(w
+        .a
+        .resume_folder_rotation(&cfg, KEY, Some("senha-errada-qualquer"), &silent())
+        .is_err());
+    let outcome = w
+        .a
+        .resume_folder_rotation(&cfg, KEY, Some(NEW_A), &silent())
+        .map(|o| o.unwrap());
+    assert_eq!(finished(outcome), 4);
+    assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
+}
+
+/// Revisão 6: com "Guardar a senha" desligado, B só digita a senha nova; a
+/// guarda dele, selada com a anterior, fica à parte antes de ser regravada.
+#[test]
+fn p4p2_guard_sealed_with_other_password_kept_aside() {
+    let mut w = world();
+    remember_off(&mut w.b);
+    work_only_in_guard(&mut w, "Tarefa que só a guarda de B tem");
+    assert_eq!(finished(rotate(&mut w.a, KEY, NEW_A)), 4);
+    let guard = w.b.guard_copy_path().unwrap();
+    let old_guard = std::fs::read(&guard).unwrap();
+    type_key(&mut w.b, NEW_A);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    let dir = guard.parent().unwrap();
+    let kept = files_in(dir).into_iter().any(|name| {
+        dir.join(&name) != guard && std::fs::read(dir.join(&name)).ok() == Some(old_guard.clone())
+    });
+    assert!(kept, "{:?}", files_in(dir));
+}
+
+/// Revisão 7: nenhum marcador aponta para um destino ainda em preparo.
+#[test]
+fn p4p2_marker_waits_for_finalized_destination() {
+    let mut w = world();
+    let f = w.folder.clone();
+    let prepared = Rc::new(RefCell::new(Vec::new()));
+    let (keep, g4) = (prepared.clone(), g(&f, 4));
+    hooks::at("sem-volta", move || {
+        *keep.borrow_mut() = std::fs::read(&g4)?;
+        Ok(())
+    });
+    let (back, g4) = (prepared.clone(), g(&f, 4));
+    hooks::at("antes-dos-marcadores", move || {
+        std::fs::write(&g4, &*back.borrow())?;
+        Ok(())
+    });
+    let error = error_of(rotate(&mut w.a, KEY, NEW_A));
+    assert!(error.contains(NOT_DONE), "{error}");
+    assert!(marker_to(&g(&f, 3), NEW_A).is_none());
+    assert!(has_plan(&w.a));
+    sync_with(&mut w.a, NEW_A).unwrap();
+    assert!(!has_plan(&w.a));
+    assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
+    assert_eq!(
+        marker_to(&g(&f, 3), NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
+}
