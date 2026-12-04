@@ -85,6 +85,8 @@ pub mod recycle;
 /// number kept findable and the provisional marker.
 pub mod renumber;
 pub mod risk;
+/// A troca de senha da pasta compartilhada (P4).
+pub mod rotation;
 pub mod sharedfolder;
 /// `--export-state`: the records and tasks of the library as JSON, read only.
 #[cfg(feature = "desktop")]
@@ -260,6 +262,9 @@ mod n3ar_tests;
 mod n3b1_tests;
 #[cfg(test)]
 mod n3b2_tests;
+/// P4p1: a troca de senha da pasta até o ponto sem volta (tests only).
+#[cfg(test)]
+mod p4p1_tests;
 /// Pacote F2 + F3 (0.52.0): the features of 0.51.0 that create or edit
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]
