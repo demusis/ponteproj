@@ -651,6 +651,16 @@ fn p4_local_guard_and_pending_read_with_previous_password() {
     assert_eq!(w.b.load_intranet_config().unwrap().folder_key_previous, KEY);
     sync_with(&mut w.b, NEW_A).unwrap();
     assert!(has_task(&w.b, "Tarefa que só a guarda de B tem"));
+    // A guarda foi juntada: não fica uma cópia à parte dela.
+    let guard = w.b.guard_copy_path().unwrap();
+    let dir = guard.parent().unwrap();
+    assert!(
+        !files_in(dir)
+            .iter()
+            .any(|n| n.contains("guarda-divergente")),
+        "{:?}",
+        files_in(dir)
+    );
     sync_with(&mut w.a, NEW_A).unwrap();
     assert!(has_task(&w.a, "Tarefa que só a guarda de B tem"));
 }
@@ -1030,4 +1040,147 @@ fn p4p2_marker_waits_for_finalized_destination() {
         marker_to(&g(&f, 3), NEW_A).as_deref(),
         Some("ponte-sync-g4.ponte")
     );
+}
+
+// --------------------------------------------------- segunda revisão --
+
+/// O `-g3` com o cabeçalho em claro válido desta linhagem, mas com a
+/// moldura danificada (o nonce com o tamanho errado).
+fn spoil_framing(path: &Path) {
+    let bytes = std::fs::read(path).unwrap();
+    let line = sharedfolder::header_line(path).unwrap().unwrap();
+    let magic = line.iter().position(|b| *b == b'{').unwrap();
+    let mut header: serde_json::Value = serde_json::from_slice(&line[magic..]).unwrap();
+    header["nonce"] = "AAAA".into();
+    let mut spoiled = line[..magic].to_vec();
+    spoiled.extend(serde_json::to_vec(&header).unwrap());
+    spoiled.extend_from_slice(&bytes[line.len()..]);
+    std::fs::write(path, spoiled).unwrap();
+}
+
+/// Segunda revisão 1 e 3: um nome anterior estragado de vez não prende a
+/// troca: fica à parte, sem ser lido, com um aviso que o diz, e recebe o
+/// marcador.
+#[test]
+fn p4p2_spoiled_earlier_name_never_wedges() {
+    let mut w = world();
+    let f = w.folder.clone();
+    hooks::at("sem-volta", || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err());
+    spoil_framing(&g(&f, 3));
+    let spoiled = std::fs::read(g(&f, 3)).unwrap();
+    let report = sync_with(&mut w.a, NEW_A).unwrap();
+    assert!(!has_plan(&w.a), "{:?}", report.notes);
+    assert_eq!(
+        marker_to(&g(&f, 3), NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
+    assert!(folder_bytes(&f).values().any(|b| *b == spoiled));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("ponte-sync-g3.ponte") && n.contains("sem ser lido")),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// Segunda revisão 2: a senha anterior digitada que não abre nenhum nome
+/// anterior nem a guarda é pedida de novo; nada é gravado.
+#[test]
+fn p4p2_typed_old_password_is_checked() {
+    let mut w = world();
+    let f = w.folder.clone();
+    remember_off(&mut w.a);
+    hooks::at("sem-volta", || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err());
+    let mut w = reopen_a(w);
+    assert!(error_of(sync_with(&mut w.a, NEW_A)).contains(ASK_OLD));
+    let before = folder_bytes(&f);
+    let error = error_of(with_old(&mut w.a, NEW_A, Some("senha-errada-qualquer")));
+    assert!(
+        error.contains("A senha digitada não abre") && error.contains(ASK_OLD),
+        "{error}"
+    );
+    assert_eq!(folder_bytes(&f), before);
+    assert!(has_plan(&w.a));
+    assert_eq!(finished(with_old(&mut w.a, NEW_A, Some(KEY))), 4);
+    assert_eq!(
+        marker_to(&g(&f, 3), NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
+}
+
+/// Segunda revisão 5: "Guardar a senha" desligado, trabalho só na guarda de
+/// B, e B digita só a senha nova. Nada da guarda se perde (ela fica à
+/// parte, com o aviso) e B não fica preso esperando a versão mais recente.
+#[test]
+fn p4p2_guard_only_work_kept_when_only_new_password_typed() {
+    let mut w = world();
+    remember_off(&mut w.b);
+    work_only_in_guard(&mut w, "Tarefa que só a guarda de B tem");
+    assert_eq!(finished(rotate(&mut w.a, KEY, NEW_A)), 4);
+    let guard = w.b.guard_copy_path().unwrap();
+    let old_guard = std::fs::read(&guard).unwrap();
+    type_key(&mut w.b, NEW_A);
+    let report = sync_with(&mut w.b, NEW_A).unwrap();
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("cópia de segurança deste computador")),
+        "{:?}",
+        report.notes
+    );
+    let dir = guard.parent().unwrap();
+    let kept = files_in(dir).into_iter().any(|name| {
+        dir.join(&name) != guard && std::fs::read(dir.join(&name)).ok() == Some(old_guard.clone())
+    });
+    assert!(kept, "{:?}", files_in(dir));
+    add_task(&mut w.b, "Tarefa de B depois");
+    sync_with(&mut w.b, NEW_A).unwrap();
+    sync_with(&mut w.a, NEW_A).unwrap();
+    assert!(has_task(&w.a, "Tarefa de B depois"));
+}
+
+/// Segunda revisão 6: na finalização, o `-g4` de todo espelho preso (um
+/// Ponte mais novo gravou ali): nada é gravado, e nem a revisão nem a guarda
+/// registram o que não foi gravado.
+#[test]
+fn p4p2_finalization_with_every_destination_held_records_nothing() {
+    let mut w = world();
+    let f = w.folder.clone();
+    let lineage = lineage(&w.a);
+    hooks::at("sem-volta", || anyhow::bail!("queda simulada"));
+    assert!(rotate(&mut w.a, KEY, NEW_A).is_err());
+    sharedfolder::write_for_test(
+        &g(&f, 4),
+        NEW_A,
+        &WriteRequest {
+            lineage: &lineage,
+            revision: 1,
+            writer: "outro-aparelho",
+            writer_name: "Servidor L",
+            schema_version: 23,
+        },
+        sharedfolder::LEVEL + 1,
+        4,
+        "",
+        "",
+    );
+    let revision = w.a.load_intranet_config().unwrap().synced_revision;
+    let guard = w.a.guard_copy_path().unwrap();
+    let guard_bytes = std::fs::read(&guard).unwrap();
+    let before = folder_bytes(&f);
+    add_task(&mut w.a, "Tarefa de A com o -g4 preso");
+    let _ = sync_with(&mut w.a, NEW_A);
+    assert!(has_plan(&w.a));
+    assert_eq!(folder_bytes(&f), before);
+    assert_eq!(
+        w.a.load_intranet_config().unwrap().synced_revision,
+        revision
+    );
+    assert_eq!(std::fs::read(&guard).unwrap(), guard_bytes);
+    assert!(!w.a.list_offline_outbox().unwrap().is_empty());
 }
