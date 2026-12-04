@@ -1196,6 +1196,11 @@ fn n3b2r_a_conflict_sibling_alone_is_never_the_base() {
     add_task(&mut w.a, "Tarefa de A");
     let error = try_sync(&mut w.a).unwrap_err().to_string();
     assert!(error.contains("ainda não chegou"), "{error}");
+    // Re-revisão 2: o irmão é nomeado e a saída é dita.
+    assert!(
+        error.contains("ponte-sync-g3 (1).ponte") && error.contains("Equipe e sincronização"),
+        "{error}"
+    );
     assert_eq!(w.a.list_offline_outbox().unwrap().len(), 1);
     assert!(!g3(&f).exists());
     assert_eq!(std::fs::read(&sibling).unwrap(), sibling_bytes);
@@ -1203,9 +1208,10 @@ fn n3b2r_a_conflict_sibling_alone_is_never_the_base() {
     assert!(error.contains("ainda não chegou"), "{error}");
 }
 
-/// Revisão 3: um nome antigo que não é arquivo do Ponte (lixo, vazio) fica
-/// à parte, byte a byte, e recebe o marcador; a troca seguinte não tem nada
-/// a fazer. Um que muda no meio da troca fica como está e é coberto na
+/// Revisão 3: um nome antigo que não é arquivo do Ponte (lixo) fica à
+/// parte, byte a byte, e recebe o marcador; a troca seguinte não tem nada a
+/// fazer. Um arquivo vazio pode ser um envio que a nuvem ainda não terminou:
+/// fica como está, com o aviso. Um que muda no meio da troca fica como está e é coberto na
 /// seguinte, guardado à parte também.
 ///
 /// Vermelho em 7e2ac48: o nome lido como "sem arquivo" nunca é guardado nem
@@ -1221,12 +1227,24 @@ fn n3b2r_an_old_name_that_is_no_ponte_file_is_kept_aside_and_covered() {
     add_task(&mut w.a, "Tarefa de A");
     sync(&mut w.a);
     assert_g3_marker(&o1(&f));
-    assert_g3_marker(&o2(&f));
+    assert_eq!(std::fs::read(o2(&f)).unwrap(), b"", "o vazio fica");
     let aside = aside_bytes(&f);
     assert!(aside.contains(&garbage), "{}", aside.len());
-    assert!(aside.contains(&Vec::new()), "{}", aside.len());
     let again = sync(&mut w.a);
     assert!(again.written_to.is_empty(), "{:?}", again.written_to);
+    assert!(
+        again
+            .notes
+            .iter()
+            .any(|n| n.contains("ainda está chegando")),
+        "{:?}",
+        again.notes
+    );
+    assert!(
+        !again.notes.iter().any(|n| n.contains("mudou durante")),
+        "{:?}",
+        again.notes
+    );
     // Mudou no meio da troca: fica como está.
     let first = b"lixo um".to_vec();
     let second = b"lixo dois, gravado no meio".to_vec();
@@ -1246,6 +1264,50 @@ fn n3b2r_an_old_name_that_is_no_ponte_file_is_kept_aside_and_covered() {
     sync(&mut w.a);
     assert_g3_marker(&o1(&f));
     assert!(aside_bytes(&f).contains(&second));
+}
+
+/// Re-revisão 1: um arquivo do Ponte que ainda chega pela nuvem (o começo
+/// certo, a linha do cabeçalho sem fim; ou só um pedaço do começo) nunca é
+/// guardado em pedaço nem coberto: fica como está, com um aviso que não diz
+/// que ele "mudou".
+///
+/// Vermelho em 38c5d83: o pedaço vai à parte e o marcador toma o nome.
+#[test]
+fn n3b2r_a_ponte_file_still_arriving_at_an_old_name_is_left_alone() {
+    let mut w = eight_world(1);
+    assert!(sync(&mut w.a).promoted);
+    let f = w.folder(0).to_path_buf();
+    let whole = std::fs::read(g3(&f)).unwrap();
+    let line_end = whole.iter().position(|b| *b == b'\n').unwrap();
+    let second_end = line_end
+        + 1
+        + whole[line_end + 1..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .unwrap();
+    let truncated = whole[..second_end - 5].to_vec();
+    let prefix = whole[..7].to_vec();
+    std::fs::write(o1(&f), &truncated).unwrap();
+    std::fs::write(o2(&f), &prefix).unwrap();
+    add_task(&mut w.a, "Tarefa de A");
+    let report = sync(&mut w.a);
+    assert_eq!(std::fs::read(o1(&f)).unwrap(), truncated);
+    assert_eq!(std::fs::read(o2(&f)).unwrap(), prefix);
+    assert!(aside_bytes(&f).is_empty(), "nenhum pedaço à parte");
+    for notes in [&report.notes, &sync(&mut w.a).notes] {
+        assert!(
+            notes
+                .iter()
+                .filter(|n| n.contains("ainda está chegando"))
+                .count()
+                == 2,
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("mudou durante")),
+            "{notes:?}"
+        );
+    }
 }
 
 /// Revisão 3: o nome antigo que um Ponte mais novo gravou nunca é coberto.
