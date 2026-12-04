@@ -31,11 +31,17 @@ pub(crate) const ROTATION_PLAN_SQL: &str = "CREATE TABLE IF NOT EXISTS rotation_
 const SAME: &str = "A senha nova é igual à atual. Escolha uma senha que esta pasta nunca usou.";
 const MIRRORS: &str = "Conecte todos os espelhos da pasta para trocar a senha.";
 const UNDONE: &str = "Outro aparelho começou a trocar a senha da pasta ao mesmo tempo. Esta troca foi desfeita e a senha continua a anterior; nada se perdeu. Se a troca do outro aparelho terminar, digite aqui a senha nova definida lá; senão, peça a troca de novo em alguns minutos.";
+const MOVED: &str = "As pastas configuradas mudaram depois que a troca de senha começou. A troca foi desfeita e a senha continua a anterior; peça a troca de novo se ainda quiser.";
+const DAMAGED: &str = "O plano da troca de senha da pasta não pôde ser lido e foi descartado; a senha continua a anterior. Uma cópia em preparo que ele tenha gravado fica na pasta e não é usada.";
+const RETRY: &str = "não pôde ser lido agora; a próxima sincronização tenta de novo.";
 const ASK_NEW: &str =
     "Uma troca de senha da pasta ficou pela metade. Digite a senha nova escolhida para ela.";
 
-/// Acima do destino do piso, um `-g<k>` que não abre só conta até aqui (V7).
+/// Acima do destino do piso mais isto, um `-g<k>` fica fora da conta e do
+/// abandono, abrindo ou não (V7): um arquivo plantado não leva o número.
 const CEILING: u32 = 1000;
+/// O maior número de destino (nove algarismos).
+const LAST_DESTINATION: u32 = 999_999_999;
 
 /// Até onde a troca de senha chegou.
 pub enum RotationOutcome {
@@ -57,6 +63,18 @@ impl std::fmt::Display for AsksNewPassword {
 }
 
 impl std::error::Error for AsksNewPassword {}
+
+/// O plano gravado não se abre (selo ou conteúdo danificado).
+#[derive(Debug)]
+struct DamagedPlan;
+
+impl std::fmt::Display for DamagedPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DAMAGED)
+    }
+}
+
+impl std::error::Error for DamagedPlan {}
 
 /// O plano gravado. Sem `Debug`: as senhas nunca vão para um registro.
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,6 +99,18 @@ struct PlanMirror {
     written: bool,
 }
 
+/// O que o nome do destino M de um espelho guarda, para o plano.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Own {
+    /// A cópia em preparo deste plano.
+    Ours,
+    Absent,
+    /// Outra coisa, autenticada ou não.
+    Other,
+    /// Não pôde ser lido agora (preso, ainda chegando): não prova nada.
+    Unreadable,
+}
+
 impl Plan {
     fn target(&self, mirror: &PlanMirror) -> PathBuf {
         mirror.folder.join(destination_name(&mirror.raiz, self.to))
@@ -88,11 +118,33 @@ impl Plan {
 
     /// Se o arquivo em `path` é a cópia em preparo deste plano: abre com a
     /// senha nova, é do destino M e tem `em_preparo` igual ao plano.
-    fn owns(&self, path: &Path, new_key: &str) -> bool {
-        matches!(sharedfolder::read_any(path, new_key), Ok(Some(Found::Copy(copy)))
-            if copy.header.em_preparo == self.id
-                && copy.header.destino == self.to
-                && copy.header.lineage == self.lineage)
+    fn own(&self, path: &Path, new_key: &str) -> Own {
+        match sharedfolder::read_any(path, new_key) {
+            Ok(Some(Found::Copy(copy)))
+                if copy.header.em_preparo == self.id
+                    && copy.header.destino == self.to
+                    && copy.header.lineage == self.lineage =>
+            {
+                Own::Ours
+            }
+            Ok(None) => Own::Absent,
+            Ok(Some(_)) => Own::Other,
+            Err(error) if error.chain().any(|c| c.is::<std::io::Error>()) => Own::Unreadable,
+            Err(_) => Own::Other,
+        }
+    }
+
+    /// Se as pastas de `cfg` são as do plano (a ordem não conta).
+    fn same_folders(&self, cfg: &IntranetConfig) -> bool {
+        let mut planned: Vec<PathBuf> = self.mirrors.iter().map(|m| m.folder.clone()).collect();
+        let mut now: Vec<PathBuf> = cfg
+            .folder_paths()
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        planned.sort();
+        now.sort();
+        planned == now
     }
 }
 
@@ -115,7 +167,8 @@ impl Store {
         reporter: &Reporter,
     ) -> Result<RotationOutcome> {
         let (_, notes) = self.begin_folder_rotation(cfg, key, nova, reporter)?;
-        match self.resume_folder_rotation(cfg, key, None, reporter)? {
+        let cfg = self.load_intranet_config()?;
+        match self.resume_folder_rotation(&cfg, key, None, reporter)? {
             Some(RotationOutcome::Preparada { destino, .. }) => {
                 Ok(RotationOutcome::Preparada { destino, notes })
             }
@@ -145,7 +198,10 @@ impl Store {
             self.read_plan()?.is_none(),
             "Uma troca de senha da pasta já está em andamento neste computador; sincronize para que ela continue."
         );
-        ensure!(report.unreachable.is_empty(), MIRRORS);
+        ensure!(
+            report.unreachable.is_empty() && report.unwritten.is_empty(),
+            MIRRORS
+        );
         let cfg = self.load_intranet_config()?;
         let from = self.floor(&cfg.folder_lineage)?.destino;
         ensure!(
@@ -170,18 +226,25 @@ impl Store {
                     NomeDeDestino::ForaDoNumero => notes.push(format!(
                         "O arquivo {name} não é um arquivo que o Ponte use nesta pasta e não foi usado nem contado na troca de senha."
                     )),
-                    NomeDeDestino::Destino(k)
-                        if k > from.saturating_add(CEILING)
-                            && !opens(&folder.join(&name), key) =>
-                    {
+                    NomeDeDestino::Destino(k) if k > from.saturating_add(CEILING) => {
                         notes.push(format!(
-                            "O arquivo {name} não abre com a senha deste computador e não foi usado; ele ficou fora da troca de senha."
+                            "O arquivo {name} diz ser de um destino muito acima do atual e não foi usado; ele ficou fora da troca de senha."
                         ))
                     }
                     NomeDeDestino::Destino(k) => highest = highest.max(k),
                     NomeDeDestino::Outro => {}
                 }
             }
+            // O passo 2 parte da cópia do destino atual: sem ela, nada começa.
+            let source = folder.join(destination_name(&raiz, from));
+            ensure!(
+                matches!(sharedfolder::read(&source, key), Ok(Some(c))
+                    if c.header.lineage == cfg.folder_lineage
+                        && c.header.destino == from
+                        && c.header.em_preparo.is_empty()),
+                "{} não pôde ser lido; sincronize de novo antes de trocar a senha.",
+                source.display()
+            );
             mirrors.push(PlanMirror {
                 folder,
                 raiz,
@@ -189,6 +252,10 @@ impl Store {
             });
         }
         let to = highest + 1;
+        ensure!(
+            to <= LAST_DESTINATION,
+            "A pasta chegou ao maior número de arquivo possível; a senha não pode ser trocada."
+        );
         let remember = cfg.remember_folder_key;
         let plan = Plan {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -210,7 +277,7 @@ impl Store {
     /// Retoma o plano gravado (`None` quando não há plano): confere os
     /// espelhos, grava as cópias em preparo que faltam, ou termina o
     /// desfazer. `typed`: a senha nova digitada de novo, que só vale se abrir
-    /// as cópias que o plano já gravou.
+    /// toda cópia que diz ser deste plano.
     pub fn resume_folder_rotation(
         &mut self,
         cfg: &IntranetConfig,
@@ -219,52 +286,83 @@ impl Store {
         reporter: &Reporter,
     ) -> Result<Option<RotationOutcome>> {
         self.refuse_in_consult()?;
-        let Some(mut plan) = self.read_plan()? else {
-            return Ok(None);
+        let mut plan = match self.read_plan() {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(None),
+            Err(error) if error.is::<DamagedPlan>() => {
+                self.drop_plan()?;
+                return Ok(Some(RotationOutcome::Desfeita {
+                    message: DAMAGED.to_owned(),
+                }));
+            }
+            Err(error) => return Err(error),
         };
+        // "Guardar a senha" desligado no meio: as senhas saem do plano (V5).
+        if !cfg.remember_folder_key && (plan.new_key.is_some() || plan.old_key.is_some()) {
+            if let Some(new_key) = plan.new_key.take() {
+                self.rotation_key.get_or_insert(new_key);
+            }
+            plan.old_key = None;
+            self.write_plan(&plan)?;
+        }
         if let Some(typed) = typed {
-            let written: Vec<PathBuf> = plan
+            let marked: Vec<PathBuf> = plan
                 .mirrors
                 .iter()
-                .filter(|m| m.written)
                 .map(|m| plan.target(m))
-                .filter(|p| p.exists())
+                .filter(|p| sharedfolder::read_hint(p).is_some_and(|h| h.em_preparo == plan.id))
                 .collect();
             ensure!(
-                written.is_empty() || written.iter().any(|p| plan.owns(p, typed)),
+                marked.iter().all(|p| plan.own(p, typed) == Own::Ours),
                 "A senha digitada não abre as cópias que esta troca de senha já gravou na pasta. Digite a senha nova escolhida para ela, ou desista da troca."
             );
             self.rotation_key = Some(typed.to_owned());
         }
         let new_key = plan.new_key.clone().or_else(|| self.rotation_key.clone());
-        if plan.undoing {
-            return self.undo(&mut plan, new_key.as_deref()).map(Some);
+        let moved =
+            self.load_intranet_config()?.folder_lineage != plan.lineage || !plan.same_folders(cfg);
+        if plan.undoing || moved {
+            let undone = self.undo(&mut plan, new_key.as_deref())?;
+            return Ok(Some(if moved {
+                RotationOutcome::Desfeita {
+                    message: MOVED.to_owned(),
+                }
+            } else {
+                undone
+            }));
         }
         let new_key = new_key.ok_or(AsksNewPassword)?;
         reporter.step("Preparando a troca de senha da pasta…");
+        let mut owned: Vec<Own> = plan
+            .mirrors
+            .iter()
+            .map(|m| plan.own(&plan.target(m), &new_key))
+            .collect();
+        if let Some(at) = owned.iter().position(|o| *o == Own::Unreadable) {
+            bail!("{} {RETRY}", plan.target(&plan.mirrors[at]).display());
+        }
         for at in 0..plan.mirrors.len() {
-            if self.foreign_in(&plan, (key, &new_key))? {
+            if self.foreign_in(&plan, &owned)? {
                 return self.undo(&mut plan, Some(&new_key)).map(Some);
             }
-            let target = plan.target(&plan.mirrors[at]);
-            if !plan.owns(&target, &new_key) {
-                if target.exists() {
-                    return self.undo(&mut plan, Some(&new_key)).map(Some);
-                }
+            if owned[at] == Own::Absent {
                 hit("antes-de-gravar")?;
-                if !self.prepare(cfg, key, &plan, at, &new_key)? {
-                    return self.undo(&mut plan, Some(&new_key)).map(Some);
+                owned[at] = self.prepare(cfg, key, &plan, at, &new_key)?;
+                if owned[at] == Own::Unreadable {
+                    bail!("{} {RETRY}", plan.target(&plan.mirrors[at]).display());
                 }
                 hit("escrita")?;
+            }
+            if owned[at] != Own::Ours {
+                return self.undo(&mut plan, Some(&new_key)).map(Some);
+            }
+            if !plan.mirrors[at].written {
                 plan.mirrors[at].written = true;
                 self.write_plan(&plan)?;
                 hit("gravada")?;
-            } else if !plan.mirrors[at].written {
-                plan.mirrors[at].written = true;
-                self.write_plan(&plan)?;
             }
         }
-        if self.foreign_in(&plan, (key, &new_key))? {
+        if self.foreign_in(&plan, &owned)? {
             return self.undo(&mut plan, Some(&new_key)).map(Some);
         }
         Ok(Some(RotationOutcome::Preparada {
@@ -308,7 +406,7 @@ impl Store {
 
     /// O passo 2 num espelho: a cópia do destino N, selada de novo com a
     /// senha nova no destino M, em preparo, num nome livre, e relida.
-    /// `false`: o nome foi ocupado por um arquivo que não é do plano.
+    /// Devolve o que o nome guarda depois (outro: ocupado por outro).
     fn prepare(
         &self,
         cfg: &IntranetConfig,
@@ -316,11 +414,13 @@ impl Store {
         plan: &Plan,
         at: usize,
         new_key: &str,
-    ) -> Result<bool> {
+    ) -> Result<Own> {
         let mirror = &plan.mirrors[at];
         let source = mirror
             .folder
             .join(destination_name(&mirror.raiz, plan.from));
+        // P4p2: esta cópia é um retrato do -g<N> na hora do preparo; a
+        // finalização (passo 4) a refaz a partir do acervo e do -g<N> atual.
         let copy = sharedfolder::read(&source, key)?
             .filter(|c| {
                 c.header.lineage == plan.lineage
@@ -350,37 +450,40 @@ impl Store {
         ) {
             Ok(_) => {}
             Err(error) if error.is::<sharedfolder::ChangedMeanwhile>() => {
-                return Ok(plan.owns(&target, new_key))
+                return Ok(plan.own(&target, new_key))
             }
             Err(error) => return Err(error),
         }
+        let own = plan.own(&target, new_key);
         ensure!(
-            plan.owns(&target, new_key),
+            own == Own::Ours,
             "A cópia gravada em {} não confere; sincronize de novo.",
             target.display()
         );
-        Ok(true)
+        Ok(own)
     }
 
     /// Se a pasta mostra outra troca: em qualquer espelho, um `-g<k>` com
     /// k ≥ M que não é do plano, ou uma cópia em conflito de um deles (V2);
-    /// ou o piso deste aparelho subiu acima de N por outra via.
-    /// Um `-g<k>` fora da conta do número (V7: não abre com a senha atual e
-    /// está mais de 1000 acima do piso) não conta.
-    fn foreign_in(&self, plan: &Plan, (key, new_key): (&str, &str)) -> Result<bool> {
+    /// ou o piso deste aparelho subiu acima de N por outra via. Só o nome do
+    /// destino M é aberto, uma vez por retomada (`owned`); acima do teto,
+    /// nada conta (V7).
+    fn foreign_in(&self, plan: &Plan, owned: &[Own]) -> Result<bool> {
         if self.floor(&plan.lineage)?.destino > plan.from {
             return Ok(true);
         }
-        for mirror in &plan.mirrors {
+        let ceiling = plan.from.saturating_add(CEILING);
+        for (mirror, own) in plan.mirrors.iter().zip(owned) {
             for name in names_in(&mirror.folder)? {
-                let path = mirror.folder.join(&name);
                 let foreign = match destination_of(&mirror.raiz, &name) {
-                    NomeDeDestino::Destino(k) => {
-                        k >= plan.to
-                            && !plan.owns(&path, new_key)
-                            && (k <= plan.from.saturating_add(CEILING) || opens(&path, key))
-                    }
-                    _ => conflict_destination(&mirror.raiz, &name).is_some_and(|k| k >= plan.to),
+                    NomeDeDestino::Destino(k) if k == plan.to => match own {
+                        Own::Ours => false,
+                        Own::Unreadable => bail!("{name} {RETRY}"),
+                        Own::Absent | Own::Other => true,
+                    },
+                    NomeDeDestino::Destino(k) => k > plan.to && k <= ceiling,
+                    _ => conflict_destination(&mirror.raiz, &name)
+                        .is_some_and(|k| k >= plan.to && k <= ceiling),
                 };
                 if foreign {
                     return Ok(true);
@@ -393,7 +496,8 @@ impl Store {
     /// Desfaz o plano (V6): grava "desfazendo" antes de tocar a pasta; com a
     /// senha nova, apaga só as cópias que provam ser dele, com o cabeçalho
     /// conferido de novo logo antes; o plano sai quando nenhuma resta num
-    /// espelho alcançável. Sem a senha nova, nada é apagado.
+    /// espelho alcançável, nem uma que não pôde ser lida. Sem a senha nova,
+    /// nada é apagado.
     fn undo(&mut self, plan: &mut Plan, new_key: Option<&str>) -> Result<RotationOutcome> {
         if !plan.undoing {
             plan.undoing = true;
@@ -404,12 +508,18 @@ impl Store {
             let mut left = false;
             for mirror in &plan.mirrors {
                 let target = plan.target(mirror);
+                match plan.own(&target, new_key) {
+                    Own::Ours => {}
+                    Own::Unreadable => {
+                        left = true;
+                        continue;
+                    }
+                    Own::Absent | Own::Other => continue,
+                }
                 let Ok(Some(seen)) = sharedfolder::header_line(&target) else {
+                    left = true;
                     continue;
                 };
-                if !plan.owns(&target, new_key) {
-                    continue;
-                }
                 hit("antes-de-apagar")?;
                 if sharedfolder::header_line(&target).ok().flatten().as_ref() == Some(&seen) {
                     std::fs::remove_file(&target).with_context(|| {
@@ -417,7 +527,7 @@ impl Store {
                     })?;
                     hit("apagada")?;
                 } else {
-                    left |= plan.owns(&target, new_key);
+                    left |= matches!(plan.own(&target, new_key), Own::Ours | Own::Unreadable);
                 }
             }
             ensure!(
@@ -431,16 +541,20 @@ impl Store {
         })
     }
 
-    fn read_plan(&self) -> Result<Option<Plan>> {
-        let table: Option<i64> = self
+    fn plan_table(&self) -> Result<bool> {
+        Ok(self
             .conn
             .query_row(
                 "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='rotation_plan'",
                 [],
-                |r| r.get(0),
+                |_| Ok(()),
             )
-            .optional()?;
-        if table.is_none() {
+            .optional()?
+            .is_some())
+    }
+
+    fn read_plan(&self) -> Result<Option<Plan>> {
+        if !self.plan_table()? {
             return Ok(None);
         }
         let sealed: Option<Vec<u8>> = self
@@ -451,9 +565,10 @@ impl Store {
             .optional()?;
         sealed
             .map(|bytes| {
-                let plain = crate::protection::unseal(&bytes)?;
-                serde_json::from_slice(&plain)
-                    .map_err(|_| anyhow!("O plano da troca de senha da pasta está danificado."))
+                crate::protection::unseal(&bytes)
+                    .ok()
+                    .and_then(|plain| serde_json::from_slice(&plain).ok())
+                    .ok_or_else(|| anyhow::Error::new(DamagedPlan))
             })
             .transpose()
     }
@@ -468,17 +583,14 @@ impl Store {
         Ok(())
     }
 
+    /// Tira o plano, legível ou não; nenhum arquivo é tocado.
     fn drop_plan(&mut self) -> Result<()> {
-        if self.read_plan()?.is_some() {
+        if self.plan_table()? {
             self.conn.execute("DELETE FROM rotation_plan", [])?;
         }
         self.rotation_key = None;
         Ok(())
     }
-}
-
-fn opens(path: &Path, key: &str) -> bool {
-    matches!(sharedfolder::read_any(path, key), Ok(Some(_)))
 }
 
 /// Os nomes de uma pasta; uma que não se lista é espelho fora (V8).
