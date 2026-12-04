@@ -747,6 +747,9 @@ impl Removed {
         }
     }
 
+    /// As marcas de exclusão definitiva do resultado (F4c).
+    pub(crate) fn purged(&mut self, _marks: &[crate::intranet::PurgeMark]) {}
+
     /// The same removals without those recorded by number: for a holder
     /// whose numbers may name other items.
     pub(crate) fn by_uid_only(&self) -> Self {

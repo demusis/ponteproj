@@ -2273,6 +2273,11 @@ impl Store {
         }
     }
 
+    /// Os números apagados de vez que a busca encontra (F4c).
+    pub fn purged_numbers(&self, _query: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Active documents matching `query` (empty: all), memoized per query
     /// until the library changes.
     pub fn list_documents(&self, query: &str) -> Result<Vec<DocumentSummary>> {
