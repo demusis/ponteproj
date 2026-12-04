@@ -5949,7 +5949,10 @@ impl Store {
         allow_replace: bool,
         reporter: &crate::ai::Reporter,
     ) -> Result<FolderSyncReport> {
-        let report = self.sync_with_folders_inner(cfg, key, allow_replace, reporter)?;
+        // A troca de senha pela metade continua antes (§7.2).
+        let notes = self.rotation_before_exchange(cfg, key, reporter)?;
+        let mut report = self.sync_with_folders_inner(cfg, key, allow_replace, reporter)?;
+        report.notes.extend(notes);
         #[cfg(test)]
         crate::idents::test_support::check_f1_step(&self.conn, "uma troca pela pasta");
         Ok(report)

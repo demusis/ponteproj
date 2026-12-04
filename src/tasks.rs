@@ -2279,6 +2279,7 @@ mod planning_tests {
                 replacement_notes: Default::default(),
                 accept_bad_safety_copy: false,
                 upgrade_notice: None,
+                rotation_key: None,
                 consulta: None,
                 device_dir: None,
                 folder_role: Default::default(),

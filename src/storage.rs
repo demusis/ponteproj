@@ -398,6 +398,9 @@ pub struct Store {
     /// at this opening (it opened as it was, schema 21): told to the person
     /// once ([`Store::take_upgrade_notice`]); the next opening tries again.
     pub(crate) upgrade_notice: Option<String>,
+    /// A senha nova de uma troca de senha da pasta em curso, só nesta
+    /// sessão (com "Guardar a senha" desligado, o plano não a guarda).
+    pub(crate) rotation_key: Option<String>,
     /// Set when the library is open only to be looked at: its update to the
     /// schema of this build failed (or the opening met the lock, no room, a
     /// failing disk) and nothing may be written or sent until it is done.
@@ -1005,6 +1008,7 @@ fn lazy_tables_step(tx: &Connection) -> Result<()> {
         ID_HIGH_SQL,
         CARRY_LOG_SQL,
         GONE_DOCUMENTS_SQL,
+        crate::rotation::ROTATION_PLAN_SQL,
     ] {
         tx.execute_batch(sql)?;
     }
@@ -1242,6 +1246,7 @@ impl Store {
             replacement_notes: Default::default(),
             accept_bad_safety_copy: false,
             upgrade_notice: None,
+            rotation_key: None,
             consulta: None,
             device_dir: None,
             folder_role: crate::formatfloor::FolderRole::Desktop,
@@ -1402,6 +1407,7 @@ impl Store {
             replacement_notes: Default::default(),
             accept_bad_safety_copy: false,
             upgrade_notice: None,
+            rotation_key: None,
             consulta: None,
             device_dir: None,
             folder_role: crate::formatfloor::FolderRole::Desktop,

@@ -317,6 +317,20 @@ fn destination_behind(root: &str, candidate: &str) -> Option<String> {
     destination_number(&rest[..end]).map(|k| destination_name(root, k))
 }
 
+/// O destino de que `candidate` é cópia em conflito (RF18), se for uma:
+/// `ponte-sync-g4 (1).ponte` é do destino 4.
+pub fn conflict_destination(root: &str, candidate: &str) -> Option<u32> {
+    let real = format!("{root}.ponte");
+    let nine = format!("{root}{}.ponte", crate::sharedfolder::NINE_SUFFIX);
+    if sibling_kind(&real, &nine, candidate) != Some(Sibling::ConflictCopy) {
+        return None;
+    }
+    match destination_of(root, &destination_behind(root, candidate)?) {
+        NomeDeDestino::Destino(k) => Some(k),
+        _ => None,
+    }
+}
+
 /// What `candidate` is beside the configured file `real_name`, whose file of
 /// format 9 is `nine_name` (both bare names): a copy of either or of a
 /// destination `-g<k>` of the same root (RF18; see [`classify`]), never the

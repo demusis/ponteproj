@@ -737,6 +737,38 @@ pub fn write_checked(
     )
 }
 
+/// Grava a cópia em preparo de um plano de troca de senha (§7.2, passo 2):
+/// nível 3 no destino `destino`, com `em_preparo` = `plano`, só num nome
+/// livre (`move_no_replace`; ocupado: [`ChangedMeanwhile`]).
+pub(crate) fn write_prepared(
+    path: &Path,
+    password: &str,
+    request: &WriteRequest<'_>,
+    (payload, blobs): (&Payload, &Blobs),
+    (destino, plano): (u32, &str),
+) -> Result<Header> {
+    ensure!(
+        !plano.is_empty() && destino > PRIMEIRO_DESTINO,
+        "Plano de troca de senha inválido."
+    );
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    write_shaped(
+        path,
+        password,
+        request,
+        pack(payload, blobs)?,
+        &Shape {
+            format: FORMAT_9,
+            level: LEVEL,
+            points_to: "",
+            destino,
+            em_preparo: plano,
+        },
+        &now,
+        Some(&None),
+    )
+}
+
 /// O corpo de um marcador que aponta `moved_to`.
 fn stub_body(moved_to: &str) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(&StubBody {
