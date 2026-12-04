@@ -129,7 +129,16 @@ impl Plan {
             }
             Ok(None) => Own::Absent,
             Ok(Some(_)) => Own::Other,
-            Err(error) if error.chain().any(|c| c.is::<std::io::Error>()) => Own::Unreadable,
+            // Abrir, travar ou ler que falhou não prova nada; um arquivo curto
+            // demais para ter cabeçalho é outro arquivo.
+            Err(error)
+                if error.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() != std::io::ErrorKind::UnexpectedEof)
+                }) =>
+            {
+                Own::Unreadable
+            }
             Err(_) => Own::Other,
         }
     }
@@ -143,7 +152,9 @@ impl Plan {
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
         planned.sort();
+        planned.dedup();
         now.sort();
+        now.dedup();
         planned == now
     }
 }
@@ -245,11 +256,17 @@ impl Store {
                 "{} não pôde ser lido; sincronize de novo antes de trocar a senha.",
                 source.display()
             );
-            mirrors.push(PlanMirror {
+            // A mesma pasta e raiz duas vezes na lista: um espelho só.
+            let mirror = PlanMirror {
                 folder,
                 raiz,
                 written: false,
-            });
+            };
+            if !mirrors.iter().any(|m: &PlanMirror| {
+                m.folder == mirror.folder && m.raiz.eq_ignore_ascii_case(&mirror.raiz)
+            }) {
+                mirrors.push(mirror);
+            }
         }
         let to = highest + 1;
         ensure!(
@@ -312,8 +329,12 @@ impl Store {
                 .map(|m| plan.target(m))
                 .filter(|p| sharedfolder::read_hint(p).is_some_and(|h| h.em_preparo == plan.id))
                 .collect();
+            let owns: Vec<Own> = marked.iter().map(|p| plan.own(p, typed)).collect();
+            if let Some(at) = owns.iter().position(|o| *o == Own::Unreadable) {
+                bail!("{} {RETRY}", marked[at].display());
+            }
             ensure!(
-                marked.iter().all(|p| plan.own(p, typed) == Own::Ours),
+                owns.iter().all(|o| *o == Own::Ours),
                 "A senha digitada não abre as cópias que esta troca de senha já gravou na pasta. Digite a senha nova escolhida para ela, ou desista da troca."
             );
             self.rotation_key = Some(typed.to_owned());
