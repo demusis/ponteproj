@@ -296,6 +296,22 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
 /// partial file. When the copy changed, the answer carries `bytes`, the length
 /// of the file now at `path`, so the app can check what it will upload.
 fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result<Value> {
+    sync_paths_with(store, path, pending, key, "")
+}
+
+/// [`sync_paths`] with `previous`, the password of the folder this phone
+/// last synchronized with when the person typed another since (P4q): only
+/// this phone's own files (its pending copies, its guard) are read with it,
+/// never the file of the folder. It lives in the app's memory and in this
+/// call; it is never saved.
+fn sync_paths_with(
+    store: &mut Store,
+    path: &str,
+    pending: &str,
+    key: &str,
+    previous: &str,
+) -> Result<Value> {
+    let _ = previous;
     // Open only to be looked at: the transport file and the pending copies
     // are not read, nothing is written, nothing is sent.
     store.refuse_in_consult()?;
@@ -8231,5 +8247,233 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(attachments_of(&t.phone, record), ["foto-r.pdf"]);
         discard_card(&mut t.phone, second).unwrap();
         assert!(refused_attachments(&t.phone).unwrap()["items"].as_array().unwrap().is_empty());
+    }
+
+    // ---------------------------------------------------------- P4q --
+    // The password change of the folder, on the phone (`desenho-fechamento-
+    // v4.md` §7.2 "Celular (P4q)", §1.7 "Celular"; RF11, RF16).
+
+    /// The password a computer changed the folder to (destination 4).
+    const NEW: &str = "senha-nova-da-pasta-456";
+    const IN_PROGRESS: &str =
+        "Uma troca de senha está em andamento em outro aparelho; tente de novo em instantes.";
+
+    /// The computer and the phone on `-g3` with KEY; the phone made a task
+    /// that only reached its pending copy (the upload failed); then the
+    /// computer changed the password to NEW. The phone's library is the
+    /// app's: "Guardar a senha" off, as `settle_library` makes it. Returns
+    /// (phone, `-g3`, `-g4`, the pending copy).
+    fn rotated_with_pending(dir: &Path) -> (Store, PathBuf, PathBuf, PathBuf) {
+        let (mut computer, _drive, mut phone, g3) = promoted_with_phone(dir);
+        let mut cfg = phone.load_intranet_config().unwrap();
+        cfg.remember_folder_key = false;
+        phone.save_intranet_config(&cfg).unwrap();
+        let work = dir.join("work.ponte");
+        let w = work.display().to_string();
+        std::fs::copy(&g3, &work).unwrap();
+        sync_paths(&mut phone, &w, "", KEY).unwrap();
+        std::fs::copy(&work, &g3).unwrap();
+        create_task(&mut phone, &json!({"title": "Tarefa só no pendente"})).unwrap();
+        std::fs::copy(&g3, &work).unwrap();
+        assert_eq!(sync_paths(&mut phone, &w, "", KEY).unwrap()["written"], json!(true));
+        let pending = dir.join("pendente.ponte");
+        std::fs::copy(&work, &pending).unwrap();
+        let reporter = ponteproj::ai::Reporter::silent();
+        let cfg = computer.load_intranet_config().unwrap();
+        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        let cfg = computer.load_intranet_config().unwrap();
+        match computer.rotate_folder_password(&cfg, KEY, NEW, &reporter) {
+            Ok(ponteproj::rotation::RotationOutcome::Concluida { destino, .. }) => assert_eq!(destino, 4),
+            Ok(_) => panic!("a troca de senha não terminou"),
+            Err(error) => panic!("a troca de senha falhou: {error:#}"),
+        }
+        let g4 = g3.with_file_name("ponte-sync-g4.ponte");
+        assert!(g4.is_file());
+        (phone, g3, g4, pending)
+    }
+
+    fn titles_in(path: &Path, password: &str) -> Vec<String> {
+        match ponteproj::sharedfolder::read_any(path, password).unwrap() {
+            Some(ponteproj::sharedfolder::Found::Copy(copy)) => {
+                copy.payload.snapshot.tasks.iter().map(|t| t.title.clone()).collect()
+            }
+            _ => panic!("not a copy: {}", path.display()),
+        }
+    }
+
+    /// §1.7: the file picked is a marker that only gives its hint (sealed
+    /// with the new password). The phone asks for the new password and the
+    /// file the marker points to; nothing is read, written or changed.
+    #[test]
+    fn p4q_marker_with_old_password_asks_new_password_and_file() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, g3, _g4, pending) = rotated_with_pending(&dir.0);
+        let work = dir.0.join("work-marcador.ponte");
+        std::fs::copy(&g3, &work).unwrap();
+        let (before, marker, kept) =
+            (phone_state(&phone), std::fs::read(&work).unwrap(), std::fs::read(&pending).unwrap());
+        let error = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), KEY, "")
+            .unwrap_err();
+        let answer = error_answer(&error);
+        assert!(
+            answer["error"].as_str().unwrap().contains(
+                "A senha da pasta mudou em outro aparelho. Digite a senha nova e escolha em Ajustes o arquivo ponte-sync-g4.ponte."
+            ),
+            "{answer}"
+        );
+        assert_eq!(answer["code"], json!("pick_file"), "{answer}");
+        assert_eq!(answer["points_to"], json!("ponte-sync-g4.ponte"), "{answer}");
+        assert_eq!(answer["new_password"], json!(true), "{answer}");
+        assert_eq!(phone_state(&phone), before);
+        assert_eq!(std::fs::read(&work).unwrap(), marker);
+        assert_eq!(std::fs::read(&pending).unwrap(), kept);
+    }
+
+    /// §1.7: a marker that opens with the password typed asks only for the
+    /// file; the pending copy that does not open is left as it is (nothing
+    /// kept aside before the person picks the file).
+    #[test]
+    fn p4q_marker_with_new_password_asks_only_the_file() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, g3, _g4, pending) = rotated_with_pending(&dir.0);
+        let work = dir.0.join("work-marcador.ponte");
+        std::fs::copy(&g3, &work).unwrap();
+        let (before, kept) = (phone_state(&phone), std::fs::read(&pending).unwrap());
+        let error = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), NEW, "")
+            .unwrap_err();
+        let answer = error_answer(&error);
+        assert!(
+            answer["error"].as_str().unwrap().contains(
+                "O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo ponte-sync-g4.ponte, na mesma pasta do Drive."
+            ),
+            "{answer}"
+        );
+        assert_eq!(answer["code"], json!("pick_file"), "{answer}");
+        assert_eq!(answer["points_to"], json!("ponte-sync-g4.ponte"), "{answer}");
+        assert_eq!(answer["new_password"], json!(false), "{answer}");
+        assert_eq!(phone_state(&phone), before);
+        assert_eq!(std::fs::read(&pending).unwrap(), kept);
+        assert!(!ponteproj::sharedfolder::aside_path(&pending).unwrap().exists());
+    }
+
+    /// §7.2: the core reads the pending copies with the password typed and,
+    /// when that fails, with the one this phone last synchronized with. The
+    /// pending copy (destination 3) is a donor: its creation reaches `-g4`,
+    /// it is rewritten and settled. Neither password is saved.
+    #[test]
+    fn p4q_pending_read_with_previous_password_is_merged() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, g4, pending) = rotated_with_pending(&dir.0);
+        let work = dir.0.join("work-g4.ponte");
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), NEW, KEY)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(answer["written"], json!(true), "{answer}");
+        assert_eq!(answer["pending_settled"], json!(true), "{answer}");
+        assert!(titles_in(&work, NEW).contains(&"Tarefa só no pendente".to_owned()), "{answer}");
+        assert!(phone.list_tasks().unwrap().iter().any(|t| t.title == "Tarefa só no pendente"));
+        let lineage = phone.load_intranet_config().unwrap().folder_lineage;
+        assert_eq!(phone.floor(&lineage).unwrap().destino, 4);
+        let cfg = phone.load_intranet_config().unwrap();
+        assert!(cfg.folder_key.is_empty() && cfg.folder_key_previous.is_empty(), "nothing saved");
+    }
+
+    /// A pending copy that opens with no password the phone has (the one it
+    /// last synchronized with was lost, or never given), or that is damaged,
+    /// short or empty, never stops the phone: it is kept aside, unread, and
+    /// the exchange goes on; the person is told.
+    #[test]
+    fn p4q_pending_that_does_not_open_is_kept_aside_and_never_wedges() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, g4, pending) = rotated_with_pending(&dir.0);
+        let spoiled = dir.0.join("pendente-novo-1.ponte");
+        std::fs::write(&spoiled, b"nada que se abra").unwrap();
+        let short = dir.0.join("pendente-novo-2.ponte");
+        std::fs::write(&short, b"PON").unwrap();
+        let empty = dir.0.join("pendente-novo-3.ponte");
+        std::fs::write(&empty, b"").unwrap();
+        let all = [&pending, &spoiled, &short, &empty];
+        let kept: Vec<Vec<u8>> = all.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        let listed = all.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+        let work = dir.0.join("work-g4.ponte");
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work.display().to_string(), &listed, NEW, "")
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(answer["pending_settled"], json!(true), "{answer}");
+        for (path, bytes) in all.iter().zip(&kept).take(3) {
+            let aside = ponteproj::sharedfolder::aside_path(path).unwrap();
+            assert_eq!(std::fs::read(&aside).ok().as_ref(), Some(bytes), "{answer}");
+        }
+        let notes = answer["notes"].to_string();
+        assert!(notes.contains("não abre com a senha atual nem com a anterior"), "{answer}");
+        // The next exchange, with the pending copies gone, goes on.
+        std::fs::copy(&work, &g4).unwrap();
+        sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, "").unwrap();
+    }
+
+    /// RF11: the password the phone last synchronized with never opens a
+    /// file of the folder: an old copy picked is refused, nothing changes.
+    #[test]
+    fn p4q_previous_password_never_opens_the_folder_file() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, _g4, pending) = rotated_with_pending(&dir.0);
+        let work = dir.0.join("work-antigo.ponte");
+        std::fs::copy(&pending, &work).unwrap();
+        let (before, bytes) = (phone_state(&phone), std::fs::read(&work).unwrap());
+        assert!(sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, KEY).is_err());
+        assert_eq!(phone_state(&phone), before);
+        assert_eq!(std::fs::read(&work).unwrap(), bytes);
+    }
+
+    /// §1.7, §7.2 (V6): a copy in preparation is never a base, opened with
+    /// the new password or seen only by its hint; after 3 days the message
+    /// is the way out. Nothing is written or changed.
+    #[test]
+    fn p4q_destination_in_preparation_is_never_base() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, g4, _pending) = rotated_with_pending(&dir.0);
+        let lineage = phone.load_intranet_config().unwrap().folder_lineage;
+        let work = dir.0.join("work-preparo.ponte");
+        let prepared = |at: chrono::DateTime<chrono::Utc>| {
+            std::fs::copy(&g4, &work).unwrap();
+            ponteproj::sharedfolder::reseal_for_test(&work, NEW, 3, |header, _| {
+                header.em_preparo = "plano-de-outro-aparelho".into();
+                header.written_at = at.to_rfc3339();
+            })
+            .unwrap();
+            std::fs::read(&work).unwrap()
+        };
+        let before = phone_state(&phone);
+        let floor = phone.floor(&lineage).unwrap().destino;
+        for key in [NEW, KEY] {
+            let bytes = prepared(chrono::Utc::now());
+            let error = format!("{:#}", sync_paths_with(&mut phone, &work.display().to_string(), "", key, "").unwrap_err());
+            assert!(error.contains(IN_PROGRESS), "{key}: {error}");
+            assert_eq!(std::fs::read(&work).unwrap(), bytes);
+            assert_eq!(phone_state(&phone), before);
+            assert_eq!(phone.floor(&lineage).unwrap().destino, floor);
+        }
+        let at = chrono::Utc::now() - chrono::Duration::days(5);
+        prepared(at);
+        let error = format!("{:#}", sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, "").unwrap_err());
+        let date = at.format("%d/%m/%Y").to_string();
+        assert!(
+            error.contains(&format!("Uma troca de senha começou em {date} em outro aparelho e não terminou. Se aquele aparelho não voltar, digite de novo a senha anterior"))
+                && error.contains("escolha também de novo em Ajustes o arquivo que este aparelho usava antes"),
+            "{error}"
+        );
+        assert_eq!(phone_state(&phone), before);
     }
 }

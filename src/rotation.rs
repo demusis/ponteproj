@@ -131,6 +131,24 @@ impl std::fmt::Display for AsksOldPassword {
 
 impl std::error::Error for AsksOldPassword {}
 
+/// O celular encontrou um marcador no arquivo escolhido (P4q): a pessoa
+/// escolhe `points_to`, digitando antes a senha nova quando o marcador não
+/// abre com a deste aparelho.
+#[derive(Debug)]
+pub struct PickFile {
+    pub points_to: String,
+    pub new_password: bool,
+    message: String,
+}
+
+impl std::fmt::Display for PickFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PickFile {}
+
 /// A retomada precisa da senha nova, que não está guardada nem na sessão.
 #[derive(Debug)]
 pub struct AsksNewPassword;

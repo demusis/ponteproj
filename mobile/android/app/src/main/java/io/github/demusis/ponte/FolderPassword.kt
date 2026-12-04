@@ -1,0 +1,42 @@
+package io.github.demusis.ponte
+
+/**
+ * What the core asks when the file picked is a marker (P4q): pick [pointsTo] in Drive, typing the new
+ * password of the folder first when [newPassword] (the marker does not open with this phone's).
+ */
+internal data class PickRequest(val pointsTo: String, val newPassword: Boolean, val message: String)
+
+/**
+ * The password change of the folder, on the phone (P4q). The phone never changes the password; it follows a
+ * change made on a computer: a new password and the new file `-g<M>`, picked once (Drive grants access per file).
+ *
+ * The password this phone last synchronized with ("senha da última sincronização") opens only this phone's
+ * own files (its pending copies and its guard), never the file of the folder. It lives only in memory, like
+ * the password typed in Ajustes, and is never saved.
+ */
+internal object FolderPassword {
+    /** The `code` of the core's answer for a marker. */
+    const val CODE = "pick_file"
+    const val TITLE = "Arquivo da pasta"
+    const val NEW_PASSWORD_LABEL = "Senha nova da pasta"
+
+    /** What goes to the core as the previous password: the last one synchronized with, when it is another. */
+    fun previous(lastSynced: String, current: String): String = ""
+
+    /**
+     * The last password synchronized with, after a sync that used [used]. It changes only when no pending copy is
+     * left that may need the old one ([pendingSettled]); typing passwords never changes it.
+     */
+    fun afterSync(lastSynced: String, used: String, pendingSettled: Boolean): String = lastSynced
+
+    /** A password released from the fingerprint before any sync of this process: the last one, if none is known. */
+    fun seeded(lastSynced: String, released: String): String = lastSynced
+
+    /** The request in the core's answer, or null when it is something else. */
+    fun request(code: String, pointsTo: String, newPassword: Boolean, message: String): PickRequest? = null
+
+    fun pickLabel(name: String): String = ""
+
+    /** What the person is told when the file chosen is not the one asked for; null when it is (or unknown). */
+    fun wrongPick(expected: String, picked: String): String? = null
+}
