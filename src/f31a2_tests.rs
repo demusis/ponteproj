@@ -1187,6 +1187,8 @@ const TABLES: &[(&str, Holds)] = &[
     ("plan_revision_log", Holds::Nothing),
     ("manual_number_high", Holds::Nothing),
     ("purge_marks", Holds::Nothing),
+    // P4p1: the plan of a change of the folder's password, this computer's.
+    ("rotation_plan", Holds::Nothing),
     ("work_template_settings", Holds::Nothing),
 ];
 

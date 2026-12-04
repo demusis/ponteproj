@@ -78,7 +78,7 @@ impl std::error::Error for DamagedPlan {}
 
 /// O plano gravado. Sem `Debug`: as senhas nunca vão para um registro.
 #[derive(Clone, Serialize, Deserialize)]
-struct Plan {
+pub(crate) struct Plan {
     id: String,
     lineage: String,
     /// O destino N, de partida, e o M, novo.

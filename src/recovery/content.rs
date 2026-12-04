@@ -319,6 +319,11 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
         ContentType::Json(json::<crate::intranet::IntranetConfig>),
     ),
     entry(
+        "rotation_plan",
+        "payload",
+        ContentType::Json(json::<crate::rotation::Plan>),
+    ),
+    entry(
         "item_versions",
         "payload",
         ContentType::Json(json::<crate::intranet::VersionMeta>),
