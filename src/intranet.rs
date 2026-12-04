@@ -6287,6 +6287,14 @@ impl Store {
                 // No copy of the destination in its own name to build on (a
                 // cloud's conflict copy is never the base alone, §1.7, RF18):
                 // never a folder made again from here.
+                if !siblings.is_empty() {
+                    let names: Vec<String> = siblings.iter().map(|p| file_name(p)).collect();
+                    bail!(
+                        "A pasta foi atualizada, mas {} ainda não chegou a este computador; nesta pasta só há a cópia em conflito que a nuvem fez dele ({}), que nunca é usada sozinha. Não apague essa cópia. Espere a nuvem sincronizar e tente de novo; se outra pasta desta lista estiver desligada, conecte-a e sincronize. Se o arquivo não aparecer, a pasta precisa ser refeita a partir de um computador (Ajustes ▸ Equipe e sincronização).",
+                        mirrors.first().map_or(String::new(), |m| file_name(&m.destination)),
+                        names.join(", ")
+                    );
+                }
                 let name = mirrors
                     .iter()
                     .find_map(|m| match &m.state {
@@ -6336,6 +6344,16 @@ impl Store {
                     MirrorState::Held(_) => continue,
                 }
                 for old in &mirror.olds {
+                    // What may be a transport file still arriving (empty, or
+                    // its start not yet whole) is never covered: it is left
+                    // as it is, and the next exchange looks again.
+                    if old.exists() && sharedfolder::observe(old).is_err() {
+                        report.notes.push(format!(
+                            "{} parece um arquivo do Ponte que ainda está chegando pela nuvem (ou ficou incompleto) e ficou como está. Se continuar assim depois que a nuvem terminar de sincronizar, renomeie-o ou retire-o da pasta.",
+                            old.display()
+                        ));
+                        continue;
+                    }
                     // A file a newer Ponte wrote there is never covered.
                     let newer = unreadable.iter().any(|(p, _)| p == old)
                         && sharedfolder::read_hint(old).is_some_and(|h| {

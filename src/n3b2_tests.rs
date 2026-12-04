@@ -1287,13 +1287,15 @@ fn n3b2r_a_ponte_file_still_arriving_at_an_old_name_is_left_alone() {
             .unwrap();
     let truncated = whole[..second_end - 5].to_vec();
     let prefix = whole[..7].to_vec();
+    // (A cópia 8 que a subida substituiu já está à parte.)
+    let before = aside_bytes(&f);
     std::fs::write(o1(&f), &truncated).unwrap();
     std::fs::write(o2(&f), &prefix).unwrap();
     add_task(&mut w.a, "Tarefa de A");
     let report = sync(&mut w.a);
     assert_eq!(std::fs::read(o1(&f)).unwrap(), truncated);
     assert_eq!(std::fs::read(o2(&f)).unwrap(), prefix);
-    assert!(aside_bytes(&f).is_empty(), "nenhum pedaço à parte");
+    assert_eq!(aside_bytes(&f), before, "nenhum pedaço à parte");
     for notes in [&report.notes, &sync(&mut w.a).notes] {
         assert!(
             notes

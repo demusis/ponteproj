@@ -434,9 +434,12 @@ fn read_header_within(path: &Path, newest: u32, level: u32) -> Result<Option<Hea
 /// it replaces the file: any other writer in between changes it.
 /// What a writer compares, right before it replaces the file at `path`,
 /// with what was observed when the exchange read it: the plain start of a
-/// transport file ([`header_line`]); for anything else at that name (bytes
-/// of no Ponte, truncated, empty) the SHA-256 of all its bytes, marked so it
-/// never equals a header. `None`: no file.
+/// transport file ([`header_line`]); for bytes of no Ponte at that name the
+/// SHA-256 of all of them, marked so it never equals a header. `None`: no
+/// file. An error, as for any file that cannot be read, for what may be a
+/// transport file still arriving through the cloud: empty, a start of the
+/// magic, or the magic with its header line not yet whole. Such a file is
+/// never observed, so it is never kept aside in pieces nor covered.
 pub fn observe(path: &Path) -> Result<Option<Vec<u8>>> {
     use sha2::{Digest, Sha256};
     let error = match header_line(path) {
@@ -444,6 +447,9 @@ pub fn observe(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) => error,
     };
     match std::fs::read(path) {
+        Ok(bytes) if bytes.is_empty() || bytes.starts_with(MAGIC) || MAGIC.starts_with(&bytes) => {
+            Err(error)
+        }
         Ok(bytes) => {
             let mut seen = b"\0bytes:".to_vec();
             seen.extend_from_slice(&Sha256::digest(&bytes));
