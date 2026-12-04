@@ -710,3 +710,62 @@ fn p4r_remember_turned_off_mid_plan_strips_passwords() {
     let plan = plan_json(&w.a).unwrap().to_string();
     assert!(!plan.contains(NEW_A) && !plan.contains(KEY), "{plan}");
 }
+
+// -------------------------------------------------------- re-revisão --
+
+/// Um arquivo curto demais no nome do destino M (vazio, só o começo da
+/// marca, a marca sem a linha do cabeçalho) não é uma leitura que falhou:
+/// é outro arquivo. O plano desfaz sem apagá-lo, em vez de esperar sempre.
+#[test]
+fn p4r2_short_file_at_new_destination_is_other_not_unreadable() {
+    let mut w = world(1);
+    let f = w.folders[0].clone();
+    for (round, bytes) in [&b""[..], b"PONTE", b"PONTE-SYNC1\n{"].iter().enumerate() {
+        let (destino, _) = prepared(Some(rotate(&mut w.a, NEW_A).unwrap()));
+        assert_eq!(destino, 4, "rodada {round}");
+        std::fs::write(g(&f, 4), bytes).unwrap();
+        let message = undone(resume(&mut w.a, None).unwrap());
+        assert!(message.contains(UNDONE), "{message}");
+        assert!(!has_plan(&w.a));
+        assert_eq!(std::fs::read(g(&f, 4)).unwrap(), *bytes);
+        std::fs::remove_file(g(&f, 4)).unwrap();
+    }
+}
+
+/// A mesma pasta e a mesma raiz duas vezes na lista (o nome configurado e
+/// o `-g3` dele) são um espelho só para o plano: ele não se toma por outro.
+#[test]
+fn p4r2_same_folder_twice_is_one_mirror() {
+    let mut w = world(1);
+    let f = w.folders[0].clone();
+    let mut cfg = w.a.load_intranet_config().unwrap();
+    cfg.folder_files.push(g(&f, 3).display().to_string());
+    w.a.save_intranet_config(&cfg).unwrap();
+    let (destino, _) = prepared(Some(rotate(&mut w.a, NEW_A).unwrap()));
+    assert_eq!(destino, 4);
+    prepared(resume(&mut w.a, None).unwrap());
+    assert!(preparation(&g(&f, 4), NEW_A).is_some_and(|p| !p.is_empty()));
+}
+
+/// A cópia do plano presa agora, na conferência da senha digitada: a
+/// mensagem pede para tentar de novo, não diz que a senha não abre.
+#[cfg(windows)]
+#[test]
+fn p4r2_typed_password_with_unreadable_copy_asks_to_retry() {
+    let mut w = world(1);
+    let f = w.folders[0].clone();
+    remember_off(&mut w.a);
+    prepared(Some(rotate(&mut w.a, NEW_A).unwrap()));
+    let (_dir, mut a) = reopen_a(w);
+    let lock = locked(&g(&f, 4));
+    let error = match resume(&mut a, Some(NEW_A)) {
+        Ok(_) => panic!("a cópia presa deveria fazer tentar de novo"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("não pôde ser lido agora") && !error.contains("não abre"),
+        "{error}"
+    );
+    drop(lock);
+    prepared(resume(&mut a, Some(NEW_A)).unwrap());
+}
