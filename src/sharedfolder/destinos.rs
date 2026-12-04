@@ -362,19 +362,6 @@ fn sem_sufixo(stem: &str) -> Option<(&str, u32)> {
     }
 }
 
-/// O nome de `path` sem sufixo de destino, sem prova nenhuma: só para uma
-/// mensagem (o celular, que não lista a pasta).
-pub fn bare_root(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    match sem_sufixo(&stem) {
-        Some((raiz, _)) => raiz.to_owned(),
-        None => stem,
-    }
-}
-
 /// A raiz dos nomes da pasta do arquivo configurado: o nome dele, sem o
 /// sufixo de destino só quando o conteúdo prova que é um (§1.2). Sem prova,
 /// o nome inteiro.

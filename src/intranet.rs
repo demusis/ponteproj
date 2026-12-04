@@ -5991,12 +5991,11 @@ impl Store {
                 // the one the person picked, and it never makes a folder (m8).
                 let picked = paths.first() == Some(path);
                 if picked && std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
+                    // The file the phone was given is its own working copy
+                    // (another name): the name of the folder is not known here.
                     bail!(
-                        "Crie a pasta num computador com o Ponte atualizado e escolha aqui o arquivo {}.",
-                        crate::folder_health::destination_name(
-                            &sharedfolder::bare_root(path),
-                            PRIMEIRO_DESTINO
-                        )
+                        "Crie a pasta num computador com o Ponte atualizado e escolha aqui o arquivo da pasta terminado em -g{PRIMEIRO_DESTINO}.ponte (por exemplo, {}).",
+                        crate::folder_health::destination_name("ponte-sync", PRIMEIRO_DESTINO)
                     );
                 }
                 expected.insert(path.clone(), sharedfolder::header_line(path)?);
@@ -6067,7 +6066,7 @@ impl Store {
                 folder.join(format!("{raiz}{}.ponte", sharedfolder::NINE_SUFFIX)),
             ];
             for old in &olds {
-                expected.insert(old.clone(), sharedfolder::header_line(old).unwrap_or(None));
+                expected.insert(old.clone(), sharedfolder::observe(old).unwrap_or(None));
                 let read = match lidos.remove(old) {
                     Some(read) => read,
                     None => sharedfolder::read_any(old, key),
@@ -6241,7 +6240,7 @@ impl Store {
             let name = stubs
                 .first()
                 .map(|(_, _, to)| to.clone())
-                .unwrap_or_else(|| crate::folder_health::destination_name("ponte-sync", destino));
+                .unwrap_or_else(|| format!("da pasta terminado em -g{destino}.ponte"));
             bail!("O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo {name}, na mesma pasta do Drive.");
         }
         // The copies this exchange works with, and the old ones it only
@@ -6281,13 +6280,21 @@ impl Store {
         if !phone && at_destination {
             // Only the destination is written now.
             absent.clear();
-            if nines.is_empty() {
-                // Nothing of the destination to build on: never a folder
-                // made again from here.
+            if !mirrors
+                .iter()
+                .any(|m| matches!(m.state, MirrorState::Good(..)))
+            {
+                // No copy of the destination in its own name to build on (a
+                // cloud's conflict copy is never the base alone, §1.7, RF18):
+                // never a folder made again from here.
                 let name = mirrors
                     .iter()
                     .find_map(|m| match &m.state {
-                        MirrorState::Held(why) | MirrorState::Misplaced(why) => Some(why.clone()),
+                        MirrorState::Held(why) | MirrorState::Misplaced(why)
+                            if !why.is_empty() =>
+                        {
+                            Some(why.clone())
+                        }
                         _ => None,
                     })
                     .unwrap_or_else(|| {
@@ -6306,11 +6313,20 @@ impl Store {
                 let name = file_name(&mirror.destination);
                 match &mirror.state {
                     MirrorState::Absent if !may_create => {
-                        report.notes.push(format!(
-                            "{} ainda não foi criado nesta pasta: falta um espelho ou há cópias em conflito da nuvem; a próxima sincronização tenta de novo.",
-                            mirror.destination.display()
-                        ));
-                        mirror.state = MirrorState::Held(String::new());
+                        let why = if conflict_names.is_empty() {
+                            format!(
+                                "{} ainda não foi criado nesta pasta porque falta um espelho; a próxima sincronização tenta de novo",
+                                mirror.destination.display()
+                            )
+                        } else {
+                            format!(
+                                "{} ainda não foi criado nesta pasta porque a pasta tem cópias em conflito da nuvem ({}); junte o que for preciso e apague-as",
+                                mirror.destination.display(),
+                                conflict_names.join(", ")
+                            )
+                        };
+                        report.notes.push(format!("{why}."));
+                        mirror.state = MirrorState::Held(why);
                         continue;
                     }
                     MirrorState::Absent | MirrorState::Misplaced(_) => {
@@ -6350,10 +6366,16 @@ impl Store {
                     resume.push((mirror.olds.clone(), name, subida.clone(), *revision));
                 }
             }
+            // Why each held mirror waits, in its own words (or its name).
             let held: Vec<String> = mirrors
                 .iter()
-                .filter(|m| matches!(m.state, MirrorState::Held(_)))
-                .map(|m| m.destination.display().to_string())
+                .filter_map(|m| match &m.state {
+                    MirrorState::Held(why) if why.is_empty() => {
+                        Some(format!("{} não pôde ser lido", m.destination.display()))
+                    }
+                    MirrorState::Held(why) => Some(why.trim_end_matches('.').to_owned()),
+                    _ => None,
+                })
                 .collect();
             if completing && !(report.unreachable.is_empty() && held.is_empty()) {
                 // V3: the stubs go where the destination is verified, on the
@@ -6366,11 +6388,22 @@ impl Store {
                     (&copies, &donors, &stubs),
                     &expected,
                 );
-                let out: Vec<String> = report.unreachable.iter().cloned().chain(held).collect();
+                let mut out: Vec<String> = Vec::new();
+                if !report.unreachable.is_empty() {
+                    out.push(format!(
+                        "{} não {} acessível agora; conecte ou retire da lista",
+                        report.unreachable.join(", "),
+                        if report.unreachable.len() == 1 {
+                            "está"
+                        } else {
+                            "estão"
+                        }
+                    ));
+                }
+                out.extend(held);
                 bail!(
-                    "A atualização do arquivo da pasta ainda não terminou: {} não {} acessível agora. Conecte ou retire da lista e sincronize de novo; até lá nada é substituído.",
-                    out.join(", "),
-                    if out.len() == 1 { "está" } else { "estão" }
+                    "A atualização do arquivo da pasta ainda não terminou: {}. Sincronize de novo depois; até lá nada é substituído.",
+                    out.join("; ")
                 );
             }
             // An old name of a mirror left out is left as it is.
@@ -14908,6 +14941,17 @@ fn place_destinations(
             let shown = file_name(&arquivo.caminho);
             let here = arquivo.destino == destino;
             match &arquivo.situacao {
+                Situacao::MaisNovo if here && at_destination => {
+                    // RF16: a hint never stops an exchange that has a base;
+                    // the mirror is held (never written). Without a base in
+                    // any mirror, the exchange stops with these words.
+                    let why = format!(
+                        "O arquivo {} foi gravado por um Ponte mais novo; atualize o Ponte neste computador. Ele não foi lido nem gravado.",
+                        arquivo.caminho.display()
+                    );
+                    report.notes.push(why.clone());
+                    state = MirrorState::Held(why);
+                }
                 Situacao::MaisNovo if here => bail!(
                     "O arquivo {} foi gravado por um Ponte mais novo; atualize o Ponte neste computador. Nada foi gravado na pasta.",
                     arquivo.caminho.display()
@@ -15010,7 +15054,7 @@ fn place_destinations(
                                 .is_ok() =>
                     {
                         report.notes.push(format!(
-                            "{candidate} é uma cópia em conflito que a nuvem fez de {name}: o que só ela tinha foi juntado ao acervo, e ela não foi apagada. Confira e apague-a quando quiser."
+                            "O conteúdo de {candidate} foi lido nesta sincronização (é uma cópia em conflito que a nuvem fez de {name}); o que não pôde entrar no acervo ficou nos cartões de conflito. O arquivo pode ser apagado; enquanto existir, a troca de senha espera."
                         ));
                         siblings.push(path);
                         nines.push(copy);

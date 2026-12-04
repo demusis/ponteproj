@@ -432,6 +432,28 @@ fn read_header_within(path: &Path, newest: u32, level: u32) -> Result<Option<Hea
 /// line (salt and nonce included), without the line break. `None` when the
 /// file does not exist. What a writer compares, byte for byte, right before
 /// it replaces the file: any other writer in between changes it.
+/// What a writer compares, right before it replaces the file at `path`,
+/// with what was observed when the exchange read it: the plain start of a
+/// transport file ([`header_line`]); for anything else at that name (bytes
+/// of no Ponte, truncated, empty) the SHA-256 of all its bytes, marked so it
+/// never equals a header. `None`: no file.
+pub fn observe(path: &Path) -> Result<Option<Vec<u8>>> {
+    use sha2::{Digest, Sha256};
+    let error = match header_line(path) {
+        Ok(line) => return Ok(line),
+        Err(error) => error,
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let mut seen = b"\0bytes:".to_vec();
+            seen.extend_from_slice(&Sha256::digest(&bytes));
+            Ok(Some(seen))
+        }
+        Err(read) if read.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(error),
+    }
+}
+
 pub fn header_line(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -888,7 +910,7 @@ fn write_shaped(
                 }
             }
             Some(Some(_)) => {
-                if header_line(path).ok().as_ref() != expected {
+                if observe(path).ok().as_ref() != expected {
                     changed.set(true);
                     anyhow::bail!(ChangedMeanwhile(path.to_path_buf()));
                 }
