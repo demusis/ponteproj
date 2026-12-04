@@ -50,7 +50,12 @@ pub enum RotationOutcome {
     Preparada { destino: u32, notes: Vec<String> },
     /// O plano foi desfeito (outra troca ao mesmo tempo).
     Desfeita { message: String },
+    /// A troca terminou: o destino novo finalizado e os marcadores postos.
+    Concluida { destino: u32, notes: Vec<String> },
 }
+
+/// O texto da tela de troca de senha (P4p2): ainda não feito.
+pub const SCREEN_TEXT: &[&str] = &[];
 
 /// A retomada precisa da senha nova, que não está guardada nem na sessão.
 #[derive(Debug)]
@@ -638,6 +643,12 @@ pub(crate) mod hooks {
     pub(crate) fn at(label: &'static str, hook: impl FnOnce() -> anyhow::Result<()> + 'static) {
         AT.with(|a| a.borrow_mut().push((label, Box::new(hook))));
     }
+
+    /// Os testes da P4p1 param no destino em preparo (ainda não feito).
+    pub(crate) fn hold_before_commit() {}
+
+    /// O relógio da troca adiantado em `days` dias (ainda não feito).
+    pub(crate) fn days_ahead(_days: i64) {}
 
     pub(super) fn hit(label: &str) -> anyhow::Result<()> {
         let hook = AT.with(|a| {

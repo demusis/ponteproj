@@ -73,6 +73,7 @@ fn prepared(outcome: Option<RotationOutcome>) -> (u32, Vec<String>) {
     match outcome {
         Some(RotationOutcome::Preparada { destino, notes }) => (destino, notes),
         Some(RotationOutcome::Desfeita { message }) => panic!("desfeita: {message}"),
+        Some(RotationOutcome::Concluida { destino, .. }) => panic!("concluída em {destino}"),
         None => panic!("sem plano"),
     }
 }
@@ -81,6 +82,7 @@ fn undone(outcome: Option<RotationOutcome>) -> String {
     match outcome {
         Some(RotationOutcome::Desfeita { message }) => message,
         Some(RotationOutcome::Preparada { destino, .. }) => panic!("preparada em {destino}"),
+        Some(RotationOutcome::Concluida { destino, .. }) => panic!("concluída em {destino}"),
         None => panic!("sem plano"),
     }
 }
@@ -175,6 +177,8 @@ struct World {
 
 fn world(n: usize) -> World {
     crate::idents::hooks::PROMOTION.with(|c| c.set(true));
+    // Estes testes param no destino em preparo; o ponto sem volta é da P4p2.
+    hooks::hold_before_commit();
     let dir = tempfile::tempdir().unwrap();
     let folders: Vec<PathBuf> = ["Drive", "Pendrive"]
         .iter()

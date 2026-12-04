@@ -102,6 +102,11 @@ pub struct IntranetConfig {
     /// Passphrase of the transport files; empty when not kept.
     #[serde(default)]
     pub folder_key: String,
+    /// "Senha da última sincronização" (P4p2): a senha com que este
+    /// computador concluiu a última troca, quando é outra que a atual.
+    /// Vazia quando não é guardada.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder_key_previous: String,
     #[serde(default = "default_true")]
     pub remember_folder_key: bool,
     /// Stable identity of this computer in the folders (uuid).
@@ -148,6 +153,7 @@ impl std::fmt::Debug for IntranetConfig {
             .field("last_sync_at", &self.last_sync_at)
             .field("folder_files", &self.folder_files)
             .field("folder_key", &secret(&self.folder_key))
+            .field("folder_key_previous", &secret(&self.folder_key_previous))
             .field("remember_folder_key", &self.remember_folder_key)
             .field("folder_writer", &self.folder_writer)
             .field("folder_lineage", &self.folder_lineage)
@@ -174,6 +180,7 @@ impl IntranetConfig {
         let mut copy = self.clone();
         if !copy.remember_folder_key {
             copy.folder_key.clear();
+            copy.folder_key_previous.clear();
         }
         copy
     }
@@ -212,6 +219,7 @@ impl Default for IntranetConfig {
             last_sync_at: String::new(),
             folder_files: Vec::new(),
             folder_key: String::new(),
+            folder_key_previous: String::new(),
             remember_folder_key: true,
             folder_writer: uuid::Uuid::new_v4().simple().to_string(),
             folder_lineage: String::new(),
