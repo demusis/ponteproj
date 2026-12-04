@@ -718,11 +718,20 @@ fn n3b_conflict_sibling_of_g3_is_warned_and_merged() {
     let sibling_bytes = std::fs::read(&sibling).unwrap();
     let report = sync(&mut w.a);
     assert!(has_task(&w.a, "Tarefa de A") && has_task(&w.a, "Tarefa de B"));
+    // O texto do cartão de RF18 (§1.7), sem dizer que tudo entrou: o que
+    // não pôde entrar vira cartão de conflito.
     assert!(
-        report
+        report.notes.iter().any(|n| n
+            .contains("O conteúdo de ponte-sync-g3 (1).ponte foi lido nesta sincronização")
+            && n.contains("enquanto existir, a troca de senha espera")),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        !report
             .notes
             .iter()
-            .any(|n| n.contains("ponte-sync-g3 (1).ponte")),
+            .any(|n| n.contains("foi juntado ao acervo")),
         "{:?}",
         report.notes
     );
@@ -947,7 +956,7 @@ fn n3b_phone_never_first_writes() {
     let error = try_sync(&mut p).unwrap_err().to_string();
     assert!(
         error.contains(
-            "Crie a pasta num computador com o Ponte atualizado e escolha aqui o arquivo ponte-sync-g3.ponte"
+            "Crie a pasta num computador com o Ponte atualizado e escolha aqui o arquivo da pasta terminado em -g3.ponte (por exemplo, ponte-sync-g3.ponte)."
         ),
         "{error}"
     );
@@ -1105,4 +1114,206 @@ fn n3b_host_answers_503_to_level_2_mutate_sync_receiptof() {
         RpcResponse::Snapshot(snapshot) => assert_eq!(snapshot.schema_version, 23),
         other => panic!("{other:?}"),
     }
+}
+
+// ------------------------------------------------------- revisão da N3b2 --
+
+/// Roda `action` uma vez, logo antes da primeira troca de nome para `target`.
+fn once_at(target: PathBuf, action: std::rc::Rc<dyn Fn()>) {
+    hooks::BEFORE_RENAME.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |path: &Path| {
+            if path == target {
+                action();
+            } else {
+                once_at(target.clone(), action.clone());
+            }
+        }))
+    });
+}
+
+/// A cópia em `path` regravada com um cabeçalho de nível 4 (um Ponte mais
+/// novo): só a pista em claro diz isso.
+fn newer_ponte_at(path: &Path, lineage: &str) {
+    sharedfolder::write_for_test(
+        path,
+        KEY,
+        &WriteRequest {
+            lineage,
+            revision: 999,
+            writer: "mais-novo",
+            writer_name: "Servidor B",
+            schema_version: 23,
+        },
+        4,
+        3,
+        "",
+        "",
+    );
+}
+
+/// Revisão 1: numa troca que conclui (primeira tomada do -g3), o espelho
+/// novo sem -g3 espera pela cópia em conflito do outro espelho, e a
+/// mensagem diz isso, não que um espelho está fora. Nada vai ao espelho
+/// novo.
+///
+/// Vermelho em 7e2ac48: o motivo do espelho retido se perde no `bail!` e a
+/// mensagem diz "não está acessível agora".
+#[test]
+fn n3b2r_resume_names_the_conflict_copy_not_a_mirror_out() {
+    let mut w = eight_world(1);
+    assert!(sync(&mut w.a).promoted);
+    let m1 = w.folder(0).to_path_buf();
+    std::fs::copy(g3(&m1), m1.join("ponte-sync-g3 (1).ponte")).unwrap();
+    let m2 = w.dir.path().join("Pendrive");
+    std::fs::create_dir_all(&m2).unwrap();
+    let mut cfg = w.b.load_intranet_config().unwrap();
+    cfg.folder_files.push(o1(&m2).display().to_string());
+    w.b.save_intranet_config(&cfg).unwrap();
+    let error = try_sync(&mut w.b).unwrap_err().to_string();
+    assert!(
+        error.contains("ponte-sync-g3 (1).ponte") && error.contains("cópias em conflito"),
+        "{error}"
+    );
+    assert!(!error.contains("acessível"), "{error}");
+    assert!(files_in(&m2).is_empty(), "{:?}", files_in(&m2));
+}
+
+/// Revisão 2 (§1.7, RF18): um irmão em conflito nunca é base sozinho. Sem
+/// cópia no nome do destino, a troca para com "ainda não chegou", nada é
+/// adotado nem gravado e a fila fica.
+///
+/// Vermelho em 7e2ac48: o irmão entra como base; com fila, a troca termina
+/// em "Nenhuma pasta pôde ser gravada".
+#[test]
+fn n3b2r_a_conflict_sibling_alone_is_never_the_base() {
+    let mut w = eight_world(1);
+    assert!(sync(&mut w.a).promoted);
+    sync(&mut w.b);
+    let f = w.folder(0).to_path_buf();
+    let sibling = f.join("ponte-sync-g3 (1).ponte");
+    std::fs::rename(g3(&f), &sibling).unwrap();
+    let sibling_bytes = std::fs::read(&sibling).unwrap();
+    add_task(&mut w.a, "Tarefa de A");
+    let error = try_sync(&mut w.a).unwrap_err().to_string();
+    assert!(error.contains("ainda não chegou"), "{error}");
+    assert_eq!(w.a.list_offline_outbox().unwrap().len(), 1);
+    assert!(!g3(&f).exists());
+    assert_eq!(std::fs::read(&sibling).unwrap(), sibling_bytes);
+    let error = try_sync(&mut w.b).unwrap_err().to_string();
+    assert!(error.contains("ainda não chegou"), "{error}");
+}
+
+/// Revisão 3: um nome antigo que não é arquivo do Ponte (lixo, vazio) fica
+/// à parte, byte a byte, e recebe o marcador; a troca seguinte não tem nada
+/// a fazer. Um que muda no meio da troca fica como está e é coberto na
+/// seguinte, guardado à parte também.
+///
+/// Vermelho em 7e2ac48: o nome lido como "sem arquivo" nunca é guardado nem
+/// coberto (`Stubbed::Changed` para sempre).
+#[test]
+fn n3b2r_an_old_name_that_is_no_ponte_file_is_kept_aside_and_covered() {
+    let mut w = eight_world(1);
+    assert!(sync(&mut w.a).promoted);
+    let f = w.folder(0).to_path_buf();
+    let garbage = b"isto nao e um arquivo do Ponte".to_vec();
+    std::fs::write(o1(&f), &garbage).unwrap();
+    std::fs::write(o2(&f), b"").unwrap();
+    add_task(&mut w.a, "Tarefa de A");
+    sync(&mut w.a);
+    assert_g3_marker(&o1(&f));
+    assert_g3_marker(&o2(&f));
+    let aside = aside_bytes(&f);
+    assert!(aside.contains(&garbage), "{}", aside.len());
+    assert!(aside.contains(&Vec::new()), "{}", aside.len());
+    let again = sync(&mut w.a);
+    assert!(again.written_to.is_empty(), "{:?}", again.written_to);
+    // Mudou no meio da troca: fica como está.
+    let first = b"lixo um".to_vec();
+    let second = b"lixo dois, gravado no meio".to_vec();
+    std::fs::write(o1(&f), &first).unwrap();
+    let (target, late) = (o1(&f), second.clone());
+    once_at(
+        o1(&f),
+        std::rc::Rc::new(move || std::fs::write(&target, &late).unwrap()),
+    );
+    let _ = try_sync(&mut w.a);
+    hooks::BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+    assert_eq!(
+        std::fs::read(o1(&f)).unwrap(),
+        second,
+        "nunca coberto às cegas"
+    );
+    sync(&mut w.a);
+    assert_g3_marker(&o1(&f));
+    assert!(aside_bytes(&f).contains(&second));
+}
+
+/// Revisão 3: o nome antigo que um Ponte mais novo gravou nunca é coberto.
+#[test]
+fn n3b2r_an_old_name_of_a_newer_ponte_is_never_covered() {
+    let mut w = eight_world(1);
+    assert!(sync(&mut w.a).promoted);
+    let f = w.folder(0).to_path_buf();
+    let lineage = w.lineage();
+    newer_ponte_at(&o2(&f), &lineage);
+    let newer = std::fs::read(o2(&f)).unwrap();
+    add_task(&mut w.a, "Tarefa de A");
+    let report = sync(&mut w.a);
+    assert_eq!(std::fs::read(o2(&f)).unwrap(), newer);
+    assert!(
+        report.notes.iter().any(|n| n.contains("Ponte mais novo")),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// Revisão 4: no celular, a cópia de trabalho tem outro nome
+/// (`sync-work-<instante>.ponte`): a mensagem da pasta nova nunca o usa.
+#[test]
+fn n3b2r_phone_new_folder_message_never_names_the_working_copy() {
+    on();
+    let dir = tempfile::tempdir().unwrap();
+    let picked = dir.path().join("sync-work-1700000000000.ponte");
+    std::fs::write(&picked, b"").unwrap();
+    let mut p = phone(
+        dir.path(),
+        "celular.sqlite3",
+        vec![picked.display().to_string()],
+    );
+    let error = try_sync(&mut p).unwrap_err().to_string();
+    assert!(error.contains("terminado em -g3.ponte"), "{error}");
+    assert!(!error.contains("sync-work"), "{error}");
+}
+
+/// Revisão 5 (RF16): uma pista em claro de um Ponte mais novo no destino de
+/// um espelho não para a troca que tem base no outro: o espelho fica retido
+/// (nunca gravado) e o aviso pede para atualizar. Sem base em nenhum, para.
+///
+/// Vermelho em 7e2ac48: a troca para em qualquer caso.
+#[test]
+fn n3b2r_a_newer_hint_in_one_mirror_holds_it_and_the_exchange_goes_on() {
+    let mut w = eight_world(2);
+    assert!(sync(&mut w.a).promoted);
+    sync(&mut w.b);
+    let (m1, m2) = (w.folder(0).to_path_buf(), w.folder(1).to_path_buf());
+    let lineage = w.lineage();
+    newer_ponte_at(&g3(&m2), &lineage);
+    let newer = std::fs::read(g3(&m2)).unwrap();
+    add_task(&mut w.a, "Tarefa de A");
+    let report = try_sync(&mut w.a).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        report.notes.iter().any(|n| n.contains("Ponte mais novo")),
+        "{:?}",
+        report.notes
+    );
+    assert_eq!(std::fs::read(g3(&m2)).unwrap(), newer, "nunca gravado");
+    assert!(copy_at(&g3(&m1))
+        .payload
+        .snapshot
+        .tasks
+        .iter()
+        .any(|t| t.title == "Tarefa de A"));
+    newer_ponte_at(&g3(&m1), &lineage);
+    let error = try_sync(&mut w.a).unwrap_err().to_string();
+    assert!(error.contains("Ponte mais novo"), "{error}");
 }

@@ -1139,10 +1139,18 @@ fn f3_0a_first_link_records_the_level_read_before_a_later_path_fails() {
     ))
     .unwrap();
     // Since N3b2 (design 3a) an old name that does not open never stops
-    // the exchange (kept aside, then the stub): whatever the result, the
-    // level read is recorded.
-    let _ = try_sync(&mut c);
-    assert_eq!(t.floor("c"), (9, F3_LEVEL), "the 9/2 read is recorded");
+    // the exchange once the destination gives a base: its bytes are kept
+    // aside and it gets the marker; the new mirror gets its destination.
+    let damaged_bytes = std::fs::read(&damaged).unwrap();
+    let report = try_sync(&mut c).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(t.floor("c"), (9, F3_LEVEL), "the level read is recorded");
+    assert!(is_marker(&damaged), "{:?}", report.notes);
+    assert!(sharedfolder::g3_path(&damaged).exists());
+    let kept: Vec<Vec<u8>> = aside_in(damaged.parent().unwrap())
+        .into_iter()
+        .map(|n| std::fs::read(damaged.parent().unwrap().join(n)).unwrap())
+        .collect();
+    assert!(kept.contains(&damaged_bytes), "kept aside byte for byte");
 }
 
 /// Review F3.0a1, finding 5 (no 9/2 confirmed). An exchange on 9/1
@@ -1225,7 +1233,9 @@ fn f3_0a_authenticated_9_2_guard_raises_the_floor_before_the_base_is_chosen() {
         }
     })
     .unwrap();
-    let _ = try_sync(&mut t.a);
+    // N3b2: the guard says the destination, which is not in the folder.
+    let error = try_sync(&mut t.a).unwrap_err().to_string();
+    assert!(error.contains("ainda não chegou"), "{error}");
     assert_eq!(t.floor("a"), (9, F3_LEVEL), "the guard's level");
     assert_eq!(
         t.a.list_documents("").unwrap()[0].title,
