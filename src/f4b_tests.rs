@@ -158,7 +158,7 @@ struct World {
 fn world(n: usize) -> World {
     hooks::PROMOTION.with(|c| c.set(true));
     let dir = tempfile::tempdir().unwrap();
-    let files: Vec<PathBuf> = ["Drive", "Pendrive"]
+    let files: Vec<PathBuf> = ["Drive", "Pendrive", "Rede"]
         .iter()
         .take(n)
         .map(|name| {
@@ -477,6 +477,124 @@ fn f4b_email_renumber_raises_the_mark() {
         1
     );
     assert_eq!(mark(&store, &series("EMAIL-")), 1);
+}
+
+// ------------------------------------------------------- review of the stage --
+
+/// O número pedido por uma criação que não fica com ele (juntou-se ao
+/// registro do mesmo e-mail) foi publicado pela cópia dela: outra criação
+/// não o toma.
+#[test]
+fn f4b_number_asked_by_a_creation_that_joined_is_not_given_to_another() {
+    let mut w = world(3);
+    let files = w.files.clone();
+    let all: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let mut c = Store::open(&w._dir.path().join("c.sqlite3")).unwrap();
+    c.save_intranet_config(&folder_config(
+        "Servidor C",
+        files.iter().map(|p| p.display().to_string()).collect(),
+    ))
+    .unwrap();
+    sync_in(&mut c, &all);
+    let mail: &[u8] = b"From: servidor.a@exemplo.org
+To: servidor.b@exemplo.org
+Subject: Pedido de ORG-X
+Date: Tue, 3 Nov 2026 14:05:00 -0300
+Message-ID: <f4b-1@exemplo.org>
+Content-Type: text/plain; charset=utf-8
+
+Texto comum
+";
+    let email = |sequence: u32| format!("{}/{sequence:04}", series("EMAIL-"));
+
+    set_mark(&w.a, &series("EMAIL-"), 4);
+    w.a.import_eml_bytes(mail).unwrap();
+    assert_eq!(number_of(&w.a, "Pedido de ORG-X"), email(5));
+    add_tasks(&mut w.a, "do Drive", 24);
+    sync_in(&mut w.a, &[all[0]]);
+
+    set_mark(&w.b, &series("EMAIL-"), 5);
+    w.b.import_eml_bytes(mail).unwrap();
+    assert_eq!(number_of(&w.b, "Pedido de ORG-X"), email(6));
+    add_tasks(&mut w.b, "do pendrive", 12);
+    sync_in(&mut w.b, &[all[1]]);
+
+    set_mark(&c, &series("EMAIL-"), 5);
+    let mut other = fields("Outra mensagem");
+    other.kind = "email".into();
+    c.create_manual_document(&other).unwrap();
+    assert_eq!(number_of(&c, "Outra mensagem"), email(6));
+    sync_in(&mut c, &[all[2]]);
+
+    let revision = |p: &Path| {
+        copy_at(&p.with_file_name("ponte-sync-g3.ponte"))
+            .header
+            .revision
+    };
+    assert!(revision(all[0]) > revision(all[1]) && revision(all[1]) > revision(all[2]));
+    sync_in(&mut w.a, &all);
+    assert_eq!(number_of(&w.a, "Pedido de ORG-X"), email(5));
+    assert_eq!(number_of(&w.a, "Outra mensagem"), email(7));
+}
+
+/// Marcas que um Ponte nunca publica (chave de outro formato, número além de
+/// oito algarismos) não entram.
+#[test]
+fn f4b_marks_out_of_bounds_are_ignored() {
+    let mut w = world(1);
+    let f = w.files[0].clone();
+    create(&mut w.a, "Primeiro");
+    sync_in(&mut w.a, &[&f]);
+    let g3 = f.with_file_name("ponte-sync-g3.ponte");
+    sharedfolder::reseal_for_test(&g3, KEY, sharedfolder::LEVEL, |header, payload| {
+        header.revision += 50;
+        let high = &mut payload.snapshot.manual_high;
+        high.insert(series("MANUAL-"), u32::MAX);
+        high.insert(series("EMAIL-"), 100_000_000);
+        high.insert("OUTRA-2026".into(), 5);
+        high.insert("manual-2026".into(), 5);
+    })
+    .unwrap();
+    sync_in(&mut w.b, &[&f]);
+    assert_eq!(create(&mut w.b, "Segundo").1, manual(2));
+    sync_in(&mut w.b, &[&f]);
+    let high = copy_at(&g3).payload.snapshot.manual_high;
+    assert_eq!(high.get(&series("MANUAL-")), Some(&2), "{high:?}");
+    assert!(high.values().all(|h| *h <= 99_999_999), "{high:?}");
+    assert!(!high
+        .keys()
+        .any(|k| k.starts_with("OUTRA") || k.starts_with("manual")));
+}
+
+/// No fim da série não se faz um número que o Ponte recusaria: a criação
+/// falha dizendo por quê.
+#[test]
+fn f4b_series_at_the_limit_fails_clearly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+    set_mark(&store, &series("MANUAL-"), 99_999_998);
+    assert_eq!(create(&mut store, "O último").1, manual(99_999_999));
+    let error = store
+        .create_manual_document(&fields("Um além"))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("limite"), "{error:#}");
+    assert_eq!(store.list_documents("").unwrap().len(), 1);
+}
+
+/// Um número pedido muito acima de tudo o que o principal conhece não leva a
+/// série para perto do fim.
+#[test]
+fn f4b_claim_far_above_the_highest_is_ignored() {
+    let mut t = Team::new();
+    t.offline();
+    set_mark(&t.client, &series("MANUAL-"), 99_999_990);
+    assert_eq!(create(&mut t.client, "Do cliente").1, manual(99_999_991));
+    t.online();
+    t.client.sync_from_host(false).unwrap();
+    for store in [&t.host, &t.client] {
+        assert_eq!(number_of(store, "Do cliente"), manual(1));
+    }
+    assert_eq!(mark(&t.host, &series("MANUAL-")), 1);
 }
 
 // ----------------------------------------------------------------- the team --

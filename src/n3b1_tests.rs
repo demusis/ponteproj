@@ -20,7 +20,7 @@ use crate::storage::Store;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const KEY: &str = "senha-de-teste-123";
 const OLD_KEY: &str = "senha-antiga-de-teste";
@@ -643,6 +643,10 @@ struct Fake {
     mutates: Arc<AtomicUsize>,
     refuse: Arc<AtomicBool>,
     level_three: Arc<AtomicBool>,
+    /// Cada `Mutate` recebido, como chegou.
+    bodies: Arc<Mutex<Vec<String>>>,
+    /// O próximo `Mutate` é aplicado e a resposta se perde.
+    drop_reply: Arc<AtomicBool>,
 }
 
 fn fake_host(db: PathBuf, token: String) -> Fake {
@@ -651,11 +655,15 @@ fn fake_host(db: PathBuf, token: String) -> Fake {
     let mutates = Arc::new(AtomicUsize::new(0));
     let refuse = Arc::new(AtomicBool::new(true));
     let level_three = Arc::new(AtomicBool::new(false));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let drop_reply = Arc::new(AtomicBool::new(false));
     let fake = Fake {
         url,
         mutates: mutates.clone(),
         refuse: refuse.clone(),
         level_three: level_three.clone(),
+        bodies: bodies.clone(),
+        drop_reply: drop_reply.clone(),
     };
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -684,6 +692,10 @@ fn fake_host(db: PathBuf, token: String) -> Fake {
             let mutate = String::from_utf8_lossy(&body).contains("\"Mutate\"");
             if mutate {
                 mutates.fetch_add(1, Ordering::SeqCst);
+                bodies
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into_owned());
             }
             let (status, answer) = if mutate && refuse.load(Ordering::SeqCst) {
                 (
@@ -704,6 +716,9 @@ fn fake_host(db: PathBuf, token: String) -> Fake {
                 }
                 (status, answer)
             };
+            if mutate && drop_reply.swap(false, Ordering::SeqCst) {
+                continue;
+            }
             let text = serde_json::to_string(&answer).unwrap();
             let _ = write!(
                 stream,
@@ -819,6 +834,65 @@ fn n3b_new_variant_goes_after_a_level_3_answer() {
     assert_eq!(p.fake.mutates.load(Ordering::SeqCst), 1);
     assert_eq!(p.client.list_offline_outbox().unwrap().len(), 1);
     hooks::NEW_VARIANT.with(|h| h.set(None));
+}
+
+/// F4b com o portão de RF2: o número pedido só vai a um principal de nível
+/// 3; a um de nível 2 a criação vai sem ele, sem esperar, e a fila o guarda.
+/// A mesma mudança, reenviada com ele ao principal já atualizado, é a mesma.
+#[test]
+fn f4b_claim_leaves_only_for_a_level_3_main_computer() {
+    let mut p = pair();
+    p.fake.refuse.store(false, Ordering::SeqCst);
+    let records = p.client.list_documents("").unwrap().len();
+    let url = p.client.load_intranet_config().unwrap().host_url;
+    let aim = |store: &mut Store, url: &str| {
+        let mut cfg = store.load_intranet_config().unwrap();
+        cfg.host_url = url.to_owned();
+        store.save_intranet_config(&cfg).unwrap();
+    };
+    aim(&mut p.client, "http://127.0.0.1:1");
+    let year = chrono::Local::now().format("%Y").to_string();
+    p.client
+        .conn
+        .execute(
+            "INSERT OR REPLACE INTO manual_number_high(series,high) VALUES(?1,6)",
+            [format!("MANUAL-{year}")],
+        )
+        .unwrap();
+    p.client
+        .create_manual_document(&crate::manual::ManualFields {
+            kind: "ligacao".into(),
+            title: "Do cliente".into(),
+            origin: "Setor A".into(),
+            document_date: String::new(),
+            text: "Texto".into(),
+        })
+        .unwrap();
+    aim(&mut p.client, &url);
+    p.fake.drop_reply.store(true, Ordering::SeqCst);
+    p.client.sync_from_host(false).unwrap_err();
+    let queued = p.client.list_offline_outbox().unwrap();
+    assert_eq!(queued.len(), 1);
+    let claim = format!("MANUAL-{year}/0007");
+    let kept = serde_json::to_value(&queued[0].mutation).unwrap();
+    assert_eq!(
+        kept["ImportCapture"]["claim"],
+        claim.as_str(),
+        "a fila o guarda"
+    );
+    p.fake.level_three.store(true, Ordering::SeqCst);
+    p.client.sync_from_host(false).unwrap();
+    assert!(p.client.list_offline_outbox().unwrap().is_empty());
+    assert!(p.client.list_sync_conflicts().unwrap().is_empty());
+    let documents = p.client.list_documents("").unwrap();
+    assert_eq!(documents.len(), records + 1, "aplicada uma vez");
+    let created = documents.iter().find(|d| d.title == "Do cliente").unwrap();
+    assert_eq!(created.document_number, format!("MANUAL-{year}/0001"));
+    let bodies = p.fake.bodies.lock().unwrap();
+    assert!(!bodies[0].contains("\"claim\""), "{}", bodies[0]);
+    if let Some(again) = bodies.get(1) {
+        assert!(again.contains(&claim), "{again}");
+    }
 }
 
 /// Um `Sync` de verdade, hoje de nível 2, nunca abre o portão; e uma

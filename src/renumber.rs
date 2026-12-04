@@ -2497,10 +2497,16 @@ Message-ID: <mesmo@exemplo.org>
             id: on_a,
         })
         .unwrap();
-        let (_, again) = create(&mut p.a, "Registro novo", "Texto do novo");
-        assert_ne!(again, number, "a number given is never given again");
+        let (_, given) = create(&mut p.a, "Registro novo", "Texto do novo");
+        assert_ne!(given, number, "a number given is never given again");
         sync(&mut p.a);
         sync(&mut p.b);
+        // Forced where the card is, as a library of an older Ponte could
+        // give it again.
+        let new = id_of(&p.b, "Registro novo");
+        crate::storage::test_numbers::give_number(&p.b.conn, new, &number);
+        let again = number_of(&p.b, "Registro novo").unwrap();
+        assert_eq!(again, number, "the scenario needs the number reused");
         let conflict = p.b.list_sync_conflicts().unwrap().remove(0);
         let info = p.b.conflict_info(&conflict);
         assert!(info.reapply_unsafe, "only copy and dismiss are offered");
