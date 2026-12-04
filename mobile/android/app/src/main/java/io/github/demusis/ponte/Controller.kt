@@ -159,6 +159,9 @@ internal sealed class AppDialog {
 
     /** The Drive file became a marker (P4q): the new file to pick, and the new password when needed. */
     data class PickFile(val request: PickRequest) : AppDialog()
+
+    /** A pending copy of this phone needs the folder's previous password (P4q, V5). */
+    data class PreviousPassword(val request: PreviousRequest) : AppDialog()
 }
 
 /**
@@ -200,6 +203,8 @@ internal object Controller {
     private var fileSize = -1L
     /** The file a marker asked for, until the person picks one (its name is checked then). */
     private var pickExpected = ""
+    /** A new password typed for a marker while the fingerprint keeps the old one: offered after it syncs. */
+    private var offerRememberNew = false
     private var lastSync = 0L
 
     val snackbar = SnackbarHostState()
@@ -980,10 +985,19 @@ internal object Controller {
         reloadDocument()
         refreshOpenTask()
         refreshOpenAttendance()
-        val pick = SyncRunner.pickRequest
-        SyncRunner.pickRequest = null
+        val folder = SyncRunner.folder
+        val pick = folder.pickRequest
+        val asked = folder.previousAsked
+        folder.pickRequest = null
+        folder.previousAsked = null
+        if (offerRememberNew && text.startsWith("Sincronizado")) {
+            offerRememberNew = false
+            say("A senha guardada neste aparelho ainda é a anterior.", "Guardar a nova", long = true) { setRemember(true) }
+        }
         if (pick != null && dialog == null) {
             dialog = AppDialog.PickFile(pick)
+        } else if (asked != null && dialog == null) {
+            dialog = AppDialog.PreviousPassword(asked)
         } else if (SyncRunner.statusError && stack.lastOrNull() != Route.Setup) {
             say(text.lineSequence().firstOrNull() ?: text, long = true)
         }
@@ -3170,8 +3184,23 @@ internal object Controller {
     fun pickFolderFile(request: PickRequest, newPassword: String) {
         dialog = null
         if (newPassword.isNotEmpty()) setPassphrase(newPassword)
+        offerRememberNew = FolderPassword.offerRemember(Secrets.isRemembered(app), newPassword)
         pickExpected = request.pointsTo
         pickFile()
+    }
+
+    /** The folder's previous password typed when asked (memory only); the sync runs again with it. */
+    fun usePreviousPassword(pass: String) {
+        dialog = null
+        SyncRunner.folder.typedPrevious = pass
+        requestSync(null)
+    }
+
+    /** "Continuar sem ela": the pending copy that needs it is set aside by the next sync, unread. */
+    fun continueWithoutPrevious() {
+        dialog = null
+        SyncRunner.folder.withoutPrevious = true
+        requestSync(null)
     }
 
     /** The passphrase typed in Ajustes: kept in memory only. */
@@ -3201,6 +3230,7 @@ internal object Controller {
 
     fun forgetPassphrase() {
         SyncRunner.passphrase = ""
+        SyncRunner.folder.forget()
         Secrets.forget(app)
         updateSettings()
         say("Senha de sincronização esquecida.")
@@ -3225,6 +3255,7 @@ internal object Controller {
             // kept behind the fingerprint and the one in memory.
             Secrets.forget(app)
             SyncRunner.passphrase = ""
+            SyncRunner.folder.forget()
             // The lists of the old library are not the new one's: nothing stays filtered.
             clearFilters()
             // A share in progress (its draft and its copy) goes with the rest of the phone's data.

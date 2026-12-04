@@ -98,18 +98,15 @@ internal object SyncRunner {
     @Volatile var passphrase = ""
 
     /**
-     * The password this phone last synchronized with ("senha da última sincronização", P4q): only in memory,
-     * never saved; it opens this phone's own pending copies after the folder's password changed.
+     * The folder's password change (P4q): the password this phone last synchronized with, a previous one typed,
+     * and what the last sync asked; only in memory, never saved.
      */
-    @Volatile var lastSynced = ""
-
-    /** What the last sync asked for (a marker in the Drive file): shown once by the screen, then cleared. */
-    @Volatile var pickRequest: PickRequest? = null
+    val folder = FolderPasswordState()
 
     /** A password released from the fingerprint or PIN. */
     fun released(pass: String) {
         passphrase = pass
-        lastSynced = FolderPassword.seeded(lastSynced, pass)
+        folder.released(pass)
     }
 
     /** Set by the visible Activity (onResume) and cleared in onPause. UI thread only. */
@@ -303,6 +300,7 @@ internal object SyncRunner {
         }
         // Outputs staged beside the pending copy belong to the library that is going away too.
         SyncIo.pendingCopies(ctx.filesDir).forEach { it.delete() }
+        folder.forget()
         // A share in progress belonged to the data that is going away: its draft and copy are removed too.
         ShareDraftStore(File(ctx.filesDir, ShareDraftStore.DIR)).wipe()
         // The calendar sync remembers events of the old library: forget them and turn it off.
@@ -392,6 +390,7 @@ internal object SyncRunner {
         // Every pending copy kept by earlier exchanges: the pending one and any output
         // staged beside it ("pendente-novo…"). All of them are read again.
         val pendings = SyncIo.pendingCopies(pending.parentFile ?: ctx.filesDir)
+        folder.syncStarted()
         SyncIo.withCleanup(listOf(work)) {
             if (!ready) throw CoreException("O acervo ainda não está pronto. Espere um instante e tente de novo.")
             // Open only for consulting: the update is tried again first (also by the exchange in the
@@ -407,13 +406,13 @@ internal object SyncRunner {
             // b. let the core merge; it may rewrite the working file (atomically)
             val r = try {
                 check(core.sync(work.absolutePath, pendings.joinToString("\n") { it.absolutePath }, pass,
-                    FolderPassword.previous(lastSynced, pass)))
+                    folder.previousFor(pass), folder.withoutPrevious))
             } catch (e: CoreException) {
-                FolderPassword.request(e.code, e.pointsTo, e.newPassword, e.message ?: "")?.let { pickRequest = it }
+                FolderPassword.request(e.code, e.pointsTo, e.newPassword, e.message ?: "")?.let { folder.pickRequest = it }
                 throw e
             }
             // Only once no pending copy may still need the previous password (they were rewritten or sent).
-            lastSynced = FolderPassword.afterSync(lastSynced, pass, r.optBoolean("pending_settled", false))
+            folder.synced(pass, r.optBoolean("pending_settled", false), r.optBoolean("asks_previous", false))
             // What another device saved as holidays is in force here now.
             if (r.has("holidays")) mirrorHolidays(ctx, r.optString("holidays"))
             val summary = r.optString("summary")

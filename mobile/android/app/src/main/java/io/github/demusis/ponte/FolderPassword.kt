@@ -19,10 +19,12 @@ internal object FolderPassword {
     const val CODE = "pick_file"
     const val TITLE = "Arquivo da pasta"
     const val NEW_PASSWORD_LABEL = "Senha nova da pasta"
-    const val WITHOUT_PREVIOUS = ""
+    const val WITHOUT_PREVIOUS = "Continuar sem ela"
+    const val PREVIOUS_TITLE = "Senha anterior da pasta"
+    const val PREVIOUS_LABEL = "Senha anterior da pasta"
 
     /** After the first sync with a new password typed here, while the fingerprint keeps the old one. */
-    fun offerRemember(remembered: Boolean, typedNew: String): Boolean = false
+    fun offerRemember(remembered: Boolean, typedNew: String): Boolean = remembered && typedNew.isNotEmpty()
 
     /** What goes to the core as the previous password: the last one synchronized with, when it is another. */
     fun previous(lastSynced: String, current: String): String = if (lastSynced == current) "" else lastSynced
@@ -51,7 +53,12 @@ internal object FolderPassword {
 
 /** The core asked for the password the folder had before (a pending copy of this phone needs it). */
 internal data class PreviousRequest(val retry: Boolean) {
-    val message: String get() = ""
+    val message: String get() = if (retry) {
+        "A senha anterior digitada não abre a cópia deste aparelho que ainda não foi enviada. Digite a senha anterior da pasta de novo, ou continue sem ela."
+    } else {
+        "Uma cópia deste aparelho que ainda não foi enviada foi gravada com a senha anterior da pasta. Digite a senha anterior da pasta para que esse trabalho entre. " +
+            "Com \"${FolderPassword.WITHOUT_PREVIOUS}\", a cópia fica guardada à parte neste aparelho e o trabalho dela não entra."
+    }
 }
 
 /**
@@ -67,16 +74,31 @@ internal class FolderPasswordState {
     @Volatile var previousAsked: PreviousRequest? = null
 
     /** "Esquecer a senha", "Recomeçar": nothing of the passwords stays. */
-    fun forget() {}
+    fun forget() {
+        lastSynced = ""
+        typedPrevious = ""
+        withoutPrevious = false
+        syncStarted()
+    }
 
     /** A sync starts: what the last one asked is no longer asked. */
-    fun syncStarted() {}
+    fun syncStarted() {
+        pickRequest = null
+        previousAsked = null
+    }
 
-    fun released(pass: String) {}
+    fun released(pass: String) {
+        lastSynced = FolderPassword.seeded(lastSynced, pass)
+    }
 
     /** The previous password that goes to the core with [pass]. */
-    fun previousFor(pass: String): String = ""
+    fun previousFor(pass: String): String = typedPrevious.ifEmpty { FolderPassword.previous(lastSynced, pass) }
 
     /** After a sync that answered: the last password, the typed previous one and the question. */
-    fun synced(pass: String, pendingSettled: Boolean, asksPrevious: Boolean) {}
+    fun synced(pass: String, pendingSettled: Boolean, asksPrevious: Boolean) {
+        lastSynced = FolderPassword.afterSync(lastSynced, pass, pendingSettled)
+        withoutPrevious = false
+        previousAsked = if (asksPrevious) PreviousRequest(retry = typedPrevious.isNotEmpty()) else null
+        if (!asksPrevious) typedPrevious = ""
+    }
 }

@@ -455,6 +455,24 @@ private fun Dialogs() {
                 dismissButton = { TextButton(onClick = close) { Text("Agora não") } }
             )
         }
+        is AppDialog.PreviousPassword -> {
+            // Only in memory, never saved.
+            var pw by remember(d.request) { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = close,
+                title = { Text(FolderPassword.PREVIOUS_TITLE) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(d.request.message, style = MaterialTheme.typography.bodyMedium)
+                        LabeledField(FolderPassword.PREVIOUS_LABEL, pw, { pw = it }, password = true)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { c.usePreviousPassword(pw) }, enabled = pw.isNotEmpty()) { Text("Usar esta senha") }
+                },
+                dismissButton = { TextButton(onClick = c::continueWithoutPrevious) { Text(FolderPassword.WITHOUT_PREVIOUS) } }
+            )
+        }
         is AppDialog.MailPassword -> {
             // Never saved: gone when the question closes.
             var pw by remember(d.account.uid) { mutableStateOf("") }

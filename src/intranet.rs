@@ -6039,6 +6039,10 @@ impl Store {
         // the ones that open with no password it has (kept aside, unread).
         let mut from_previous: Vec<sharedfolder::Copy> = Vec::new();
         let mut unopened_pendings: Vec<PathBuf> = Vec::new();
+        // Sealed with a password not given now (asked for, V5), and opened by
+        // the previous one but not of this folder as it is now.
+        let mut sealed_pendings: Vec<PathBuf> = Vec::new();
+        let mut foreign_pendings: Vec<PathBuf> = Vec::new();
         let own_plan = (!phone).then(|| self.own_plan_id()).flatten();
         // What each file read starts with (magic and header, salt and nonce
         // included): a writer compares it, byte for byte, right before it
@@ -6089,10 +6093,12 @@ impl Store {
                 if !picked {
                     // A pending copy of this phone (P4q): read with this
                     // password or, failing that, with the one it last
-                    // synchronized with (a donor, never a base). One that
-                    // opens with neither, or is spoiled, short or empty, is
-                    // kept aside unread and never stops the exchange; a read
-                    // that failed now is tried again next time.
+                    // synchronized with (a donor, never a base). One sealed
+                    // with a password not given now is kept and asked for
+                    // (V5); a spoiled, short or empty one is kept aside
+                    // unread and never stops the exchange; a read that
+                    // failed now is tried again next time; one of a newer
+                    // Ponte stops it, as before.
                     let line = match sharedfolder::header_line(path) {
                         Err(error) if crate::rotation::transient(&error) => return Err(error),
                         Err(_) => {
@@ -6101,11 +6107,14 @@ impl Store {
                         }
                         Ok(line) => line,
                     };
+                    let newer = || {
+                        sharedfolder::read_hint(path).is_some_and(|h| {
+                            h.format > sharedfolder::NEWEST_FORMAT || h.level > LEVEL
+                        })
+                    };
                     match sharedfolder::read_any(path, key) {
-                        Err(error)
-                            if !crate::rotation::transient(&error)
-                                && sharedfolder::seal_refused(&error) =>
-                        {
+                        Err(error) if crate::rotation::transient(&error) || newer() => {}
+                        Err(error) if sharedfolder::seal_refused(&error) => {
                             match previous_key
                                 .as_deref()
                                 .map(|old| sharedfolder::read_any(path, old))
@@ -6120,11 +6129,16 @@ impl Store {
                                 Some(Err(error)) if crate::rotation::transient(&error) => {
                                     return Err(error)
                                 }
-                                _ => unopened_pendings.push(path.clone()),
+                                Some(Ok(Some(_))) => foreign_pendings.push(path.clone()),
+                                _ => sealed_pendings.push(path.clone()),
                             }
                             continue;
                         }
-                        _ => {}
+                        Err(_) => {
+                            unopened_pendings.push(path.clone());
+                            continue;
+                        }
+                        Ok(_) => {}
                     }
                     expected.insert(path.clone(), line);
                 } else {
@@ -6826,23 +6840,41 @@ impl Store {
                     absent.push(copy.path.clone());
                     donors.push(copy);
                 } else {
-                    unopened_pendings.push(copy.path);
+                    foreign_pendings.push(copy.path);
                 }
             }
         }
-        unopened_pendings.extend(from_previous.into_iter().map(|c| c.path));
-        for path in &unopened_pendings {
-            let aside = sharedfolder::keep_aside(path).with_context(|| {
-                format!(
-                    "A cópia pendente {} não pôde ser guardada à parte; nada foi substituído.",
-                    path.display()
-                )
-            })?;
+        foreign_pendings.extend(from_previous.into_iter().map(|c| c.path));
+        // "Continuar sem ela" (V5): only now, and only for this exchange.
+        let without = if self.rotation.phone_without_old {
+            std::mem::take(&mut sealed_pendings)
+        } else {
+            Vec::new()
+        };
+        for path in sealed_pendings {
             report.notes.push(format!(
-                "A cópia pendente {} não abre com a senha atual nem com a anterior, ou está danificada; ela foi guardada em {} sem ser lida. O que só ela tinha não entrou: guarde a senha anterior da pasta.",
-                path.display(),
-                aside.display()
+                "A cópia pendente {} foi gravada com a senha anterior da pasta e ficou guardada neste aparelho: digite a senha anterior para que o trabalho dela entre.",
+                path.display()
             ));
+            report.unsettled.push(path.display().to_string());
+            report.previous_asked.push(path.display().to_string());
+        }
+        let kinds = [(unopened_pendings, 0), (without, 1), (foreign_pendings, 2)];
+        for (paths, kind) in kinds {
+            for path in &paths {
+                let aside = sharedfolder::keep_aside(path).with_context(|| {
+                    format!(
+                        "A cópia pendente {} não pôde ser guardada à parte; nada foi substituído.",
+                        path.display()
+                    )
+                })?;
+                let (path, aside) = (path.display(), aside.display());
+                report.notes.push(match kind {
+                    0 => format!("A cópia pendente {path} está danificada ou incompleta; ela foi guardada em {aside} sem ser lida."),
+                    1 => format!("A cópia pendente {path} foi gravada com uma senha anterior da pasta; ela foi guardada em {aside} sem a senha anterior, sem ser lida. O que só ela tinha não entrou."),
+                    _ => format!("A cópia pendente {path} abre com a senha anterior da pasta, mas não é deste acervo nem desta etapa da pasta; ela foi guardada em {aside} e não foi usada."),
+                });
+            }
         }
         if nine_mode {
             // The guard is this computer's last write; one of format 8, or
@@ -13806,6 +13838,9 @@ pub struct FolderSyncReport {
     /// not kept aside. Whoever holds such a copy must keep it (the phone's
     /// pending copies).
     pub unsettled: Vec<String>,
+    /// The phone's pending copies sealed with a password of the folder it
+    /// was not given now (P4q, V5): kept, unsettled; the app asks for it.
+    pub previous_asked: Vec<String>,
     /// Manual records of this computer that the copy numbered differently
     /// (found when the copy was adopted; each is also a notice kept until
     /// the person dismisses it).

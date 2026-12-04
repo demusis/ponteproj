@@ -105,6 +105,9 @@ pub(crate) struct Session {
     typed_old: Option<String>,
     /// O plano em que a pessoa escolheu "Continuar sem ela".
     without_old: Option<String>,
+    /// No celular, "Continuar sem ela" nesta troca: o pendente selado com
+    /// uma senha anterior que não veio fica à parte, sem ser lido (P4q, V5).
+    pub(crate) phone_without_old: bool,
 }
 
 #[derive(Clone)]
@@ -344,6 +347,11 @@ fn clock_days() -> i64 {
 }
 
 impl Store {
+    /// O celular: "Continuar sem ela" vale para a próxima troca (P4q, V5).
+    pub fn phone_continue_without_previous(&mut self, on: bool) {
+        self.rotation.phone_without_old = on;
+    }
+
     /// Troca a senha da pasta para `nova`, até o ponto sem volta: uma troca
     /// normal primeiro, depois o plano (passo 1) e as cópias em preparo
     /// (passo 2).

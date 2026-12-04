@@ -286,6 +286,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
     pending_path: JString<'local>,
     passphrase: JString<'local>,
     previous_passphrase: JString<'local>,
+    without_previous: jni::sys::jboolean,
 ) -> jstring {
     answer(&mut env, |env| {
         let path = text(env, &transport_path)?;
@@ -293,7 +294,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
         let key = text(env, &passphrase)?;
         let previous = text(env, &previous_passphrase)?;
         anyhow::ensure!(!key.is_empty(), "Digite a frase-senha da sincronização.");
-        with_writing_store(|store| sync_paths_with(store, &path, &pending, &key, &previous, false))
+        with_writing_store(|store| sync_paths_with(store, &path, &pending, &key, &previous, without_previous != 0))
     })
 }
 
@@ -322,7 +323,6 @@ fn sync_paths_with(
     previous: &str,
     without_previous: bool,
 ) -> Result<Value> {
-    let _ = without_previous;
     // Open only to be looked at: the transport file and the pending copies
     // are not read, nothing is written, nothing is sent.
     store.refuse_in_consult()?;
@@ -356,19 +356,25 @@ fn sync_paths_with(
     // ("Guardar a senha" off, `settle_library`).
     cfg.folder_key_previous = if previous == key { String::new() } else { previous.to_owned() };
     let reporter = ponteproj::ai::Reporter::silent();
-    let report = match store.sync_with_folders(&cfg, key, false, &reporter) {
-        Ok(report) => report,
-        // Joining a library: the phone never creates documents on
-        // its own, so with nothing waiting to be sent it simply
-        // adopts the copy in the folder.
-        Err(error)
-            if error.to_string().starts_with("[confirmar-substituicao]")
-                && store.list_offline_outbox()?.is_empty() =>
-        {
-            store.sync_with_folders(&cfg, key, true, &reporter)?
-        }
-        Err(error) => return Err(error),
-    };
+    // "Continuar sem ela" holds for this exchange only (P4q, V5).
+    store.phone_continue_without_previous(without_previous);
+    let report = (|| -> Result<ponteproj::intranet::FolderSyncReport> {
+        Ok(match store.sync_with_folders(&cfg, key, false, &reporter) {
+            Ok(report) => report,
+            // Joining a library: the phone never creates documents on
+            // its own, so with nothing waiting to be sent it simply
+            // adopts the copy in the folder.
+            Err(error)
+                if error.to_string().starts_with("[confirmar-substituicao]")
+                    && store.list_offline_outbox()?.is_empty() =>
+            {
+                store.sync_with_folders(&cfg, key, true, &reporter)?
+            }
+            Err(error) => return Err(error),
+        })
+    })();
+    store.phone_continue_without_previous(false);
+    let report = report?;
     // A copy read once for its twin is settled with it; one left for the
     // next exchange is not settled. Nor is one that could not be rewritten
     // (its archive failed, or the write did): it is as it was, and may hold
@@ -421,6 +427,9 @@ fn sync_paths_with(
         "unsettled": unsettled,
         // How many copies could not be rewritten (also in the summary).
         "unwritten": report.unwritten.len(),
+        // A pending copy needs the folder's previous password (P4q, V5):
+        // the app asks for it, or for "Continuar sem ela".
+        "asks_previous": !report.previous_asked.is_empty(),
         // Records of this phone that the copy numbered differently (also in
         // the summary, in one sentence).
         "renumbered": report
@@ -8434,14 +8443,14 @@ dia 2026-12-26 Recesso do celular
         }
         let notes = answer["notes"].to_string();
         assert!(notes.contains("está danificada ou incompleta"), "{answer}");
-        assert!(!notes.contains("senha anterior"), "{answer}");
+        let pending_notes = answer["notes"].as_array().unwrap().iter().filter(|n| n.to_string().contains("cópia pendente"));
+        assert!(pending_notes.clone().count() >= 3 && pending_notes.clone().all(|n| !n.to_string().contains("senha anterior")), "{answer}");
         // A pending copy of a newer Ponte stops the exchange, untouched.
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        assert!(text.contains("\"format\":9,"));
+        let field = b"\"format\":9,";
+        let at = raw.windows(field.len()).position(|w| w == field).unwrap();
         let newer = dir.0.join("pendente-novo-5.ponte");
-        let line_end = raw.iter().position(|b| *b == b'\n').unwrap();
-        let head = String::from_utf8(raw[..line_end].to_vec()).unwrap().replace("\"format\":9,", "\"format\":99,");
-        std::fs::write(&newer, [head.as_bytes(), &raw[line_end..]].concat()).unwrap();
+        std::fs::write(&newer, [&raw[..at], b"\"format\":99,".as_slice(), &raw[at + field.len()..]].concat()).unwrap();
+        assert_eq!(ponteproj::sharedfolder::read_hint(&newer).unwrap().format, 99);
         std::fs::copy(&g4, &work).unwrap();
         let error = sync_paths_with(&mut phone, &work.display().to_string(), &newer.display().to_string(), NEW, "", false)
             .unwrap_err();
@@ -8482,8 +8491,8 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(answer["asks_previous"], json!(false), "{answer}");
         assert_eq!(answer["pending_settled"], json!(true), "{answer}");
         assert!(titles_in(&work, NEW).contains(&"Tarefa só no pendente".to_owned()));
-        // "Continuar sem ela": kept aside unread, settled, told.
-        std::fs::copy(&g4, &work).unwrap();
+        // "Continuar sem ela": kept aside unread, settled, told (on the
+        // working copy as it now is: the folder file is never older).
         let answer =
             sync_paths_with(&mut phone, &work_s, &second.display().to_string(), NEW, "", true).unwrap();
         assert_eq!(answer["asks_previous"], json!(false), "{answer}");
@@ -8493,7 +8502,6 @@ dia 2026-12-26 Recesso do celular
         assert!(answer["notes"].to_string().contains("sem a senha anterior"), "{answer}");
         // The choice was for that exchange only (the copy is still there,
         // as the app keeps it until it deletes the settled ones).
-        std::fs::copy(&g4, &work).unwrap();
         let answer =
             sync_paths_with(&mut phone, &work_s, &second.display().to_string(), NEW, "", false).unwrap();
         assert_eq!(answer["asks_previous"], json!(true), "{answer}");
