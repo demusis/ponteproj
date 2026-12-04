@@ -2439,7 +2439,7 @@ fn f0_a_resumed_plan_that_created_its_record_refuses_another_record_with_its_req
     assert!(
         p.b.list_sync_conflicts().unwrap().iter().any(|c| matches!(
             &c.mutation,
-            crate::intranet::IntranetMutation::ImportCapture { capture }
+            crate::intranet::IntranetMutation::ImportCapture { capture, .. }
                 if capture.title.trim() == title
                     && c.reason == crate::storage::REQUEST_OF_ANOTHER_RECORD
         )),

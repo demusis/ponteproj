@@ -776,6 +776,11 @@ pub(crate) const HOST_WITHOUT_RESOURCES: &str = "O computador principal está nu
 pub enum IntranetMutation {
     ImportCapture {
         capture: Capture,
+        /// O número que a pessoa viu numa criação sem número (F4b): vai no
+        /// envelope, nunca no registro, e fica só se estiver livre em quem
+        /// reaplica.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim: Option<String>,
     },
     /// "É a mesma" of the question "Mesmo e-mail?" (F5a); `files` are the
     /// contents of the files the same choice adds. NOT readable by a 0.53: it
@@ -2676,10 +2681,12 @@ pub(crate) fn queue_import_locally(
     // The rows this transaction inserted (the import opened the log).
     let inserted = crate::idents::logged(tx)?;
     let mut entries = Vec::with_capacity(1 + added.len());
+    let reply = MutationReply::Receipt(receipt.clone());
     let import = IntranetMutation::ImportCapture {
         capture: capture.clone(),
+        claim: None,
     };
-    let reply = MutationReply::Receipt(receipt.clone());
+    let import = crate::renumber::claimed(tx, import, &reply)?;
     let created = crate::idmap::created_ids(&frame, &import, &reply)?;
     let idents = crate::idents::created_idents(tx, &import, &reply, &inserted)?;
     let refs = crate::idrefs::Refs::capture(tx, &import, None)?;
@@ -3651,7 +3658,7 @@ impl Store {
             idents: Vec::new(),
             ident_epoch: String::new(),
             id_high: BTreeMap::new(),
-            manual_high: BTreeMap::new(),
+            manual_high: crate::storage::manual_high(&self.conn)?,
             purged: Vec::new(),
             subida: None,
         })
@@ -4076,6 +4083,8 @@ impl Store {
                 params![doc.latest_capture_id, doc.id],
             )?;
         }
+        // Never below a number given before, here or in the copy (F4b).
+        crate::storage::raise_manual_high(&tx, &crate::renumber::snapshot_marks(snapshot, &[]))?;
         for (uid, document_id) in &kept_links {
             tx.execute(
                 "UPDATE resource_uses SET document_id=?1 WHERE uid=?2 AND EXISTS(SELECT 1 FROM documents WHERE id=?1)",
@@ -4504,12 +4513,9 @@ impl Store {
         let prev_actor = std::mem::replace(&mut self.actor_override, actor.trim().to_owned());
         self.suppress_remote = true;
         let result = match mutation {
-            IntranetMutation::ImportCapture { capture } if replayed => self
-                .import_capture_core(&capture, &[], None, target, true)
+            IntranetMutation::ImportCapture { capture, claim } => self
+                .import_capture_core(&capture, &[], None, target, replayed, claim.as_deref())
                 .map(|(receipt, _)| MutationReply::Receipt(receipt)),
-            IntranetMutation::ImportCapture { capture } => self
-                .import_capture_to(&capture, target)
-                .map(MutationReply::Receipt),
             IntranetMutation::ConfirmSameMail {
                 capture,
                 record,
@@ -6162,12 +6168,14 @@ impl Store {
             .as_ref()
             .is_some_and(|h| h.lineage == lineage && h.format >= sharedfolder::FORMAT_9);
         let current = self.floor(&lineage)?.raised_by(seen.unwrap_or_default());
+        let mut read_guard = None;
         if let (Some(path), Some(header), true) = (&guard_path, &guard_header, guard_is_nine) {
             if header.level > current.level || header.destino > current.destino {
                 if let Some(copy) = sharedfolder::read(path, key).ok().flatten().filter(|c| {
                     c.header.lineage == lineage && c.header.format >= sharedfolder::FORMAT_9
                 }) {
                     see(&mut seen, floor_of(&copy.header));
+                    read_guard = Some(copy);
                 }
             }
         }
@@ -6248,6 +6256,14 @@ impl Store {
         let mut donors: Vec<sharedfolder::Copy> = Vec::new();
         // Old names that get the stub (back), pointing to the destination.
         let mut stub_targets: Vec<(PathBuf, String)> = Vec::new();
+        // The numbers given in copies read now and not used otherwise (RF3).
+        let mut left_out = crate::renumber::Marks::new();
+        let mut note_marks = |copy: &crate::sharedfolder::Copy| {
+            crate::renumber::merge_marks(
+                &mut left_out,
+                &crate::renumber::snapshot_marks(&copy.payload.snapshot, &[]),
+            )
+        };
         // What stands in the way of the rise to the destination (§1.5).
         let mut blocked: Vec<String> = Vec::new();
         // The cloud's conflict copies of the destination (RF18): read like
@@ -6272,6 +6288,20 @@ impl Store {
                 &mut report,
                 &mut blocked,
             )?;
+        }
+        // Read by the listing and not taken: another destination, a copy out
+        // of its place.
+        for mirror in &mirrors {
+            for read in mirror.lidos.values() {
+                if let Ok(Some(Found::Copy(copy))) = read {
+                    if copy.header.lineage == lineage {
+                        note_marks(copy);
+                    }
+                }
+            }
+        }
+        if let Some(copy) = &read_guard {
+            note_marks(copy);
         }
         let conflict_names: Vec<String> = mirrors
             .iter()
@@ -6425,6 +6455,7 @@ impl Store {
                 );
             }
             // An old name of a mirror left out is left as it is.
+            copies.iter().for_each(&mut note_marks);
             copies.clear();
         } else if !phone {
             // Before the destination: an authenticated stub of level 3 says
@@ -6856,6 +6887,7 @@ impl Store {
             stub_targets,
             promote,
             expected,
+            left_out,
         };
         let result = self.reconcile_with_folders(
             cfg,
@@ -6916,7 +6948,10 @@ impl Store {
             stub_targets,
             promote,
             expected,
+            left_out,
         } = plan;
+        // Before any number is given: what every copy read gave (RF3).
+        let marks = crate::renumber::pass_marks(copies, &foreign, &donors, &left_out);
         // The identities of the result are cut here: a rise from format 8,
         // or a new folder (m8).
         let cut = (promote.is_some() && stamp) || (first_write && nine_mode);
@@ -7225,9 +7260,11 @@ impl Store {
                     plural(foreign.len(), "alteração", "alterações")
                 ));
             }
+            crate::storage::raise_manual_high(&store.conn, &marks.floor)?;
+            store.number_reserve = marks.all.clone();
             // Files that went into the card of a refused confirmation.
             let mut held = std::collections::BTreeSet::new();
-            for (entry, index) in foreign {
+            for (mut entry, index) in foreign {
                 if held.contains(&entry.uid) {
                     // Not incorporated, as the confirmation: its author
                     // replays both.
@@ -7248,6 +7285,13 @@ impl Store {
                     continue;
                 }
                 let source = &copies[index];
+                // A creation of that copy asks for the number it shows there.
+                let asked = crate::renumber::shown_number(
+                    &entry.mutation,
+                    &entry.created,
+                    &source.payload.snapshot,
+                );
+                crate::renumber::set_claim(&mut entry.mutation, asked);
                 let from = if guard_path == Some(source.path.as_path()) {
                     "deste computador".to_owned()
                 } else {
@@ -7441,7 +7485,7 @@ impl Store {
                         // rewritten to them (frozen rule 8).
                         journal.push(JournalEntry {
                             revision,
-                            mutation,
+                            mutation: crate::renumber::claimed(&store.conn, mutation, &reply)?,
                             base,
                             created,
                             legacy: refs.is_none(),
@@ -7527,6 +7571,10 @@ impl Store {
                     }
                 }
             }
+            // Every number of the replays of other copies is given: the marks
+            // are whole from here on.
+            crate::storage::raise_manual_high(&store.conn, &marks.all)?;
+            store.number_reserve.clear();
             // Old copies (format 8) read after the folder moved to format 9
             // (design §3.5): their changes are taken only when every row
             // they name was created by the same copy's earlier changes.
@@ -7810,7 +7858,7 @@ impl Store {
                             actor: entry.actor.clone(),
                             writer: cfg.folder_writer.clone(),
                             label: entry.label.clone(),
-                            mutation,
+                            mutation: crate::renumber::claimed(&store.conn, mutation, &reply)?,
                             base,
                             revision,
                             created,
@@ -7931,6 +7979,7 @@ impl Store {
             final_snapshot.schema_version = crate::storage::SCHEMA_VERSION;
             final_snapshot.subida = subida.clone();
         }
+        crate::renumber::merge_marks(&mut final_snapshot.manual_high, &marks.all);
         // What the PDFs and attachments alone take is known from the
         // snapshot: a library already over the limit is refused here, without
         // reading them, and nothing is built or written (see below).
@@ -8743,7 +8792,7 @@ impl Store {
         for entry in entries {
             // Which changes may be replayed at all.
             let allowed: Result<(), String> = match &entry.mutation {
-                M::ImportCapture { capture } | M::ImportBundle { capture, .. } => {
+                M::ImportCapture { capture, .. } | M::ImportBundle { capture, .. } => {
                     let number = capture.document_number.trim().to_uppercase();
                     if base_numbers.contains(&number) {
                         Err(format!(
@@ -8790,6 +8839,11 @@ impl Store {
                     store
                         .keep_unseen_fields(mutation, donor.header.schema_version)
                         .map_err(|e| e.to_string())
+                })
+                // The number an old copy asks for is ignored (F4b).
+                .map(|mut mutation| {
+                    crate::renumber::set_claim(&mut mutation, None);
+                    mutation
                 });
             // A purge of an item this copy did not create, whose number names
             // nothing in the base (its numbers never name another item: the
@@ -8868,7 +8922,7 @@ impl Store {
                     let revision = store.cabinet_revision()?;
                     journal.push(crate::sharedfolder::JournalEntry {
                         revision,
-                        mutation,
+                        mutation: crate::renumber::claimed(&store.conn, mutation, &reply)?,
                         base: None,
                         created,
                         idents: Vec::new(),
@@ -9507,6 +9561,9 @@ impl Store {
             crate::storage::TRANSACTION_LOST
         );
         let queued_mutation = self.carry_store_stamps(queued_mutation, &reply);
+        // The number given here goes asked in the queued creation (F4b), in
+        // the same transaction that gave it.
+        let queued_mutation = crate::renumber::claimed(&self.conn, queued_mutation, &reply)?;
         let created = crate::idmap::created_ids(&*self, &queued_mutation, &reply)?;
         // The change is applied: it is queued whatever happens to its
         // identities. Identities that cannot be read (or read back) go
@@ -10248,7 +10305,7 @@ impl Store {
             self.suppress_remote = true;
             self.actor_override = actor.clone();
         }
-        let result = self.import_capture_core(capture, &[], Some(&extras), None, false);
+        let result = self.import_capture_core(capture, &[], Some(&extras), None, false, None);
         self.suppress_remote = prev_suppress;
         self.actor_override = prev_actor;
         result.map(Some)
@@ -10409,7 +10466,7 @@ impl Store {
                     .revalidated_manual_edit(&conflict)
                     .map_err(anyhow::Error::msg)?;
                 let rebased = match mutation {
-                    IntranetMutation::ImportCapture { mut capture }
+                    IntranetMutation::ImportCapture { mut capture, .. }
                         if capture.is_pending_manual() && {
                             use crate::storage::CreationHere as Here;
                             let here = crate::storage::creation_here(&self.conn, &capture)?;
@@ -10437,7 +10494,10 @@ impl Store {
                             .into_uuid()
                             .to_string();
                         crate::mail::keep_apart(&mut capture);
-                        IntranetMutation::ImportCapture { capture }
+                        IntranetMutation::ImportCapture {
+                            capture,
+                            claim: None,
+                        }
                     }
                     other => self.rebase_mutation_to_current(other)?,
                 };
@@ -13165,7 +13225,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 fn mutation_label(mutation: &IntranetMutation) -> String {
     match mutation {
-        IntranetMutation::ImportCapture { capture } if capture.is_manual() => {
+        IntranetMutation::ImportCapture { capture, .. } if capture.is_manual() => {
             let email = capture.metadata.get("manual_kind").map(String::as_str) == Some("email");
             match (email, capture.is_pending_manual()) {
                 (true, true) => "E-mail importado".to_owned(),
@@ -13174,7 +13234,7 @@ fn mutation_label(mutation: &IntranetMutation) -> String {
                 (false, false) => format!("Registro manual {}", capture.document_number),
             }
         }
-        IntranetMutation::ImportCapture { capture } => {
+        IntranetMutation::ImportCapture { capture, .. } => {
             format!("Importação de {}", capture.document_number)
         }
         IntranetMutation::ConfirmSameMail { .. } => "Confirmação de e-mail repetido".to_owned(),
@@ -13376,7 +13436,7 @@ fn old_change_content(mutation: &IntranetMutation) -> String {
 {value}"),
         M::SaveNote { note, .. } => format!("Nota:
 {note}"),
-        M::ImportCapture { capture } | M::ImportBundle { capture, .. } => format!(
+        M::ImportCapture { capture, .. } | M::ImportBundle { capture, .. } => format!(
             "Registro {} — {}:
 {}",
             capture.document_number, capture.title, capture.text
@@ -13438,6 +13498,8 @@ struct FolderPlan {
     promote: Option<Vec<(PathBuf, PathBuf)>>,
     /// The plain start of every file read, as read (`None`: no file).
     expected: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    /// The numbers given in copies read and not used otherwise (RF3).
+    left_out: crate::renumber::Marks,
 }
 
 /// Whether a folder exchange may promote the folder to the shared file of
@@ -14132,8 +14194,10 @@ fn send_rpc(cfg: &IntranetConfig, request: &RpcRequest) -> Result<RpcResponse> {
 }
 
 /// Se a mudança só pode ir a um principal de nível 3 (RF2): uma variante que
-/// um principal anterior nem lê. "É a mesma" (F5a); F4b e F6a acrescentam as
-/// delas aqui.
+/// um principal anterior nem lê. "É a mesma" (F5a); F6a acrescenta as delas
+/// aqui. O número pedido de uma criação (F4b) não segura nada: um principal
+/// anterior ignora o campo e numera como sempre fez, com o aviso de sempre,
+/// e segurar a criação pararia a fila inteira.
 fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(new) = crate::idents::hooks::NEW_VARIANT.with(|h| h.get()) {
@@ -24014,6 +24078,7 @@ Connection: close
             actor: "Ana".into(),
             mutation: IntranetMutation::ImportCapture {
                 capture: capture.clone(),
+                claim: None,
             },
             client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
             expected_generation: String::new(),
@@ -24047,6 +24112,7 @@ Connection: close
             &host,
             &IntranetMutation::ImportCapture {
                 capture: capture.clone(),
+                claim: None,
             },
             &MutationReply::Receipt(receipt),
         )

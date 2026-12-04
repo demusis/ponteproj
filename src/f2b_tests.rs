@@ -426,6 +426,7 @@ fn f2b_b3_self_contained_old_creation_is_replayed() {
             "Importar documento",
             IntranetMutation::ImportCapture {
                 capture: capture(&number("d", 1), "Documento N do aparelho antigo"),
+                claim: None,
             },
             vec![
                 crate::idmap::CreatedId::new(crate::idmap::IdKind::Document, "", 41),
@@ -551,7 +552,10 @@ fn f2b_b5_old_manual_number_edit_becomes_a_card() {
         vec![entry(
             "donor-manual",
             "Editar registro manual",
-            IntranetMutation::ImportCapture { capture: edit },
+            IntranetMutation::ImportCapture {
+                capture: edit,
+                claim: None,
+            },
             vec![
                 crate::idmap::CreatedId::new(
                     crate::idmap::IdKind::Document,

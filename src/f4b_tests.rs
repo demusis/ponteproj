@@ -230,10 +230,8 @@ fn f4b_high_from_every_copy_read_before_first_allocation() {
     add_tasks(&mut w.b, "do pendrive", 4);
     sync_in(&mut w.b, &[&pen]);
     // The Drive goes further, so it is the base.
-    for n in 0..8 {
-        add_tasks(&mut w.a, &format!("do Drive {n}"), 1);
-        sync_in(&mut w.a, &[&drive]);
-    }
+    add_tasks(&mut w.a, "do Drive", 12);
+    sync_in(&mut w.a, &[&drive]);
     let (_, asked) = create(&mut w.a, "Registro de A");
     assert_eq!(asked, y_number);
     let pen_g3 = copy_at(&pen.with_file_name("ponte-sync-g3.ponte"));
@@ -348,10 +346,8 @@ fn f4b_creation_of_another_mirror_keeps_its_number() {
     create(&mut w.a, "Registro do pendrive");
     sync_in(&mut w.a, &[&pen]);
     assert_eq!(number_of(&w.a, "Registro do pendrive"), manual(7));
-    for n in 0..4 {
-        add_tasks(&mut w.b, &format!("do Drive {n}"), 1);
-        sync_in(&mut w.b, &[&drive]);
-    }
+    add_tasks(&mut w.b, "do Drive", 12);
+    sync_in(&mut w.b, &[&drive]);
     sync_in(&mut w.b, &[&drive, &pen]);
     assert_eq!(number_of(&w.b, "Registro do pendrive"), manual(7));
     sync_in(&mut w.a, &[&drive, &pen]);
@@ -360,33 +356,30 @@ fn f4b_creation_of_another_mirror_keeps_its_number() {
 }
 
 /// Duas criações diferentes com o mesmo número, cada uma num espelho: a da
-/// base fica, a outra ganha um número que nenhuma cópia deu.
+/// base fica; a outra passa de tudo o que alguma cópia deu, também do número
+/// já apagado de vez no espelho que não é a base.
 #[test]
 fn f4b_colliding_mirror_creation_gets_a_number_no_copy_gave() {
     let mut w = world(2);
     let (drive, pen) = (w.files[0].clone(), w.files[1].clone());
     create(&mut w.a, "Registro do pendrive");
-    set_mark(&w.a, &series("MANUAL-"), 1);
     sync_in(&mut w.a, &[&pen]);
-    create(&mut w.b, "Registro do Drive");
-    sync_in(&mut w.b, &[&drive]);
-    for n in 0..4 {
-        add_tasks(&mut w.b, &format!("do Drive {n}"), 1);
-        sync_in(&mut w.b, &[&drive]);
-    }
-    // A number given only on the pen drive, and gone from it.
     set_mark(&w.a, &series("MANUAL-"), 8);
     let (z, _) = create(&mut w.a, "Registro apagado do pendrive");
     purge(&mut w.a, z);
-    sharedfolder::set_journal_cap_for_test(1);
-    add_tasks(&mut w.a, "do pendrive", 1);
     sync_in(&mut w.a, &[&pen]);
-    sharedfolder::set_journal_cap_for_test(500);
+    create(&mut w.b, "Registro do Drive");
+    add_tasks(&mut w.b, "do Drive", 12);
+    sync_in(&mut w.b, &[&drive]);
+    let g3 = |p: &Path| copy_at(&p.with_file_name("ponte-sync-g3.ponte"));
+    assert!(g3(&drive).header.revision > g3(&pen).header.revision);
     sync_in(&mut w.b, &[&drive, &pen]);
     assert_eq!(number_of(&w.b, "Registro do Drive"), manual(1));
-    assert!(published(&drive) >= 9, "{}", published(&drive));
+    let moved = number_of(&w.b, "Registro do pendrive");
+    assert!(moved >= manual(10), "{moved}");
+    assert!(published(&drive) >= 10, "{}", published(&drive));
     let (_, next) = create(&mut w.b, "Registro seguinte");
-    assert!(next >= manual(10), "{next}");
+    assert!(next > moved, "{next}");
 }
 
 /// A marca é publicada com a cópia, nunca desce e não leva à cópia os números

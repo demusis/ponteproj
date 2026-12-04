@@ -157,7 +157,7 @@ fn rev_f31b1_1_same_request_edit_never_lands_on_the_other_record() {
     let card = cards(&b);
     assert_eq!(card.len(), 2, "{card:?}");
     let (creation, edit): (Vec<&SyncConflict>, Vec<&SyncConflict>) = card.iter().partition(|c| {
-        matches!(&c.mutation, IntranetMutation::ImportCapture { capture } if capture.is_pending_manual())
+        matches!(&c.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.is_pending_manual())
     });
     assert_eq!(creation.len(), 1, "{card:?}");
     assert_eq!(
@@ -166,7 +166,7 @@ fn rev_f31b1_1_same_request_edit_never_lands_on_the_other_record() {
     );
     assert!(matches!(
         &creation[0].mutation,
-        IntranetMutation::ImportCapture { capture } if capture.title == "Conversa em B"
+        IntranetMutation::ImportCapture { capture, .. } if capture.title == "Conversa em B"
     ));
     assert!(edit[0].reason.contains(TARGET_GONE), "{}", edit[0].reason);
     assert!(!edit[0].unresolved);
@@ -669,7 +669,13 @@ fn rev_f31b1_3_origin_refuses_an_edit_that_names_no_record() {
     };
     let (first, second) = (numbered("Sem registro"), numbered("Sem registro, legado"));
     let queued = b.list_offline_outbox().unwrap().len();
-    let refused = b.remote_mutate(&cfg, IntranetMutation::ImportCapture { capture: first });
+    let refused = b.remote_mutate(
+        &cfg,
+        IntranetMutation::ImportCapture {
+            capture: first,
+            claim: None,
+        },
+    );
     let said = refused.expect_err("refused at the origin").to_string();
     assert!(said.contains(TARGET_GONE), "{said}");
     assert_eq!(b.list_offline_outbox().unwrap().len(), queued);
@@ -680,8 +686,14 @@ fn rev_f31b1_3_origin_refuses_an_edit_that_names_no_record() {
     b.conn
         .execute("UPDATE ident_state SET origin='provisional' WHERE id=1", [])
         .unwrap();
-    b.remote_mutate(&cfg, IntranetMutation::ImportCapture { capture: second })
-        .expect("a provisional library queues it the legacy way");
+    b.remote_mutate(
+        &cfg,
+        IntranetMutation::ImportCapture {
+            capture: second,
+            claim: None,
+        },
+    )
+    .expect("a provisional library queues it the legacy way");
     let entry = b.list_offline_outbox().unwrap().pop().unwrap();
     assert!(entry.refs.is_none(), "{:?}", entry.refs);
 }
@@ -752,10 +764,12 @@ fn rev_f31b1_4_provisional_edit_written_elsewhere_is_reported() {
         .create_manual_document(&manual(MY, "Texto de Y"))
         .unwrap()
         .document_id;
-    assert_eq!(
-        crate::storage::test_numbers::number_of(&t.host.conn, y_host),
-        crate::storage::test_numbers::number_of(&t.client.conn, x),
-        "X's number was given to Y there"
+    // A main computer does not give a number again (F4b); one restored from
+    // an older copy still may: Y takes X's number there.
+    crate::storage::test_numbers::give_number(
+        &t.host.conn,
+        y_host,
+        &crate::storage::test_numbers::number_of(&t.client.conn, x),
     );
     t.client
         .conn
@@ -823,7 +837,10 @@ fn rev_f31b1_6_pending_number_with_a_space_is_a_creation() {
     let cfg = b.load_intranet_config().unwrap();
     let mut capture = manual("Registro com espaço", "Texto").capture(MANUAL_PENDING, "Trabalho");
     capture.document_number = format!("{MANUAL_PENDING} ");
-    let mutation = IntranetMutation::ImportCapture { capture };
+    let mutation = IntranetMutation::ImportCapture {
+        capture,
+        claim: None,
+    };
     assert!(!crate::renumber::is_manual_edit(&mutation));
     b.remote_mutate(&cfg, mutation).expect("created");
     sync(&mut b);

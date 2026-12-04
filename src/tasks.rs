@@ -2268,6 +2268,7 @@ mod planning_tests {
                 may_be_stored_there: false,
                 actor_override: String::new(),
                 expected_frame: None,
+                number_reserve: Default::default(),
                 offline_queued: 0,
                 host_unreachable_until: None,
                 host_level: None,

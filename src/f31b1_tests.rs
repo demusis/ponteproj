@@ -267,6 +267,7 @@ fn f3_1b1_request_on_another_document_is_refused() {
     edit_last_queued(&t.client, |entry| {
         entry.mutation = crate::intranet::IntranetMutation::ImportCapture {
             capture: y_edit.clone(),
+            claim: None,
         };
     });
     t.online();

@@ -6291,6 +6291,9 @@ mod tests {
         let y = manual_record(&mut store, &theirs);
         let request = check_plan(&plan()).unwrap().request;
         assert_eq!(store.document_of_request(&request).unwrap(), Some(y));
+        // A number is not given again here (F4b); the other device, which
+        // never saw X's, could have given it.
+        crate::storage::test_numbers::give_number(&store.conn, y, &number);
         let held = store.doc_row(y).unwrap().unwrap().capture.document_number;
         assert_eq!(held, number, "Y holds X's number");
         renew_identities(&store);

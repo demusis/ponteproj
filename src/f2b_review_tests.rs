@@ -195,7 +195,10 @@ fn f2b_r01_an_old_copy_never_acts_on_an_item_it_did_not_create() {
         vec![
             entry(
                 "antigo-reimporta",
-                IntranetMutation::ImportCapture { capture: again },
+                IntranetMutation::ImportCapture {
+                    capture: again,
+                    claim: None,
+                },
                 vec![
                     CreatedId::new(IdKind::Document, "", doc),
                     CreatedId::new(IdKind::Capture, "", 77),

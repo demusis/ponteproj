@@ -1651,7 +1651,7 @@ fn converged_rows(
                 Vec::new()
             })
         }
-        (IntranetMutation::ImportCapture { capture }, MutationReply::Receipt(receipt))
+        (IntranetMutation::ImportCapture { capture, .. }, MutationReply::Receipt(receipt))
             if receipt.duplicate
                 && receipt.outcome == Some(crate::model::ImportOutcome::Confirmed) =>
         {
@@ -1703,7 +1703,7 @@ pub(crate) fn joined_record(conn: &Connection, document: i64) -> Result<bool> {
 /// such for this library (review of `723fcc6`, finding 3).
 pub(crate) fn same_creation_here(conn: &Connection, mutation: &IntranetMutation) -> bool {
     match mutation {
-        IntranetMutation::ImportCapture { capture } => matches!(
+        IntranetMutation::ImportCapture { capture, .. } => matches!(
             crate::storage::creation_here(conn, capture),
             Ok(crate::storage::CreationHere::Same { .. })
         ),

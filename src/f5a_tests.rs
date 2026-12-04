@@ -461,6 +461,7 @@ fn f5a_older_client_never_joins_by_the_old_digest() {
             "SERVIDOR-A",
             crate::intranet::IntranetMutation::ImportCapture {
                 capture: legacy_capture(&same_old, false, true),
+                claim: None,
             },
         )
         .unwrap_err();
@@ -900,7 +901,10 @@ fn insert_card(store: &Store, capture: Capture, reason: &str) -> i64 {
         created_at: "2026-11-01T00:00:00.000Z".into(),
         actor: "Teste".into(),
         label: "E-mail".into(),
-        mutation: crate::intranet::IntranetMutation::ImportCapture { capture },
+        mutation: crate::intranet::IntranetMutation::ImportCapture {
+            capture,
+            claim: None,
+        },
         base: None,
         uid: uuid::Uuid::new_v4().simple().to_string(),
         created: Vec::new(),

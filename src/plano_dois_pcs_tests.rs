@@ -354,7 +354,7 @@ const OTHER_TITLE: &str = "Outro registro com o mesmo pedido";
 /// The card that holds the whole creation of B's record (its title).
 fn creation_card(store: &Store) -> Option<SyncConflict> {
     cards(store).into_iter().find(|c| {
-        matches!(&c.mutation, IntranetMutation::ImportCapture { capture } if capture.title == OTHER_TITLE)
+        matches!(&c.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.title == OTHER_TITLE)
     })
 }
 /// The active records titled `title`.
@@ -442,7 +442,7 @@ fn a_request_taken_just_before_the_replay_is_kept_in_a_card() {
     let card = creation_card(&b).unwrap();
     assert_eq!(card.reason, crate::storage::REQUEST_OF_ANOTHER_RECORD);
     assert!(
-        matches!(card.mutation, IntranetMutation::ImportCapture { capture } if capture.title == OTHER_TITLE)
+        matches!(card.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.title == OTHER_TITLE)
     );
 }
 
@@ -886,7 +886,7 @@ fn a_trashed_task_or_record_of_a_is_never_joined() {
     let held = cards(&b);
     assert!(
         held.iter().any(|c| {
-            matches!(&c.mutation, IntranetMutation::ImportCapture { capture } if capture.title == TITLE)
+            matches!(&c.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.title == TITLE)
                 && c.reason.to_lowercase().contains("lixeira")
         }),
         "{:?}",

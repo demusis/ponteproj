@@ -1020,7 +1020,7 @@ pub(crate) fn keep_apart(capture: &mut Capture) {
 pub(crate) fn joined_by(mutation: &IntranetMutation, reply: &MutationReply) -> bool {
     matches!(
         (mutation, reply),
-        (IntranetMutation::ImportCapture { capture }, MutationReply::Receipt(r))
+        (IntranetMutation::ImportCapture { capture, .. }, MutationReply::Receipt(r))
             if r.duplicate && capture.metadata.contains_key(MIME_DIGEST)
     )
 }
@@ -1253,7 +1253,9 @@ pub struct MailQuestion {
 /// The envelope of a card that asks whether it is the same e-mail.
 pub(crate) fn question_of(card: &SyncConflict) -> Option<&Capture> {
     match &card.mutation {
-        IntranetMutation::ImportCapture { capture } if card.reason.contains(SAME_MAIL_QUESTION) => {
+        IntranetMutation::ImportCapture { capture, .. }
+            if card.reason.contains(SAME_MAIL_QUESTION) =>
+        {
             Some(capture)
         }
         _ => None,
@@ -1301,6 +1303,7 @@ pub(crate) fn gather_files<'a>(
         );
         card.mutation = IntranetMutation::ImportCapture {
             capture: capture.clone(),
+            claim: None,
         };
         card.unresolved = false;
     }
@@ -1640,6 +1643,7 @@ impl Store {
             label: "E-mail importado".into(),
             mutation: IntranetMutation::ImportCapture {
                 capture: capture.clone(),
+                claim: None,
             },
             base: None,
             uid: uuid::Uuid::new_v4().simple().to_string(),
@@ -2172,6 +2176,15 @@ iVBORw0KGgo=\r\n\
                 kind: crate::trash::Kind::Document,
                 id: trashed_id,
             })
+            .unwrap();
+        // As such a library is when the update seeds it: no `EMAIL-` number
+        // was ever given there.
+        store
+            .conn
+            .execute(
+                "DELETE FROM manual_number_high WHERE series LIKE 'EMAIL-%'",
+                [],
+            )
             .unwrap();
         assert_eq!(
             crate::storage::renumber_imported_emails(&mut store).unwrap(),

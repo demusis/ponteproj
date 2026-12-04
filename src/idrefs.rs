@@ -636,7 +636,7 @@ fn numbered_manual(mutation: &IntranetMutation) -> bool {
 /// The number a numbered manual edit carries.
 fn manual_number(mutation: &IntranetMutation) -> Option<&str> {
     match mutation {
-        IntranetMutation::ImportCapture { capture }
+        IntranetMutation::ImportCapture { capture, .. }
         | IntranetMutation::ImportBundle { capture, .. }
             if capture.is_numbered_manual() =>
         {

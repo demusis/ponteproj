@@ -252,6 +252,7 @@ fn f3_1a_versions_of_one_moment_follow_their_stored_time() {
             "Casa",
             IntranetMutation::ImportCapture {
                 capture: version("V3"),
+                claim: None,
             },
             &carried,
             None,
@@ -317,6 +318,7 @@ fn f3_1a_carded_creation_explains_itself_here() {
     cards.kept_in_card(
         &IntranetMutation::ImportCapture {
             capture: capture("SEFAZ-PRO-2026/04011", "Criado aqui."),
+            claim: None,
         },
         &[CreatedId::new(IdKind::Document, "", x)],
     );

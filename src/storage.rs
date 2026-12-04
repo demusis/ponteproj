@@ -359,6 +359,10 @@ pub struct Store {
     /// frame its sender matched, checked inside that change's transaction
     /// (RF21).
     pub(crate) expected_frame: Option<crate::intranet::MatchedFrame>,
+    /// No acervo temporário de uma troca, os números já dados por série em
+    /// alguma cópia lida nela (RF3): quem não pode ficar com o número pedido
+    /// passa deles.
+    pub(crate) number_reserve: BTreeMap<String, u32>,
     /// Mutations applied locally and queued because the host was unreachable,
     /// not yet reported to the person. Saves in shared-folder mode are never
     /// counted: queueing is how that mode works. The UI drains it with
@@ -1227,6 +1231,7 @@ impl Store {
             may_be_stored_there: false,
             actor_override: String::new(),
             expected_frame: None,
+            number_reserve: BTreeMap::new(),
             offline_queued: 0,
             host_unreachable_until: None,
             host_level: None,
@@ -1386,6 +1391,7 @@ impl Store {
             may_be_stored_there: false,
             actor_override: String::new(),
             expected_frame: None,
+            number_reserve: BTreeMap::new(),
             offline_queued: 0,
             host_unreachable_until: None,
             host_level: None,
@@ -1882,7 +1888,7 @@ impl Store {
             match self.remote_mutate_to(
                 &cfg,
                 crate::intranet::IntranetMutation::ImportCapture {
-                    capture: capture.clone(),
+                    capture: capture.clone(), claim: None
                 },
                 target,
             )? {
@@ -1898,7 +1904,7 @@ impl Store {
         files: &[crate::files::PreparedFile],
         target: Option<&crate::idrefs::ManualTarget>,
     ) -> Result<ImportReceipt> {
-        self.import_capture_core(capture, files, None, target, false)
+        self.import_capture_core(capture, files, None, target, false, None)
             .map(|(receipt, _)| receipt)
     }
 
@@ -1911,6 +1917,9 @@ impl Store {
     /// the target names, bound inside this transaction (adendo §9 rule 1):
     /// a live manual record, whose own number the version takes; otherwise
     /// it is refused ([`crate::idrefs::TARGET_GONE`]).
+    ///
+    /// `claim` is the number asked for a creation without one (F4b); it is
+    /// no part of the record.
     pub(crate) fn import_capture_core(
         &mut self,
         capture: &Capture,
@@ -1918,6 +1927,7 @@ impl Store {
         extras: Option<&ImportExtras<'_>>,
         target: Option<&crate::idrefs::ManualTarget>,
         replayed_creation: bool,
+        claim: Option<&str>,
     ) -> Result<(ImportReceipt, usize)> {
         capture.validate()?;
         let queued_capture = capture;
@@ -1962,7 +1972,13 @@ impl Store {
             );
             assigned = with_manual_number(
                 capture,
-                &next_manual_number(&tx, crate::model::manual_prefix_for(capture))?,
+                &next_manual_number_in(
+                    &tx,
+                    crate::model::manual_prefix_for(capture),
+                    None,
+                    claim,
+                    &self.number_reserve,
+                )?,
             );
             &assigned
         } else if let Some((_, number)) = &bound {
@@ -2140,7 +2156,10 @@ impl Store {
                 };
                 let stored = moment_after(current.as_deref());
                 tx.execute("INSERT INTO captures(document_id,content_hash,payload,created_at) VALUES(?1,?2,?3,?4)", params![document_id, content_hash, payload, stored])?;
-                tx.last_insert_rowid()
+                let id = tx.last_insert_rowid();
+                // The mark rises with every number given (F4b).
+                raise_manual_number(&tx, &capture.document_number)?;
+                id
             }
         };
         // The current version follows the document's own time, not the order
@@ -3623,20 +3642,77 @@ fn finish_import_extras(
     Ok(added.len())
 }
 
-fn next_manual_number(tx: &Connection, kind_prefix: &str) -> Result<String> {
-    next_manual_number_in(tx, kind_prefix, None)
+/// A série (`MANUAL-2026`) e a sequência de um número manual válido.
+pub(crate) fn number_series(number: &str) -> Option<(String, u32)> {
+    let number = number.trim().to_uppercase();
+    if !crate::model::valid_manual_number(&number) {
+        return None;
+    }
+    let (series, sequence) = number.split_once('/')?;
+    Some((series.to_owned(), sequence.parse().ok()?))
 }
 
-/// Same, in a given year (the current one when `None`).
-fn next_manual_number_in(tx: &Connection, kind_prefix: &str, year: Option<&str>) -> Result<String> {
+/// A marca d'água de cada série: o maior número já dado (F4b).
+pub(crate) fn manual_high(conn: &Connection) -> Result<BTreeMap<String, u32>> {
+    if !has_manual_high(conn)? {
+        return Ok(BTreeMap::new());
+    }
+    let mut statement = conn.prepare("SELECT series,high FROM manual_number_high")?;
+    let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Um acervo que ficou no esquema 21 não tem a tabela: numera como antes.
+fn has_manual_high(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('manual_number_high'))",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Sobe as marcas; nenhuma desce.
+pub(crate) fn raise_manual_high(conn: &Connection, marks: &BTreeMap<String, u32>) -> Result<()> {
+    if marks.is_empty() || !has_manual_high(conn)? {
+        return Ok(());
+    }
+    for (series, high) in marks {
+        conn.execute(
+            "INSERT INTO manual_number_high(series,high) VALUES(?1,?2)
+             ON CONFLICT(series) DO UPDATE SET high=max(high,excluded.high)",
+            params![series, high],
+        )?;
+    }
+    Ok(())
+}
+
+fn raise_manual_number(conn: &Connection, number: &str) -> Result<()> {
+    match number_series(number) {
+        Some(mark) => raise_manual_high(conn, &BTreeMap::from([mark])),
+        None => Ok(()),
+    }
+}
+
+/// O próximo número, num ano dado (o corrente em `None`). O pedido
+/// (`claim`) fica se for da mesma série e ano e estiver acima da marca e de
+/// todo número existente: ali nada foi dado nem apagado. Senão, um acima de
+/// tudo, inclusive do que `reserve` diz que outra cópia já deu.
+fn next_manual_number_in(
+    tx: &Connection,
+    kind_prefix: &str,
+    year: Option<&str>,
+    claim: Option<&str>,
+    reserve: &BTreeMap<String, u32>,
+) -> Result<String> {
     let year = year
         .map(str::to_owned)
         .unwrap_or_else(|| chrono::Local::now().format("%Y").to_string());
-    let prefix = format!("{kind_prefix}{year}/");
+    let series = format!("{kind_prefix}{year}");
+    let prefix = format!("{series}/");
     let mut statement = tx
         .prepare("SELECT c.payload FROM documents d JOIN captures c ON c.id=d.latest_capture_id")?;
     let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-    let mut highest = 0_u32;
+    let mut highest = manual_high(tx)?.get(&series).copied().unwrap_or(0);
     for row in rows {
         let capture: Capture = decode(&row?)?;
         if let Some(rest) = capture
@@ -3650,6 +3726,13 @@ fn next_manual_number_in(tx: &Connection, kind_prefix: &str, year: Option<&str>)
             }
         }
     }
+    if let Some((_, asked)) = claim
+        .and_then(number_series)
+        .filter(|(of, asked)| *of == series && *asked > highest)
+    {
+        return Ok(format!("{prefix}{asked:04}"));
+    }
+    highest = highest.max(reserve.get(&series).copied().unwrap_or(0));
     Ok(format!("{prefix}{:04}", highest + 1))
 }
 #[cfg(any(feature = "desktop", test))]
@@ -3718,7 +3801,14 @@ pub(crate) fn renumber_imported_emails(store: &mut Store) -> Result<usize> {
             .get(MANUAL_PREFIX.len()..MANUAL_PREFIX.len() + 4)
             .filter(|y| y.bytes().all(|b| b.is_ascii_digit()))
             .map(str::to_owned);
-        let number = next_manual_number_in(&tx, crate::model::EMAIL_PREFIX, year.as_deref())?;
+        let number = next_manual_number_in(
+            &tx,
+            crate::model::EMAIL_PREFIX,
+            year.as_deref(),
+            None,
+            &Default::default(),
+        )?;
+        raise_manual_number(&tx, &number)?;
         let versions: Vec<(i64, Vec<u8>)> = {
             let mut statement =
                 tx.prepare("SELECT id,payload FROM captures WHERE document_id=?1")?;
@@ -3889,7 +3979,7 @@ pub(crate) fn doc_by_number(conn: &Connection, number: &str) -> Result<Option<i6
 
 /// The number of document `id` as its current version tells it, when it is
 /// a manual record.
-fn manual_number_of(conn: &Connection, id: i64) -> Result<Option<String>> {
+pub(crate) fn manual_number_of(conn: &Connection, id: i64) -> Result<Option<String>> {
     let blob: Option<Vec<u8>> = conn
         .query_row(
             "SELECT c.payload FROM documents d JOIN captures c ON c.id=d.latest_capture_id WHERE d.id=?1",

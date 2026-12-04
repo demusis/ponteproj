@@ -105,7 +105,7 @@ fn whatsapp_file_import_creates_with_identity_and_proofs_and_edits_land_on_it() 
     let outbox = a.list_offline_outbox().unwrap();
     let entry = outbox
         .iter()
-        .find(|e| matches!(&e.mutation, IntranetMutation::ImportCapture { capture } if capture.title == title))
+        .find(|e| matches!(&e.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.title == title))
         .expect("the creation is queued");
     let refs = entry.refs.as_ref().expect("an F3 producer writes refs");
     assert!(refs.mutation.is_empty() && refs.base.is_empty());
@@ -147,7 +147,7 @@ fn whatsapp_file_import_creates_with_identity_and_proofs_and_edits_land_on_it() 
         .list_offline_outbox()
         .unwrap()
         .into_iter()
-        .find(|e| matches!(&e.mutation, IntranetMutation::ImportCapture { capture } if capture.text == fields.text))
+        .find(|e| matches!(&e.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.text == fields.text))
         .expect("the edit is queued");
     let target = edit
         .refs

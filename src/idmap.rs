@@ -309,7 +309,7 @@ pub fn created_ids(
     let mut out = Vec::new();
     match (mutation, reply) {
         (
-            IntranetMutation::ImportCapture { capture }
+            IntranetMutation::ImportCapture { capture, .. }
             | IntranetMutation::ImportBundle { capture, .. },
             MutationReply::Receipt(receipt),
         ) => {

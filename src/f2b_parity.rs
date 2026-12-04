@@ -70,6 +70,7 @@ fn nine_content(path: &Path) -> (Value, usize, String) {
     // what the rise was made from.
     copy.payload.snapshot.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
     copy.payload.snapshot.subida = None;
+    copy.payload.snapshot.manual_high.clear();
     for e in copy.payload.journal.iter_mut() {
         e.idents.clear();
         e.refs = None;

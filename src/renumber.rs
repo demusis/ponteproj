@@ -12,7 +12,7 @@
 //! is found on both sides of an adoption without any new data in the shared
 //! copy. A record with no request on either side has no identity and gives no
 //! notice (the title is never used to guess).
-use crate::intranet::{CabinetSnapshot, IntranetMutation};
+use crate::intranet::{CabinetSnapshot, IntranetMutation, MutationReply};
 use crate::model::{Capture, MANUAL_ORIGIN};
 use crate::protection::{seal, unseal};
 use crate::storage::Store;
@@ -232,7 +232,7 @@ pub(crate) struct EditSource<'a> {
 /// native import queues for the same thing).
 fn manual_edit(mutation: &IntranetMutation) -> Option<&Capture> {
     match mutation {
-        IntranetMutation::ImportCapture { capture }
+        IntranetMutation::ImportCapture { capture, .. }
         | IntranetMutation::ImportBundle { capture, .. }
             if capture.is_numbered_manual() =>
         {
@@ -255,9 +255,9 @@ fn readdress(mutation: IntranetMutation, number: &str) -> IntranetMutation {
         }
     };
     match mutation {
-        IntranetMutation::ImportCapture { mut capture } => {
+        IntranetMutation::ImportCapture { mut capture, claim } => {
             set(&mut capture);
-            IntranetMutation::ImportCapture { capture }
+            IntranetMutation::ImportCapture { capture, claim }
         }
         IntranetMutation::ImportBundle { mut capture, files } => {
             set(&mut capture);
@@ -583,7 +583,7 @@ pub(crate) fn pending_creations<'a>(
 ) -> BTreeSet<i64> {
     let mut out = BTreeSet::new();
     for (mutation, created) in entries {
-        if let IntranetMutation::ImportCapture { capture } = mutation {
+        if let IntranetMutation::ImportCapture { capture, .. } = mutation {
             if capture.is_pending_manual() {
                 out.extend(
                     created
@@ -604,11 +604,157 @@ pub(crate) fn creation_document(
     created: &[crate::idmap::CreatedId],
 ) -> Option<i64> {
     match mutation {
-        IntranetMutation::ImportCapture { capture } if capture.is_pending_manual() => {
+        IntranetMutation::ImportCapture { capture, .. } if capture.is_pending_manual() => {
             receipt_document(created)
         }
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// The number asked and the marks of the numbers (F4b, RF3)
+
+/// Põe em `mutation`, se ela cria um registro sem número, o número pedido.
+pub(crate) fn set_claim(mutation: &mut IntranetMutation, number: Option<String>) {
+    if let IntranetMutation::ImportCapture { capture, claim } = mutation {
+        if capture.is_pending_manual() {
+            *claim = number;
+        }
+    }
+}
+
+/// A criação como segue na fila ou no diário: com o número que o registro
+/// dela tem na biblioteca em `conn`, o que a pessoa vê.
+pub(crate) fn claimed(
+    conn: &Connection,
+    mut mutation: IntranetMutation,
+    reply: &MutationReply,
+) -> Result<IntranetMutation> {
+    if let MutationReply::Receipt(receipt) = reply {
+        set_claim(
+            &mut mutation,
+            crate::storage::manual_number_of(conn, receipt.document_id)?,
+        );
+    }
+    Ok(mutation)
+}
+
+/// O número que a cópia mostra para a criação do diário dela; sem o registro
+/// lá, o que ela pediu.
+pub(crate) fn shown_number(
+    mutation: &IntranetMutation,
+    created: &[crate::idmap::CreatedId],
+    copy: &CabinetSnapshot,
+) -> Option<String> {
+    let IntranetMutation::ImportCapture { capture, claim } = mutation else {
+        return None;
+    };
+    if !capture.is_pending_manual() {
+        return None;
+    }
+    receipt_document(created)
+        .and_then(|id| copy.documents.iter().find(|d| d.id == id))
+        .and_then(|d| d.latest_capture_id)
+        .and_then(|id| copy.captures.iter().find(|c| c.id == id))
+        .map(|c| c.capture.document_number.clone())
+        .filter(|number| crate::storage::number_series(number).is_some())
+        .or_else(|| claim.clone())
+}
+
+/// As marcas por série.
+pub(crate) type Marks = BTreeMap<String, u32>;
+
+fn raise(marks: &mut Marks, series: String, high: u32) {
+    let mark = marks.entry(series).or_default();
+    *mark = (*mark).max(high);
+}
+
+pub(crate) fn merge_marks(into: &mut Marks, from: &Marks) {
+    for (series, high) in from {
+        raise(into, series.clone(), *high);
+    }
+}
+
+/// Os números que uma cópia mostra como já dados: a marca dela, os dos
+/// registros e os das marcas de exclusão. `own` são as criações dela que
+/// ainda vão ser reaplicadas (documento e número mostrado): o número que só
+/// elas explicam não impede que elas fiquem com ele.
+pub(crate) fn snapshot_marks(copy: &CabinetSnapshot, own: &[(Option<i64>, String)]) -> Marks {
+    let skip: BTreeSet<i64> = own.iter().filter_map(|(doc, _)| *doc).collect();
+    let mut explained: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut top = Marks::new();
+    for (series, high) in own
+        .iter()
+        .filter_map(|(_, n)| crate::storage::number_series(n))
+    {
+        explained.insert((series.clone(), high));
+        raise(&mut top, series, high);
+    }
+    let mut marks = Marks::new();
+    for row in &copy.captures {
+        if skip.contains(&row.document_id) {
+            continue;
+        }
+        if let Some((series, high)) = crate::storage::number_series(&row.capture.document_number) {
+            raise(&mut marks, series, high);
+        }
+    }
+    for (series, high) in &copy.manual_high {
+        if top.get(series).is_none_or(|own| high > own) {
+            raise(&mut marks, series.clone(), *high);
+        }
+    }
+    for mark in copy.purged.iter().filter_map(|m| m.number.as_deref()) {
+        if let Some(number) = crate::storage::number_series(mark) {
+            if !explained.contains(&number) {
+                raise(&mut marks, number.0, number.1);
+            }
+        }
+    }
+    marks
+}
+
+/// RF3: as marcas de uma passagem pela pasta, de toda cópia lida nela, antes
+/// da primeira atribuição. `floor`: abaixo ou nela um número pedido não fica
+/// (as criações de outras cópias que vão ser reaplicadas não contam o próprio
+/// número). `all`: tudo o que alguma cópia deu; quem não fica com o pedido
+/// passa disto, e é o que se publica no mínimo.
+pub(crate) struct PassMarks {
+    pub floor: Marks,
+    pub all: Marks,
+}
+
+pub(crate) fn pass_marks(
+    copies: &[crate::sharedfolder::Copy],
+    foreign: &[(crate::sharedfolder::JournalEntry, usize)],
+    donors: &[crate::sharedfolder::Copy],
+    left_out: &Marks,
+) -> PassMarks {
+    let pending: BTreeSet<&str> = foreign.iter().map(|(e, _)| e.uid.as_str()).collect();
+    let mut floor = left_out.clone();
+    let mut all = left_out.clone();
+    for (index, copy) in copies.iter().enumerate() {
+        let snapshot = &copy.payload.snapshot;
+        // The base (the first) has nothing to be replayed.
+        let own: Vec<(Option<i64>, String)> = copy
+            .payload
+            .journal
+            .iter()
+            .filter(|e| index > 0 && pending.contains(e.uid.as_str()))
+            .filter_map(|e| {
+                let number = shown_number(&e.mutation, &e.created, snapshot)?;
+                Some((receipt_document(&e.created), number))
+            })
+            .collect();
+        merge_marks(&mut floor, &snapshot_marks(snapshot, &own));
+        merge_marks(&mut all, &snapshot_marks(snapshot, &[]));
+    }
+    for donor in donors {
+        let marks = snapshot_marks(&donor.payload.snapshot, &[]);
+        merge_marks(&mut floor, &marks);
+        merge_marks(&mut all, &marks);
+    }
+    PassMarks { floor, all }
 }
 
 /// The document an edit's receipt named (the record the edit landed on).
@@ -1840,6 +1986,10 @@ Message-ID: <mesmo@exemplo.org>
             id: y,
         })
         .unwrap();
+        // A number purged before the marks existed may be given once.
+        p.b.conn
+            .execute("DELETE FROM manual_number_high", [])
+            .unwrap();
         let (_, z_number) = create(&mut p.b, "Registro Z", "Texto de Z");
         assert_eq!(z_number, y_number, "Z takes the freed number");
         sync(&mut p.b);
@@ -2348,7 +2498,7 @@ Message-ID: <mesmo@exemplo.org>
         })
         .unwrap();
         let (_, again) = create(&mut p.a, "Registro novo", "Texto do novo");
-        assert_eq!(again, number, "the scenario needs the number reused");
+        assert_ne!(again, number, "a number given is never given again");
         sync(&mut p.a);
         sync(&mut p.b);
         let conflict = p.b.list_sync_conflicts().unwrap().remove(0);
@@ -2360,7 +2510,7 @@ Message-ID: <mesmo@exemplo.org>
                 .to_string();
         assert!(error.contains("não"), "{error}");
         assert_eq!(
-            text_of(&p.b, &number),
+            text_of(&p.b, &again),
             "Texto do novo",
             "the new record is untouched"
         );
@@ -2511,7 +2661,10 @@ Message-ID: <mesmo@exemplo.org>
         capture.request_id = uuid::Uuid::new_v4().to_string();
         let creations = std::collections::BTreeMap::new();
         let decided = retarget_manual_edit(
-            IntranetMutation::ImportCapture { capture },
+            IntranetMutation::ImportCapture {
+                capture,
+                claim: None,
+            },
             &EditSource {
                 records: &mine,
                 written: Written::Here,
@@ -2523,7 +2676,7 @@ Message-ID: <mesmo@exemplo.org>
             Some(&theirs),
         )
         .unwrap();
-        let IntranetMutation::ImportCapture { capture } = decided else {
+        let IntranetMutation::ImportCapture { capture, .. } = decided else {
             panic!()
         };
         assert_eq!(capture.document_number, number, "by number, as before");
@@ -2564,7 +2717,10 @@ Message-ID: <mesmo@exemplo.org>
         );
         let creations = std::collections::BTreeMap::new();
         let moved = retarget_manual_edit(
-            IntranetMutation::ImportCapture { capture },
+            IntranetMutation::ImportCapture {
+                capture,
+                claim: None,
+            },
             &EditSource {
                 records: &mine,
                 written: Written::Here,
@@ -2576,7 +2732,7 @@ Message-ID: <mesmo@exemplo.org>
             Some(&theirs),
         )
         .unwrap();
-        let IntranetMutation::ImportCapture { capture } = moved else {
+        let IntranetMutation::ImportCapture { capture, .. } = moved else {
             panic!()
         };
         assert_eq!(capture.document_number, y_number_there);
@@ -2644,11 +2800,16 @@ Message-ID: <mesmo@exemplo.org>
         t.host.purge_trash_item(target).unwrap();
         let (_, reused) = create(&mut t.host, "Registro novo do principal", "Texto do novo");
         assert_ne!(reused, y_number, "a number given is never given again");
-        // Before the client pulls, its form saves an edit of Y.
-        let _ = t.client.update_manual_document(
-            y,
-            &fields("Registro do cliente", "Texto do cliente, editado"),
-        );
+        // Before the client pulls, its form saves an edit of Y, out of reach.
+        t.offline();
+        t.client
+            .update_manual_document(
+                y,
+                &fields("Registro do cliente", "Texto do cliente, editado"),
+            )
+            .unwrap();
+        t.online();
+        t.client.sync_from_host(false).unwrap();
         assert_eq!(text_of(&t.host, &reused), "Texto do novo");
         assert_eq!(
             card_texts(&t.client)
@@ -3482,7 +3643,7 @@ Message-ID: <mesmo@exemplo.org>
         // there.
         rewrite_outbox(&p.b, |e| {
             use crate::intranet::IntranetMutation;
-            if matches!(&e.mutation, IntranetMutation::ImportCapture { capture } if capture.title == "Segundo")
+            if matches!(&e.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.title == "Segundo")
             {
                 e.mutation = IntranetMutation::SaveNote {
                     document_id: 999_999,

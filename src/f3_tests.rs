@@ -628,7 +628,7 @@ fn f3_0_refs_round_trip() {
     let outbox = a.list_offline_outbox().unwrap();
     let import = outbox
         .iter()
-        .find(|e| matches!(&e.mutation, IntranetMutation::ImportCapture { capture } if capture.document_number == "SEFAZ-PRO-2026/00777"))
+        .find(|e| matches!(&e.mutation, IntranetMutation::ImportCapture { capture, .. } if capture.document_number == "SEFAZ-PRO-2026/00777"))
         .unwrap();
     assert_eq!(json(import)["refs"]["mutation"], serde_json::json!([]));
     let attach = outbox
@@ -819,7 +819,10 @@ fn f3_0a1_refs_check_per_site() {
     let mut manual = crate::model::sample_capture();
     manual.source_url = format!("{}MANUAL-2026/0001", crate::model::MANUAL_ORIGIN);
     manual.document_number = "MANUAL-2026/0001".into();
-    let edit = IntranetMutation::ImportCapture { capture: manual };
+    let edit = IntranetMutation::ImportCapture {
+        capture: manual,
+        claim: None,
+    };
     // Without it the edit could only go by its number: damaged (F3.1b1
     // ends the F3.0a2 allowance).
     assert!(Refs::check(&edit, None, &Refs::default()).is_err());
@@ -830,6 +833,7 @@ fn f3_0a1_refs_check_per_site() {
     assert!(Refs::check(&edit, None, &targeted).is_ok());
     let plain = IntranetMutation::ImportCapture {
         capture: crate::model::sample_capture(),
+        claim: None,
     };
     assert!(Refs::check(&plain, None, &targeted).is_err());
     assert!(Refs::check(&plain, None, &Refs::default()).is_ok());
