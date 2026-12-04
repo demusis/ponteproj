@@ -2626,16 +2626,11 @@ Message-ID: <mesmo@exemplo.org>
         assert_eq!(f.b.previous_numbers(doc.unwrap()), vec![y_number]);
     }
 
-    /// KNOWN LIMIT, NOT FIXED in this release (review of item 2, round 2,
-    /// blocker 1, "online"): a record was PERMANENTLY purged on the main
-    /// computer and its number reused by a new record while an edit of the
-    /// purged one is still in flight. The edit carries only the number (a
-    /// format change would be needed to carry the record's identity), so the
-    /// main computer cannot tell the two records apart and appends the text
-    /// to the new one. Same family: the purge-and-reuse variants of blockers
-    /// 1 ("drenagem offline") and 2 ("fila própria", "diário estrangeiro").
+    /// F4b (review of item 2, round 2, blocker 1, "online"): a record was
+    /// PERMANENTLY purged on the main computer while an edit of it is still
+    /// in flight. Its number is never given again (the high-water mark), and
+    /// the edit, proved by identity, ends as a card.
     #[test]
-    #[ignore = "limite conhecido: número de registro apagado de vez e reutilizado com uma edição ainda em trânsito (revisão do item 2, rodada 2, bloqueios 1 e 2)"]
     fn an_edit_in_flight_never_lands_on_a_record_that_reused_a_purged_number() {
         let mut t = Team::new();
         // Y is created through the client and the main computer numbers it.
@@ -2648,13 +2643,20 @@ Message-ID: <mesmo@exemplo.org>
         t.host.trash_item(target.clone()).unwrap();
         t.host.purge_trash_item(target).unwrap();
         let (_, reused) = create(&mut t.host, "Registro novo do principal", "Texto do novo");
-        assert_eq!(reused, y_number, "the scenario needs the number reused");
+        assert_ne!(reused, y_number, "a number given is never given again");
         // Before the client pulls, its form saves an edit of Y.
         let _ = t.client.update_manual_document(
             y,
             &fields("Registro do cliente", "Texto do cliente, editado"),
         );
-        assert_eq!(text_of(&t.host, &y_number), "Texto do novo");
+        assert_eq!(text_of(&t.host, &reused), "Texto do novo");
+        assert_eq!(
+            card_texts(&t.client)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>(),
+            vec!["Texto do cliente, editado".to_owned()]
+        );
     }
 
     // ---- Round 3 -----------------------------------------------------------

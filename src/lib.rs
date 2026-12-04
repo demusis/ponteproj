@@ -219,6 +219,10 @@ mod f3b_review_tests;
 /// only).
 #[cfg(test)]
 mod f3b_tests;
+/// F4b: o número pedido por quem criou e a marca d'água dos números manuais
+/// (tests only).
+#[cfg(test)]
+mod f4b_tests;
 /// The queue of changes made here: a change applied to this library and
 /// its queue entry survive a crash together (tests only).
 #[cfg(test)]

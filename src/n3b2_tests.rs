@@ -1381,3 +1381,40 @@ fn n3b2r_a_newer_hint_in_one_mirror_holds_it_and_the_exchange_goes_on() {
     let error = try_sync(&mut w.a).unwrap_err().to_string();
     assert!(error.contains("Ponte mais novo"), "{error}");
 }
+
+/// F4b: o pedido de número de uma cópia doadora é ignorado.
+#[test]
+fn f4b_donor_claim_is_ignored() {
+    let mut w = nine_two_world(1);
+    let f = w.folder(0).to_path_buf();
+    let read_by_b = std::fs::read(o2(&f)).unwrap();
+    assert!(sync(&mut w.a).promoted);
+    let mut capture = crate::manual::ManualFields {
+        kind: "ligacao".into(),
+        title: "Registro do aparelho antigo".into(),
+        origin: "Setor A".into(),
+        document_date: String::new(),
+        text: "Texto".into(),
+    }
+    .capture(crate::model::MANUAL_PENDING, "Servidor B");
+    capture.request_id = uuid::Uuid::new_v4().to_string();
+    let claim = format!("MANUAL-{}/0050", chrono::Local::now().format("%Y"));
+    let mut entry = old_entries("pedido", first_document(&g3(&f))).remove(0);
+    entry.label = "Registro manual novo".into();
+    entry.mutation = serde_json::from_value(serde_json::json!({
+        "ImportCapture": { "capture": capture, "claim": claim }
+    }))
+    .unwrap();
+    entry.created = Vec::new();
+    old_level_2_write(&o2(&f), &read_by_b, vec![entry]);
+    sync(&mut w.a);
+    let numbers: Vec<String> =
+        w.a.list_documents("")
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.title == "Registro do aparelho antigo")
+            .map(|d| d.document_number)
+            .collect();
+    assert_eq!(numbers.len(), 1, "{:?}", w.a.list_sync_conflicts());
+    assert!(numbers[0].ends_with("/0001"), "{numbers:?}");
+}
