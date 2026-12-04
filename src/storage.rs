@@ -1957,7 +1957,14 @@ impl Store {
         let pending_manual = capture.is_pending_manual();
         let bound = match target.filter(|_| capture.is_manual() && !pending_manual) {
             Some(target) => {
-                let row = target.bind(&tx)?.context(crate::idrefs::TARGET_GONE)?;
+                let Some(row) = target.bind(&tx)? else {
+                    // Apagado de vez, quando a marca o diz (F4c).
+                    let key = match &target.target.proof {
+                        crate::idrefs::Proof::Ident(ident) => Some(ident.as_str()),
+                        _ => None,
+                    };
+                    anyhow::bail!(crate::purge_marks::refusal(&tx, key, replayed_creation)?);
+                };
                 crate::trash::require_active_document(&tx, row)?;
                 let number = manual_number_of(&tx, row)?.context(crate::idrefs::TARGET_GONE)?;
                 Some((row, number))
@@ -2274,8 +2281,8 @@ impl Store {
     }
 
     /// Os números apagados de vez que a busca encontra (F4c).
-    pub fn purged_numbers(&self, _query: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
+    pub fn purged_numbers(&self, query: &str) -> Result<Vec<String>> {
+        crate::purge_marks::numbers(&self.conn, query)
     }
 
     /// Active documents matching `query` (empty: all), memoized per query
@@ -2855,6 +2862,7 @@ impl Store {
             [id],
             |r| r.get(0),
         )?;
+        crate::purge_marks::record(&tx, &actor, "document", id)?;
         ensure!(
             tx.execute("DELETE FROM documents WHERE id=?1", [id])? == 1,
             "Documento não encontrado."
@@ -3727,7 +3735,7 @@ pub(crate) fn raise_manual_high(conn: &Connection, marks: &BTreeMap<String, u32>
     Ok(())
 }
 
-fn raise_manual_number(conn: &Connection, number: &str) -> Result<()> {
+pub(crate) fn raise_manual_number(conn: &Connection, number: &str) -> Result<()> {
     match number_series(number) {
         Some(mark) => raise_manual_high(conn, &BTreeMap::from([mark])),
         None => Ok(()),

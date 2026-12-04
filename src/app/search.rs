@@ -112,6 +112,8 @@ struct Results {
     attendances: Group<AttendanceRow>,
     resources: Group<ResourceRow>,
     resource_uses: Group<ResourceUseRow>,
+    /// Numbers of records deleted for good (nothing to open).
+    purged: Group<String>,
     /// Every category, to draw the chips of the rows.
     categories: Vec<crate::categories::Category>,
     /// Why the library could not be read, if it could not.
@@ -600,6 +602,10 @@ impl GlobalSearch {
             ..Results::default()
         };
         let mut errors = Vec::new();
+        match store.purged_numbers(&text) {
+            Ok(lines) => results.purged = Group::limited(lines),
+            Err(error) => errors.push(error.to_string()),
+        }
         match store.list_documents(&text) {
             Ok(documents) => {
                 results.documents = Group::limited(
@@ -800,6 +806,13 @@ fn result_row(
         response.scroll_to_me(None);
     }
     response.clicked()
+}
+
+fn purged_lines(ui: &mut egui::Ui, lines: &Group<String>) {
+    for line in &lines.rows {
+        widgets::small_muted(ui, line);
+    }
+    more_line(ui, lines.more);
 }
 
 fn more_line(ui: &mut egui::Ui, more: usize) {
@@ -1106,7 +1119,9 @@ fn draw_results(
         ui.add_space(S2);
     }
     if results.total() == 0 {
-        if results.error.is_none() {
+        if !results.purged.rows.is_empty() {
+            purged_lines(ui, &results.purged);
+        } else if results.error.is_none() {
             widgets::muted(ui, format!("Nada encontrado para \"{query}\"."));
             widgets::small_muted(ui, "Tente outra palavra ou só parte do número.");
         }
@@ -1480,6 +1495,10 @@ fn draw_results(
                     index += 1;
                 }
                 more_line(ui, results.resource_uses.more);
+            }
+            if !results.purged.rows.is_empty() {
+                heading(ui, "Apagados de vez");
+                purged_lines(ui, &results.purged);
             }
             if results.capture.is_some() || !results.commands.is_empty() {
                 heading(ui, "Ações");

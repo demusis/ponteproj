@@ -30,6 +30,9 @@
 //!   (a task with a uid is found by its uid or by the replay's `triage`
 //!   slot, never by this key: one document may have two triage tasks).
 //!
+//! A mark of permanent deletion in the result (F4c) explains the very item
+//! up to the version that was deleted, however long ago it left the journal.
+//!
 //! A false alarm only keeps one more copy aside; a false match would lose an
 //! item, so a match needs one of the proofs above.
 
@@ -67,6 +70,8 @@ pub(crate) struct Item {
     ident: Option<String>,
     parent_ident: Option<String>,
     here: bool,
+    /// The version of the item in the holder (0: none recorded).
+    version: i64,
     label: String,
     /// The keys and label still to be read (a library reads them only for
     /// the items the cheap keys did not find).
@@ -85,6 +90,7 @@ impl Item {
             ident: None,
             parent_ident: None,
             here: false,
+            version: 0,
             label: String::new(),
             complete: true,
         }
@@ -112,6 +118,22 @@ fn with_idents(items: &mut [Item], here: bool, ident_of: impl Fn(&str, i64) -> O
             Some(Parent::Batch(batch)) => ident_of("saiop_batch", *batch),
             _ => None,
         };
+    }
+}
+
+/// Gives `items` their versions, from the version rows of their holder
+/// (by kind and key: the row, or the key of the uid).
+fn with_versions(items: &mut [Item], versions: &HashMap<(String, i64), i64>) {
+    for item in items {
+        let key = if item.uid.is_empty() || item.id > 0 {
+            item.id
+        } else {
+            crate::work_templates::version_key(&item.uid)
+        };
+        item.version = versions
+            .get(&(item.kind.to_owned(), key))
+            .copied()
+            .unwrap_or(0);
     }
 }
 
@@ -321,6 +343,12 @@ impl Holder for SnapshotHolder<'_> {
         with_idents(&mut out, false, |k, row| {
             idents.get(&(k, row)).map(|i| i.to_string())
         });
+        let versions = s
+            .item_versions
+            .iter()
+            .map(|(kind, id, meta)| ((kind.clone(), *id), meta.version))
+            .collect();
+        with_versions(&mut out, &versions);
         Ok(out)
     }
 
@@ -497,6 +525,12 @@ impl Holder for LibraryHolder<'_> {
         with_idents(&mut out, self.mapped, |k, row| {
             idents.get(&(k.to_owned(), row)).cloned()
         });
+        let versions = self
+            .conn
+            .prepare("SELECT kind,item_id,version FROM item_versions")?
+            .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        with_versions(&mut out, &versions);
         Ok(out)
     }
 
@@ -663,6 +697,9 @@ pub(crate) struct Removed {
     /// the holder they are checked against (this library's own queue, or
     /// one copy's journal): never a legacy number, whatever the kind.
     carded: BTreeSet<(&'static str, i64)>,
+    /// The marks of permanent deletion of the result (F4c): by kind and
+    /// identity (or uid), the version that was deleted.
+    purged: BTreeMap<(String, String), i64>,
 }
 
 impl Removed {
@@ -748,7 +785,28 @@ impl Removed {
     }
 
     /// As marcas de exclusão definitiva do resultado (F4c).
-    pub(crate) fn purged(&mut self, _marks: &[crate::intranet::PurgeMark]) {}
+    pub(crate) fn purged(&mut self, marks: &[crate::intranet::PurgeMark]) {
+        self.purged.extend(
+            marks
+                .iter()
+                .map(|m| ((m.kind.clone(), m.key.clone()), m.purged_version)),
+        );
+    }
+
+    /// A mark explains the absence of the very item only up to the version
+    /// deleted: one changed elsewhere after it is not explained (RF4).
+    fn marked(&self, item: &Item) -> bool {
+        let key = match item.kind {
+            "document" | "task" | "saiop" => item.ident.as_deref(),
+            "project" | "category" | "resource_use" => Some(item.uid.as_str()),
+            _ => None,
+        };
+        key.is_some_and(|key| {
+            self.purged
+                .get(&(item.kind.to_owned(), key.to_owned()))
+                .is_some_and(|deleted| item.version <= *deleted)
+        })
+    }
 
     /// The same removals without those recorded by number: for a holder
     /// whose numbers may name other items.
@@ -759,6 +817,7 @@ impl Removed {
             idents: self.idents.clone(),
             uids: self.uids.clone(),
             carded: BTreeSet::new(),
+            purged: self.purged.clone(),
         }
     }
 
@@ -775,7 +834,8 @@ impl Removed {
                 self.ids.contains(&(kind, id))
             }
         };
-        (item.id > 0 && removed(item.kind, item.id, &item.ident))
+        self.marked(item)
+            || (item.id > 0 && removed(item.kind, item.id, &item.ident))
             || (!item.uid.is_empty() && self.uids.contains(&item.uid))
             || match &item.parent {
                 Some(Parent::Document(doc)) => removed("document", *doc, &item.parent_ident),

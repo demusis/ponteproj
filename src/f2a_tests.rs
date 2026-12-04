@@ -1409,7 +1409,12 @@ fn f2a_behaviour_unchanged() {
         assert!(!found.contains(key), "o arquivo leva {key}");
     }
     // The exported content does not depend on the F2a tables.
-    let with = serde_json::to_vec(&p.a.export_snapshot().unwrap()).unwrap();
+    // The marks of permanent deletion (F4c) are keyed by identity and never
+    // go in a file of format 8: they are not what is compared here.
+    let mut with = p.a.export_snapshot().unwrap();
+    assert!(!with.purged.is_empty() && copy.payload.snapshot.purged.is_empty());
+    with.purged.clear();
+    let with = serde_json::to_vec(&with).unwrap();
     p.a.conn
         .execute_batch(
             "SAVEPOINT sem_f2a;

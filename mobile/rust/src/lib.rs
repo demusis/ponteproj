@@ -7903,13 +7903,16 @@ dia 2026-12-26 Recesso do celular
         let card = st["card_id"]
             .as_i64()
             .unwrap_or_else(|| panic!("bound to its card: {st}"));
-        assert_eq!(st["message"], json!(GONE_ELSEWHERE), "{st}");
+        // Apagado de vez: a marca completa a frase (F4c).
+        let said = st["message"].as_str().unwrap().to_owned();
+        let proven = GONE_ELSEWHERE.trim_end_matches('.');
+        assert!(said.starts_with(proven) && said.contains("(apagado de vez em "), "{st}");
         assert_eq!(status(&phone, OP_D)["outcome"], json!("accepted"));
         assert_eq!(refused_operations(&phone), [OP_C]);
         // A stale screen tries R again: refused at once, with the same words.
         let photo = work_file(&dir.0, "foto3.bin", b"%PDF-1.4 outra foto de R");
         refused_card(&attach_file_with(&mut phone, r, &photo, "foto-r2.pdf", "", &pending(OP_E, &to_r)));
-        assert_eq!(status(&phone, OP_E)["message"], json!(GONE_ELSEWHERE));
+        assert_eq!(status(&phone, OP_E)["message"], json!(said));
 
         let input = with_operation(
             json!({"kind": "papel", "title": "Foto de R recuperada", "origin": "", "date": "", "text": ""}),

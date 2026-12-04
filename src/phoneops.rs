@@ -153,6 +153,11 @@ pub(crate) fn after_adoption(tx: &Connection, before: Before, epoch: &str) -> Re
             )?;
         }
     }
+    // Um registro que a adoção traz de volta deixa de estar apagado (21a).
+    tx.execute(
+        "DELETE FROM gone_documents WHERE ident IN (SELECT ident FROM item_ident WHERE kind='document')",
+        [],
+    )?;
     let cutoff = (Utc::now() - chrono::Duration::days(GONE_DAYS))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     tx.execute("DELETE FROM gone_documents WHERE gone_at < ?1", [cutoff])?;
@@ -178,14 +183,8 @@ fn record_state(conn: &Connection, ident: Option<&str>) -> Result<Option<Record>
     if !ready(conn)? {
         return Ok(None);
     }
-    let gone: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM gone_documents WHERE ident=?1)",
-        [ident],
-        |r| r.get(0),
-    )?;
-    if gone {
-        return Ok(Some(Record::Gone));
-    }
+    // A linha, ativa ou na Lixeira, prevalece sobre o que se lembrou como
+    // apagado (emenda 21a).
     let row: Option<i64> = conn
         .query_row(
             "SELECT row_id FROM item_ident WHERE kind='document' AND ident=?1",
@@ -194,7 +193,12 @@ fn record_state(conn: &Connection, ident: Option<&str>) -> Result<Option<Record>
         )
         .optional()?;
     let Some(row) = row else {
-        return Ok(Some(Record::Absent));
+        let gone: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM gone_documents WHERE ident=?1)",
+            [ident],
+            |r| r.get(0),
+        )?;
+        return Ok(Some(if gone { Record::Gone } else { Record::Absent }));
     };
     if crate::trash::contains(conn, crate::trash::Kind::Document, row)? {
         return Ok(Some(Record::Trashed));
@@ -221,7 +225,7 @@ pub(crate) fn refusal_message(
 ) -> Result<String> {
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     Ok(match (record_state(conn, ident)?, reason) {
-        (Some(Record::Gone), _) => GONE_ELSEWHERE.to_owned(),
+        (Some(Record::Gone), _) => gone_words(conn, ident)?,
         (Some(Record::Trashed), _) => IN_TRASH.to_owned(),
         (Some(Record::Absent), _) => NOT_HERE.to_owned(),
         (_, Some(reason)) => reason.to_owned(),
@@ -234,11 +238,23 @@ pub(crate) fn refusal_message(
 /// says: the record's place, or "não está mais disponível" (rule 21).
 pub(crate) fn immediate_message(conn: &Connection, ident: Option<&str>) -> Result<String> {
     Ok(match record_state(conn, ident)? {
-        Some(Record::Gone) => GONE_ELSEWHERE,
-        Some(Record::Trashed) => IN_TRASH,
-        _ => NOT_HERE,
-    }
-    .to_owned())
+        Some(Record::Gone) => gone_words(conn, ident)?,
+        Some(Record::Trashed) => IN_TRASH.to_owned(),
+        _ => NOT_HERE.to_owned(),
+    })
+}
+
+/// A frase de um desaparecimento já provado pela regra 21; a marca de
+/// exclusão só a completa (F4c).
+fn gone_words(conn: &Connection, ident: Option<&str>) -> Result<String> {
+    let told = match ident {
+        Some(ident) => crate::purge_marks::told(conn, "document", ident.trim())?,
+        None => None,
+    };
+    Ok(match told {
+        Some(told) => format!("{} ({told}).", GONE_ELSEWHERE.trim_end_matches('.')),
+        None => GONE_ELSEWHERE.to_owned(),
+    })
 }
 
 /// The name, size and record of the file a card keeps (`None`: the card

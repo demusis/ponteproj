@@ -192,7 +192,12 @@ fn rev_f31b1_1_record_deleted_for_good_in_the_copy_is_target_gone() {
     assert_eq!(report.conflicts, 1);
     let card = cards(&b);
     assert_eq!(card.len(), 1, "{card:?}");
-    assert!(card[0].reason.contains(TARGET_GONE), "{}", card[0].reason);
+    // Apagado de vez: o aviso o diz, pela marca (F4c).
+    assert!(
+        card[0].reason.contains("foi apagado de vez em"),
+        "{}",
+        card[0].reason
+    );
     assert!(!card[0].unresolved);
     sync(&mut a);
     for store in [&a, &b] {
@@ -294,7 +299,12 @@ fn rev_f31b1_3_other_copy_journal_record_gone_is_target_gone() {
     assert_eq!(report.conflicts, 1, "{:?}", cards(&a));
     let card = cards(&a);
     assert_eq!(card.len(), 1, "{card:?}");
-    assert!(card[0].reason.contains(TARGET_GONE), "{}", card[0].reason);
+    // Apagado de vez: o aviso o diz, pela marca (F4c).
+    assert!(
+        card[0].reason.contains("foi apagado de vez em"),
+        "{}",
+        card[0].reason
+    );
     assert!(!written_anywhere(&a, "Texto de X, editado em B"));
     assert_eq!(
         versions(&a, by_title(&a, MY)),
@@ -469,7 +479,12 @@ fn rev_f31b1_3_team_record_deleted_for_good_is_target_gone() {
     let _ = t.client.sync_from_host(false);
     let card = cards(&t.client);
     assert_eq!(card.len(), 1, "{card:?}");
-    assert!(card[0].reason.contains(TARGET_GONE), "{}", card[0].reason);
+    // Apagado de vez: o aviso o diz, pela marca (F4c).
+    assert!(
+        card[0].reason.contains("foi apagado de vez em"),
+        "{}",
+        card[0].reason
+    );
     assert!(!card[0].unresolved);
     assert_eq!(
         versions(&t.host, by_title(&t.host, MY)),

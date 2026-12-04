@@ -805,6 +805,9 @@ impl Store {
             .optional()?
             .context("O item não está na lixeira.")?;
         let (_, text) = label(&tx, target.kind, target.id)?;
+        // A marca sai com o item, nesta transação (F4c); o que for recusado
+        // adiante desfaz as duas.
+        crate::purge_marks::record(&tx, &actor, target.kind.key(), target.id)?;
         match target.kind {
             Kind::Document => {
                 tx.execute(

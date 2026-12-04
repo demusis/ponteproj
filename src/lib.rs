@@ -302,6 +302,8 @@ pub mod trash;
 pub mod intranet;
 /// A file the phone app took for a record: proved, or kept in a card.
 pub mod phoneops;
+/// As marcas de exclusão definitiva (F4c).
+pub(crate) mod purge_marks;
 
 pub mod saiop;
 

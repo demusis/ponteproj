@@ -285,8 +285,9 @@ fn f4c_purge_writes_marks() {
         mark_of(&marks(&c), &direct_key).number.as_deref(),
         Some(manual(2).as_str())
     );
-    // O retrato as leva.
-    assert_eq!(c.export_snapshot().unwrap().purged.len(), 4);
+    // O retrato as leva: os dois registros, com a triagem de cada um, e as
+    // duas tarefas.
+    assert_eq!(c.export_snapshot().unwrap().purged.len(), 6);
 }
 
 /// A marca vai pela pasta, de quem apagou aos outros, também quando quem
@@ -445,6 +446,16 @@ fn f4c_marks_trimmed_keep_high() {
             )
             .unwrap();
     assert_eq!(high, 77);
+    // Uma marca vencida sai quando outra é gravada, e a marca d'água fica.
+    w.b.conn
+        .execute(
+            "UPDATE purge_marks SET purged_at=?1 WHERE key=?2",
+            rusqlite::params![(now - chrono::Duration::days(401)).to_rfc3339(), key(1)],
+        )
+        .unwrap();
+    let t = task(&mut w.b, "Tarefa que sai", None);
+    purge(&mut w.b, Kind::Task, t);
+    assert!(marks(&w.b).iter().all(|r| r.key != key(1)));
 }
 
 /// O que vem de outra cópia é conferido: o que o Ponte não escreve não entra.

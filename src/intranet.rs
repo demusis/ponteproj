@@ -3659,7 +3659,7 @@ impl Store {
             ident_epoch: String::new(),
             id_high: BTreeMap::new(),
             manual_high: crate::storage::manual_high(&self.conn)?,
-            purged: Vec::new(),
+            purged: crate::purge_marks::export(&self.conn)?,
             subida: None,
         })
     }
@@ -3952,6 +3952,8 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Whether the marks of exclusion here stay beside the copy's (F4c).
+        let same_epoch = crate::purge_marks::same_epoch(&tx, snapshot)?;
         // The id floor of each table, before anything is removed (adendo §4).
         let floor = crate::idents::id_floor(&tx)?;
         // What the space of numbers and a proof of deletion compare with.
@@ -4398,6 +4400,8 @@ impl Store {
         // Never below a number given before, here or in the copy.
         crate::idents::keep_id_floor(&tx, &floor, &snapshot.id_high)?;
         finish(&tx)?;
+        // As marcas, com as linhas e as identidades já no lugar.
+        crate::purge_marks::adopt(&tx, snapshot, same_epoch)?;
         if let Some(before) = before {
             crate::phoneops::after_adoption(&tx, before, &snapshot.ident_epoch)?;
         }
@@ -5793,6 +5797,8 @@ impl Store {
             plain.idents.clear();
             plain.ident_epoch.clear();
             plain.generation.clear();
+            // Marcas de exclusão não são conteúdo (F4c).
+            plain.purged.clear();
             Ok(serde_json::to_value(plain)?)
         };
         // One state of this library: read and, when equal, rekeyed in the
@@ -7994,6 +8000,9 @@ impl Store {
             // came from (V3).
             final_snapshot.schema_version = crate::storage::SCHEMA_VERSION;
             final_snapshot.subida = subida.clone();
+        } else {
+            // Só um destino de nível 3 leva as marcas de exclusão (§1.1).
+            final_snapshot.purged.clear();
         }
         crate::renumber::merge_marks(&mut final_snapshot.manual_high, &marks.all);
         // What the PDFs and attachments alone take is known from the
@@ -8014,6 +8023,7 @@ impl Store {
         for entry in &journal {
             removed.note(&entry.mutation, entry.refs.as_ref());
         }
+        removed.purged(&final_snapshot.purged);
         let result_index = crate::coverage::ResultIndex::of(&final_snapshot);
         let final_identity = sharedfolder::snapshot_identity(&final_snapshot);
         // The identity of each copy's content, computed once.
