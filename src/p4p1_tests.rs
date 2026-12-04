@@ -526,3 +526,187 @@ fn p4_resume_without_remembered_password_asks_again() {
     sync(&mut b);
     assert!(has_task(&b, "Tarefa feita com a troca pela metade"));
 }
+
+// ------------------------------------------------------------ revisão --
+
+fn plan_rows(store: &Store) -> i64 {
+    store
+        .conn
+        .query_row("SELECT count(*) FROM rotation_plan", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Uma sessão nova de A (o acervo aberto de novo, sem a senha nova).
+fn reopen_a(w: World) -> (tempfile::TempDir, Store) {
+    let World { dir, a, .. } = w;
+    drop(a);
+    let a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+    (dir, a)
+}
+
+fn remember_off(store: &mut Store) {
+    let mut cfg = store.load_intranet_config().unwrap();
+    cfg.remember_folder_key = false;
+    store.save_intranet_config(&cfg).unwrap();
+}
+
+/// RF17: um `-g999999999` plantado que abre com a senha atual não leva o
+/// número para fora dos nove algarismos: acima do teto ele fica fora da
+/// conta, abrindo ou não, e não desfaz o plano.
+#[test]
+fn p4r_planted_destination_that_opens_never_sets_the_number() {
+    let mut w = world(1);
+    let f = w.folders[0].clone();
+    let lineage = lineage(&w.a);
+    foreign_at(&g(&f, 999_999_999), KEY, &lineage, 999_999_999, "");
+    let (destino, notes) = prepared(Some(rotate(&mut w.a, NEW_A).unwrap()));
+    assert_eq!(destino, 4);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("ponte-sync-g999999999.ponte")),
+        "{notes:?}"
+    );
+    prepared(resume(&mut w.a, None).unwrap());
+    assert!(has_plan(&w.a));
+}
+
+/// V5: uma queda entre gravar a cópia em preparo e registrá-la no plano,
+/// sem senha guardada: a senha errada digitada na sessão nova é recusada
+/// (ela não abre a cópia que diz ser do plano), e a certa retoma.
+#[test]
+fn p4r_typed_password_checked_against_copy_not_yet_recorded() {
+    let mut w = world(1);
+    let f = w.folders[0].clone();
+    remember_off(&mut w.a);
+    assert_eq!(begin(&mut w.a, NEW_A), 4);
+    hooks::at("escrita", || anyhow::bail!("queda simulada"));
+    assert!(resume(&mut w.a, None).is_err());
+    assert!(preparation(&g(&f, 4), NEW_A).is_some());
+    let (_dir, mut a) = reopen_a(w);
+    assert!(resume(&mut a, Some("senha-errada-qualquer")).is_err());
+    assert!(preparation(&g(&f, 4), NEW_A).is_some());
+    assert!(has_plan(&a));
+    let (destino, _) = prepared(resume(&mut a, Some(NEW_A)).unwrap());
+    assert_eq!(destino, 4);
+    assert!(preparation(&g(&f, 4), NEW_A).is_some_and(|p| !p.is_empty()));
+}
+
+/// Um plano que não se lê (selo ou conteúdo danificado) não prende a troca:
+/// a sincronização o descarta sem apagar nada, a troca começa de novo, e
+/// "Desistir da troca" também o tira.
+#[test]
+fn p4r_damaged_plan_is_dropped_and_rotation_starts() {
+    let mut w = world(1);
+    let damaged = "INSERT OR REPLACE INTO rotation_plan(id,payload) VALUES(1,x'00')";
+    w.a.conn.execute(damaged, []).unwrap();
+    sync(&mut w.a);
+    let (destino, _) = prepared(Some(rotate(&mut w.a, NEW_A).unwrap()));
+    assert_eq!(destino, 4);
+    w.a.conn.execute(damaged, []).unwrap();
+    w.a.give_up_folder_rotation().unwrap();
+    assert_eq!(plan_rows(&w.a), 0);
+}
+
+#[cfg(windows)]
+fn locked(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap()
+}
+
+/// V6: a cópia do próprio plano que não pôde ser lida agora (presa por
+/// outro programa) nunca é tomada por alheia: a retomada tenta de novo
+/// depois, e o desfazer não tira o plano enquanto ela não for lida.
+#[cfg(windows)]
+#[test]
+fn p4r_unreadable_own_copy_never_counts_as_foreign() {
+    let mut w = world(1);
+    let f = w.folders[0].clone();
+    let lineage = lineage(&w.a);
+    prepared(Some(rotate(&mut w.a, NEW_A).unwrap()));
+    let lock = locked(&g(&f, 4));
+    assert!(resume(&mut w.a, None).is_err());
+    assert!(has_plan(&w.a));
+    drop(lock);
+    assert!(preparation(&g(&f, 4), NEW_A).is_some_and(|p| !p.is_empty()));
+    foreign_at(&g(&f, 5), OTHER, &lineage, 5, "");
+    hooks::at("desfazendo", || anyhow::bail!("queda simulada"));
+    assert!(resume(&mut w.a, None).is_err());
+    let lock = locked(&g(&f, 4));
+    assert!(resume(&mut w.a, None).is_err());
+    assert!(has_plan(&w.a));
+    drop(lock);
+    assert!(g(&f, 4).exists());
+    let message = undone(resume(&mut w.a, None).unwrap());
+    assert!(message.contains(UNDONE), "{message}");
+    assert!(!g(&f, 4).exists());
+    assert!(!has_plan(&w.a));
+}
+
+/// O plano só começa com uma cópia legível do destino atual em cada
+/// espelho: senão nada é gravado, nem o plano.
+#[test]
+fn p4r_rotation_never_starts_without_a_readable_copy_in_every_mirror() {
+    let mut w = world(2);
+    let (f1, f2) = (w.folders[0].clone(), w.folders[1].clone());
+    let lineage = lineage(&w.a);
+    foreign_at(&g(&f2, 3), OTHER, &lineage, 3, "");
+    assert!(rotate(&mut w.a, NEW_A).is_err());
+    assert!(!has_plan(&w.a));
+    assert!(!g(&f1, 4).exists() && !g(&f2, 4).exists());
+}
+
+/// Um plano de outras pastas (a lista de espelhos mudou) é desfeito sem
+/// pedir senha: com a senha nova, apaga só as cópias dele; sem ela, não
+/// apaga nada. Nunca prende a sincronização da pasta nova.
+#[test]
+fn p4r_plan_for_other_folders_is_undone_without_asking() {
+    let mut w = world(1);
+    let f = w.folders[0].clone();
+    let other = w.dir.path().join("Outra");
+    std::fs::create_dir_all(&other).unwrap();
+    let moved = vec![other.join("ponte-sync.ponte").display().to_string()];
+    // B, com a senha guardada: a cópia dele sai.
+    assert_eq!(begin(&mut w.b, NEW_B), 4);
+    hooks::at("gravada", || anyhow::bail!("queda simulada"));
+    assert!(resume(&mut w.b, None).is_err());
+    assert!(preparation(&g(&f, 4), NEW_B).is_some());
+    let mut cfg = w.b.load_intranet_config().unwrap();
+    cfg.folder_files = moved.clone();
+    w.b.save_intranet_config(&cfg).unwrap();
+    let message = undone(resume(&mut w.b, None).unwrap());
+    assert!(message.contains("A troca foi desfeita"), "{message}");
+    assert!(!g(&f, 4).exists());
+    assert!(!has_plan(&w.b));
+    // A, sem senha guardada, numa sessão nova: nada é apagado.
+    remember_off(&mut w.a);
+    assert_eq!(begin(&mut w.a, NEW_A), 4);
+    hooks::at("gravada", || anyhow::bail!("queda simulada"));
+    assert!(resume(&mut w.a, None).is_err());
+    let (_dir, mut a) = reopen_a(w);
+    let mut cfg = a.load_intranet_config().unwrap();
+    cfg.folder_files = moved;
+    a.save_intranet_config(&cfg).unwrap();
+    let message = undone(resume(&mut a, None).unwrap());
+    assert!(message.contains("A troca foi desfeita"), "{message}");
+    assert!(!has_plan(&a));
+    assert!(preparation(&g(&f, 4), NEW_A).is_some());
+}
+
+/// V5: "Guardar a senha" desligado no meio do plano tira as duas senhas do
+/// plano gravado; a sessão continua com a senha nova.
+#[test]
+fn p4r_remember_turned_off_mid_plan_strips_passwords() {
+    let mut w = world(1);
+    prepared(Some(rotate(&mut w.a, NEW_A).unwrap()));
+    assert!(plan_json(&w.a).unwrap().to_string().contains(NEW_A));
+    remember_off(&mut w.a);
+    let (destino, _) = prepared(resume(&mut w.a, None).unwrap());
+    assert_eq!(destino, 4);
+    let plan = plan_json(&w.a).unwrap().to_string();
+    assert!(!plan.contains(NEW_A) && !plan.contains(KEY), "{plan}");
+}

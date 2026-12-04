@@ -255,6 +255,7 @@ impl Store {
                 if !self.prepare(cfg, key, &plan, at, &new_key)? {
                     return self.undo(&mut plan, Some(&new_key)).map(Some);
                 }
+                hit("escrita")?;
                 plan.mirrors[at].written = true;
                 self.write_plan(&plan)?;
                 hit("gravada")?;
