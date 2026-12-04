@@ -4,7 +4,8 @@
 //! até a versão apagada, nunca impedem uma criação e nunca provam sozinhas
 //! uma perda.
 
-use crate::coverage::{self, Check, Removed, ResultIndex, SnapshotHolder};
+use crate::attachments::Owner;
+use crate::coverage::{self, Check, LibraryHolder, Removed, ResultIndex, SnapshotHolder};
 use crate::idents::hooks;
 use crate::intranet::{CabinetSnapshot, FolderSyncReport, IntranetConfig, IntranetMode, PurgeMark};
 use crate::manual::ManualFields;
@@ -315,7 +316,9 @@ fn f4c_guard_not_kept_aside_when_purge_left_the_journal() {
     crate::sharedfolder::set_journal_cap_for_test(3);
     let mut w = world();
     let x = create(&mut w.a, "Registro X");
-    task(&mut w.a, "Tarefa de X", Some(x));
+    let inside = task(&mut w.a, "Tarefa de X", Some(x));
+    children(&mut w.a, x);
+    attach(&mut w.a, Owner::Task(inside), "da-tarefa.txt");
     w.meet();
     purge(&mut w.a, Kind::Document, x);
     for n in 0..6 {
@@ -628,4 +631,251 @@ fn f4c_search_finds_purged_number() {
     );
     assert!(c.purged_numbers("0002").unwrap().is_empty());
     assert!(c.purged_numbers("manual").unwrap().is_empty());
+}
+
+// ------------------------------------------------- what the mark had seen --
+
+fn attach(store: &mut Store, owner: Owner, name: &str) {
+    store
+        .add_attachment(owner, name, "Anexo de teste", name.as_bytes())
+        .unwrap();
+}
+
+fn context(store: &mut Store, document: i64, notes: &str) {
+    let value = crate::work_context::WorkContext {
+        notes: notes.into(),
+        ..Default::default()
+    };
+    store.save_work_context(document, &value).unwrap();
+}
+
+/// Uma nota, um anexo e um contexto no registro.
+fn children(store: &mut Store, document: i64) {
+    store.save_note(document, "Nota do registro").unwrap();
+    attach(store, Owner::Document(document), "do-registro.txt");
+    context(store, document, "Contexto do registro");
+}
+
+/// O que, de `holder`, o resultado não tem nem as marcas dele explicam.
+fn unexplained(holder: &dyn coverage::Holder, result: &CabinetSnapshot) -> Vec<String> {
+    let index = ResultIndex::of(result);
+    let mut removed = Removed::default();
+    removed.purged(&result.purged);
+    coverage::dropped(
+        holder,
+        &Check {
+            result: &index,
+            explained: &[&removed],
+            same_numbering: false,
+            replayed: None,
+        },
+    )
+    .unwrap()
+}
+
+fn published(file: &Path) -> CabinetSnapshot {
+    let g3 = file.with_file_name("ponte-sync-g3.ponte");
+    match crate::sharedfolder::read_any(&g3, KEY).unwrap() {
+        Some(crate::sharedfolder::Found::Copy(copy)) => copy.payload.snapshot,
+        _ => panic!("sem a cópia da pasta"),
+    }
+}
+
+/// Como a marca que vai no arquivo, alterada.
+fn altered(mark: &PurgeMark, change: impl FnOnce(&mut serde_json::Value)) -> PurgeMark {
+    let mut value = serde_json::to_value(mark).unwrap();
+    change(&mut value);
+    serde_json::from_value(value).unwrap()
+}
+
+/// O que mudou dentro do registro noutro lugar (nota, anexo, versão nova,
+/// contexto, anexo de uma tarefa) não é explicado, mesmo com a versão do item
+/// igual ou menor.
+#[test]
+fn f4c_child_edit_elsewhere_is_not_explained() {
+    let mut w = world();
+    let titles = ["Com nota", "Com anexo", "Com versão", "Com contexto"];
+    let records: Vec<i64> = titles.iter().map(|t| create(&mut w.a, t)).collect();
+    for record in &records {
+        children(&mut w.a, *record);
+    }
+    let alone = task(&mut w.a, "Tarefa com anexo", None);
+    w.meet();
+    let same = exported(&w.b);
+    let ids: Vec<i64> = titles.iter().map(|t| by_title(&w.b, t)).collect();
+    let there =
+        w.b.list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "Tarefa com anexo")
+            .unwrap()
+            .id;
+    for record in &records {
+        purge(&mut w.a, Kind::Document, *record);
+    }
+    purge(&mut w.a, Kind::Task, alone);
+    let result = exported(&w.a);
+    assert_eq!(
+        unexplained(&SnapshotHolder(&same), &result),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        unexplained(&LibraryHolder::new(&w.b.conn).unwrap(), &result),
+        Vec::<String>::new()
+    );
+    w.b.save_note(ids[0], "Nota nova em B").unwrap();
+    attach(&mut w.b, Owner::Document(ids[1]), "novo-em-b.txt");
+    w.b.update_manual_document(ids[2], &fields("Com versão", "Texto novo em B"))
+        .unwrap();
+    context(&mut w.b, ids[3], "Contexto novo em B");
+    attach(&mut w.b, Owner::Task(there), "na-tarefa.txt");
+    let changed = exported(&w.b);
+    for lost in [
+        unexplained(&SnapshotHolder(&changed), &result),
+        unexplained(&LibraryHolder::new(&w.b.conn).unwrap(), &result),
+    ] {
+        for title in titles.iter().chain(&["Tarefa com anexo"]) {
+            assert!(lost.iter().any(|l| l.contains(title)), "{title}: {lost:?}");
+        }
+        assert_eq!(lost.len(), 5, "{lost:?}");
+    }
+}
+
+/// Cada cópia conta as suas versões: a edição feita aqui empata com a ida
+/// para a Lixeira lá, e o empate não explica.
+#[test]
+fn f4c_tie_is_not_explained() {
+    let mut w = world();
+    let t = task(&mut w.a, "Tarefa T", None);
+    w.meet();
+    let there = exported(&w.b)
+        .tasks
+        .iter()
+        .find(|t| t.title == "Tarefa T")
+        .unwrap()
+        .id;
+    retitle(&mut w.b, there, "Tarefa T, editada em B");
+    purge(&mut w.a, Kind::Task, t);
+    let result = exported(&w.a);
+    assert_eq!(
+        version(&w.b, "task", there),
+        result.purged[0].purged_version,
+        "o empate do cenário"
+    );
+    assert_eq!(
+        unexplained(&SnapshotHolder(&exported(&w.b)), &result).len(),
+        1
+    );
+}
+
+/// A exclusão reaplicada na pasta, sobre o que quem apagou nunca viu, não o
+/// cobre.
+#[test]
+fn f4c_replayed_purge_covers_only_what_was_seen() {
+    let mut w = world();
+    let x = create(&mut w.a, "Registro X");
+    w.meet();
+    let there = by_title(&w.b, "Registro X");
+    w.b.save_note(there, "Nota que A nunca viu").unwrap();
+    sync(&mut w.b, &w.file);
+    purge(&mut w.a, Kind::Document, x);
+    sync(&mut w.a, &w.file);
+    let result = published(&w.file);
+    assert!(!result.purged.is_empty());
+    let lost = unexplained(&SnapshotHolder(&exported(&w.b)), &result);
+    assert!(lost.iter().any(|l| l.contains("Registro X")), "{lost:?}");
+}
+
+/// Sem o que viu, a marca só explica uma versão anterior.
+#[test]
+fn f4c_mark_without_what_it_saw_explains_only_older_versions() {
+    let mut w = world();
+    let t = task(&mut w.a, "Tarefa T", None);
+    w.meet();
+    let older = exported(&w.b);
+    let there = older
+        .tasks
+        .iter()
+        .find(|t| t.title == "Tarefa T")
+        .unwrap()
+        .id;
+    purge(&mut w.a, Kind::Task, t);
+    let mut result = exported(&w.a);
+    result.purged[0] = altered(&result.purged[0], |m| {
+        m.as_object_mut().unwrap().remove("seen");
+    });
+    assert!(unexplained(&SnapshotHolder(&older), &result).is_empty());
+    retitle(&mut w.b, there, "Tarefa T, editada em B");
+    assert_eq!(
+        unexplained(&SnapshotHolder(&exported(&w.b)), &result).len(),
+        1
+    );
+}
+
+#[test]
+fn f4c_mark_carries_what_it_saw_and_it_is_checked() {
+    let mut w = world();
+    let x = create(&mut w.a, "Registro X");
+    children(&mut w.a, x);
+    let x_key = ident(&w.a, "document", x);
+    w.meet();
+    purge(&mut w.a, Kind::Document, x);
+    let result = exported(&w.a);
+    let mark = result.purged.iter().find(|m| m.key == x_key).unwrap();
+    let seen = serde_json::to_value(mark).unwrap()["seen"].clone();
+    assert!(!seen["children"].as_array().unwrap().is_empty(), "{seen}");
+    let carried = |store: &Store, key: &str| {
+        let mark = store.export_snapshot().unwrap().purged;
+        let mark = mark.into_iter().find(|m| m.key == key).unwrap();
+        serde_json::to_value(mark).unwrap()["seen"].clone()
+    };
+    adopt(&mut w.b, &result);
+    assert_eq!(carried(&w.b, &x_key), seen);
+    // O que o Ponte não escreve não entra: a marca fica sem o que viu.
+    for (n, bad) in [
+        serde_json::json!(["não é um resumo"]),
+        serde_json::json!(vec!["0123456789abcdef"; 100_000]
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("{i:016x}"))
+            .collect::<Vec<_>>()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut forged_result = result.clone();
+        let wrong = altered(mark, |m| {
+            m["key"] = key(n + 1).into();
+            m["seen"]["children"] = bad;
+        });
+        forged_result.purged = vec![wrong];
+        adopt(&mut w.b, &forged_result);
+        assert!(carried(&w.b, &key(n + 1)).is_null());
+    }
+}
+
+#[test]
+fn f4c_absurd_version_is_refused() {
+    let mut w = world();
+    let mut copy = exported(&w.a);
+    let mut huge = forged("task", &key(1), chrono::Utc::now());
+    huge.purged_version = i64::MAX;
+    copy.purged = vec![huge];
+    adopt(&mut w.b, &copy);
+    assert!(marks(&w.b).is_empty(), "{:?}", marks(&w.b));
+}
+
+/// A busca olha poucas marcas por tecla.
+#[test]
+fn f4c_search_reads_a_bounded_number_of_marks() {
+    let (_dir, c) = local();
+    for n in 1..=300 {
+        c.conn
+            .execute(
+                "INSERT INTO purge_marks(kind,key,number,purged_version,purged_at,purged_by) VALUES('document',?1,?2,1,?3,'Servidor A')",
+                rusqlite::params![key(n), manual(n as u32), chrono::Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+    }
+    assert_eq!(c.purged_numbers(&year()).unwrap().len(), 50);
 }
