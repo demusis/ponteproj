@@ -12,8 +12,9 @@ use crate::storage::Store;
 use std::path::{Path, PathBuf};
 
 const KEY: &str = "senha-de-teste-123";
-/// The level of format 9 that F3 writes (the base, F2b, writes 1).
-const F3_LEVEL: u32 = 2;
+/// The level of format 9 this build writes (F2b wrote 1, F3 wrote 2; since
+/// N3b2, 3, at the destination `-g3`).
+const F3_LEVEL: u32 = sharedfolder::LEVEL;
 
 // ---------------------------------------------------------------- helpers --
 
@@ -75,7 +76,9 @@ struct Mirrors {
 }
 
 fn mirrors() -> Mirrors {
-    on();
+    // The folder as 0.53 leaves it: an 8 (since N3b2 a new folder is born
+    // at its destination, m8).
+    hooks::PROMOTION.with(|c| c.set(false));
     let dir = tempfile::tempdir().unwrap();
     let paths = [
         dir.path().join("Drive").join("ponte-sync.ponte"),
@@ -94,6 +97,7 @@ fn mirrors() -> Mirrors {
     b.save_intranet_config(&folder_config("Trabalho", files))
         .unwrap();
     sync(&mut b);
+    on();
     let report = sync(&mut a);
     assert!(report.promoted, "A promotes: {:?}", report.promotion_wait);
     sync(&mut b);
@@ -101,10 +105,11 @@ fn mirrors() -> Mirrors {
 }
 
 impl Mirrors {
+    /// The files the folder rose to (N3b2: the destination `-g3`).
     fn nines(&self) -> [PathBuf; 2] {
         [
-            sharedfolder::nine_path(&self.paths[0]),
-            sharedfolder::nine_path(&self.paths[1]),
+            sharedfolder::g3_path(&self.paths[0]),
+            sharedfolder::g3_path(&self.paths[1]),
         ]
     }
 
@@ -125,15 +130,41 @@ impl Mirrors {
         (floor.format, floor.level)
     }
 
-    /// The state a folder of F2b leaves: both files of format 9, both
-    /// stubs at the old names and both guards at level 1, and the floor of
-    /// each device at (9, 1).
+    /// The files of format 9 a Ponte before N3b2 wrote (`-formato9`).
+    fn old_nines(&self) -> [PathBuf; 2] {
+        [
+            sharedfolder::nine_path(&self.paths[0]),
+            sharedfolder::nine_path(&self.paths[1]),
+        ]
+    }
+
+    /// The state a folder of F2b leaves: both files of format 9 at
+    /// `-formato9`, both stubs at the old names and both guards at level 1,
+    /// and the floor of each device at (9, 1). Since N3b2 this build rose
+    /// the folder to `-g3`: the destination is taken back to the old name.
     fn as_f2b(&self) {
-        for path in self.nines() {
-            sharedfolder::reseal_for_test(&path, KEY, 1, |_, _| {}).unwrap();
-        }
-        for path in &self.paths {
-            sharedfolder::reseal_stub_for_test(path, KEY, 1).unwrap();
+        let lineage = self.lineage();
+        for (path, g3) in self.paths.iter().zip(self.nines()) {
+            let nine = sharedfolder::nine_path(path);
+            std::fs::remove_file(&nine).unwrap();
+            std::fs::rename(&g3, &nine).unwrap();
+            to_level_1(&nine);
+            let copy = copy_at(&nine);
+            sharedfolder::write_for_test(
+                path,
+                KEY,
+                &sharedfolder::WriteRequest {
+                    lineage: &lineage,
+                    revision: copy.header.revision,
+                    writer: &copy.header.writer,
+                    writer_name: &copy.header.writer_name,
+                    schema_version: 22,
+                },
+                1,
+                0,
+                "",
+                "ponte-sync-formato9.ponte",
+            );
         }
         for who in ["a", "b"] {
             let guard = PathBuf::from(format!(
@@ -141,20 +172,67 @@ impl Mirrors {
                 self.dir.path().join(format!("{who}.sqlite3")).display()
             ));
             if guard.exists() {
-                sharedfolder::reseal_for_test(&guard, KEY, 1, |_, _| {}).unwrap();
+                to_level_1(&guard);
             }
-            let mut all = std::collections::BTreeMap::new();
-            all.insert(
-                self.lineage(),
-                crate::formatfloor::Floor {
-                    format: 9,
-                    level: 1,
-                    destino: 0,
-                },
-            );
-            std::fs::write(self.floor_file(who), serde_json::to_vec(&all).unwrap()).unwrap();
+            self.set_floor(who, 1);
         }
     }
+}
+
+/// The copy at `path` written again as a 9/1 of F2b (no destination,
+/// schemas 22 and 21).
+fn to_level_1(path: &Path) {
+    sharedfolder::reseal_for_test(path, KEY, 1, |header, payload| {
+        header.destino = 0;
+        header.schema_version = 22;
+        payload.snapshot.schema_version = 21;
+        payload.snapshot.subida = None;
+    })
+    .unwrap();
+}
+
+/// Every rename onto one of `targets` fails (its temporary file is gone),
+/// until the hook is taken away.
+fn failing_renames(targets: Vec<PathBuf>) {
+    hooks::BEFORE_RENAME.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |path: &Path| {
+            if targets.iter().any(|t| t == path) {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                for entry in std::fs::read_dir(path.parent().unwrap()).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!(".{name}.tmp-"))
+                    {
+                        std::fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+            }
+            failing_renames(targets.clone());
+        }))
+    });
+}
+
+/// Runs `action` once, just before the first rename onto `target`.
+fn once_at(target: PathBuf, action: std::rc::Rc<dyn Fn()>) {
+    hooks::BEFORE_RENAME.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |path: &Path| {
+            if path == target {
+                action();
+            } else {
+                once_at(target.clone(), action.clone());
+            }
+        }))
+    });
+}
+
+/// Whether `path` holds the marker of the destination (a stub of level 3).
+fn is_marker(path: &Path) -> bool {
+    matches!(
+        sharedfolder::read_any(path, KEY).unwrap(),
+        Some(Found::Moved { header, .. }) if header.level == F3_LEVEL
+    )
 }
 
 // ------------------------------------------------- adendo §1 (R2-01) --
@@ -168,13 +246,18 @@ impl Mirrors {
 /// are left as they are (the exchange has nothing to do) and no fault can
 /// fire; (a) fails at its first assertion. Red [v2] (LEVEL=2 alone): the
 /// floor is stamped (9,2) at the read, and the repeat refuses its own base.
+///
+/// N3b2: the 9/1 files are at `-formato9` and the folder rises to `-g3`; a
+/// 9/1 file is never rewritten in place, its name gets the marker (kept
+/// aside first when it holds a copy).
 #[test]
 fn f3_0a1_floor_follows_observed_level() {
     // (a) A reads a 9/1 from two mirrors; a fault fires before the first
     // write (another writer touched mirror 1 meanwhile).
     let mut t = mirrors();
     t.as_f2b();
-    let [n1, n2] = t.nines();
+    let [n1, n2] = t.old_nines();
+    let [g1, g2] = t.nines();
     let old_nine = std::fs::read(&n1).unwrap();
     let touched = n1.clone();
     hooks::BEFORE_FOLDER_WRITE.with(|h| {
@@ -182,44 +265,45 @@ fn f3_0a1_floor_follows_observed_level() {
             sharedfolder::reseal_for_test(&touched, KEY, 1, |_, _| {}).unwrap();
         }))
     });
-    let first = try_sync(&mut t.a);
-    assert!(
-        first.is_err(),
-        "(a) the 9/1 mirrors are written (and the fault stops that): {:?}",
-        first.map(|r| r.written_to)
-    );
-    assert_eq!(t.floor("a"), (9, 1), "(a) the floor keeps the level read");
-    assert_eq!((level(&n1), level(&n2)), (1, 1), "(a) nothing written");
-    let repeat = sync(&mut t.a);
+    // N3b2: the rise goes on; the name changed meanwhile is left as it is
+    // (`Stubbed::Changed`) and taken in by the next exchange.
+    let first = sync(&mut t.a);
+    assert_eq!(level(&n1), 1, "(a) the name changed meanwhile is left");
     assert_eq!(
-        (level(&n1), level(&n2)),
+        (level(&g1), level(&g2)),
         (F3_LEVEL, F3_LEVEL),
-        "(a) both mirrors, the identical one included: {:?}",
-        repeat.written_to
+        "(a) both mirrors rose: {:?}",
+        first.written_to
     );
     assert_eq!(t.floor("a"), (9, F3_LEVEL), "(a) the floor read back");
+    sync(&mut t.a);
+    assert!(
+        is_marker(&n1) && is_marker(&n2),
+        "(a) the old names point on"
+    );
     assert_eq!(
-        copy_at(&n1).content_identity(),
-        copy_at(&n2).content_identity()
+        copy_at(&g1).content_identity(),
+        copy_at(&g2).content_identity()
     );
 
     // (c) A 9/1 restored later into the set becomes a donor: kept aside and
-    // rewritten, never the base.
+    // replaced by the marker, never the base.
     let title = t.a.list_documents("").unwrap()[0].title.clone();
     std::fs::write(&n1, &old_nine).unwrap();
     assert_eq!(level(&n1), 1);
+    let before = aside_in(n1.parent().unwrap()).len();
     sync(&mut t.a);
-    assert_eq!(level(&n1), F3_LEVEL, "(c) the restored 9/1 is rewritten");
+    assert!(is_marker(&n1), "(c) the restored 9/1 gets the marker back");
     assert_eq!(
-        copy_at(&n1).content_identity(),
-        copy_at(&n2).content_identity()
+        copy_at(&g1).content_identity(),
+        copy_at(&g2).content_identity()
     );
     assert!(
-        !aside_in(n1.parent().unwrap()).is_empty(),
+        aside_in(n1.parent().unwrap()).len() > before,
         "(c) the restored 9/1 was kept aside first"
     );
     assert_eq!(t.a.list_documents("").unwrap()[0].title, title);
-    // B, still at (9,1), reads both at level 2 and follows.
+    // B, still at (9,1), reads the destination and follows.
     sync(&mut t.b);
     assert_eq!(
         t.floor("b"),
@@ -227,42 +311,32 @@ fn f3_0a1_floor_follows_observed_level() {
         "(c) B's floor follows the read"
     );
 
-    // (b) Fresh 9/1 mirrors; the write succeeds on one mirror and faults on
-    // the other (changed meanwhile).
+    // (b) Fresh 9/1 mirrors; the destination of mirror 1 is written and
+    // then a writer of level 1 makes the 9/1 of mirror 2 NEWER, with other
+    // content: it must still never be the base.
     let mut t = mirrors();
     t.as_f2b();
-    let [n1, n2] = t.nines();
-    let (p1, p2) = (n1.clone(), n2.clone());
-    hooks::BEFORE_RENAME.with(|h| {
-        *h.borrow_mut() = Some(Box::new(move |path: &Path| {
-            let other = if path == p1.as_path() { &p2 } else { &p1 };
-            sharedfolder::reseal_for_test(other, KEY, 1, |_, _| {}).unwrap();
-        }))
-    });
-    let faulted = try_sync(&mut t.a);
-    assert!(
-        faulted.is_err(),
-        "(b) the second mirror faults: {:?}",
-        faulted.map(|r| r.written_to)
+    let [_, n2] = t.old_nines();
+    let [g1, g2] = t.nines();
+    let stale = n2.clone();
+    once_at(
+        g1.clone(),
+        std::rc::Rc::new(move || {
+            sharedfolder::reseal_for_test(&stale, KEY, 1, |header, payload| {
+                header.revision += 1;
+                payload.snapshot.revision += 1;
+                for capture in &mut payload.snapshot.captures {
+                    capture.capture.title = "Título de uma cópia antiga".into();
+                }
+            })
+            .unwrap();
+        }),
     );
-    let (written, stale) = if level(&n1) == F3_LEVEL {
-        (n1.clone(), n2.clone())
-    } else {
-        (n2.clone(), n1.clone())
-    };
-    assert_eq!((level(&written), level(&stale)), (F3_LEVEL, 1));
-    assert_eq!(t.floor("a"), (9, F3_LEVEL), "(b) the floor read back");
-    // A writer of level 1 then makes the stale mirror NEWER than the base,
-    // with other content: it must still never be the base.
     let title = t.a.list_documents("").unwrap()[0].title.clone();
-    sharedfolder::reseal_for_test(&stale, KEY, 1, |header, payload| {
-        header.revision += 1;
-        payload.snapshot.revision += 1;
-        for capture in &mut payload.snapshot.captures {
-            capture.capture.title = "Título de uma cópia antiga".into();
-        }
-    })
-    .unwrap();
+    // The rise goes on; the 9/1 changed meanwhile is left as it is.
+    sync(&mut t.a);
+    hooks::BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+    assert_eq!(level(&n2), 1, "(b) the 9/1 changed meanwhile is left");
     let next = sync(&mut t.a);
     assert_eq!(
         t.a.list_documents("").unwrap()[0].title,
@@ -270,17 +344,18 @@ fn f3_0a1_floor_follows_observed_level() {
         "(b) the stale mirror is never the base"
     );
     assert_eq!(
-        (level(&written), level(&stale)),
+        (level(&g1), level(&g2)),
         (F3_LEVEL, F3_LEVEL),
-        "(b) the stale mirror is rewritten: {:?}",
+        "(b) both mirrors rose: {:?}",
         next.written_to
     );
     assert_eq!(
-        copy_at(&stale).content_identity(),
-        copy_at(&written).content_identity()
+        copy_at(&g1).content_identity(),
+        copy_at(&g2).content_identity()
     );
+    assert!(is_marker(&n2), "(b) the stale 9/1 got the marker");
     assert!(
-        !aside_in(stale.parent().unwrap()).is_empty(),
+        !aside_in(n2.parent().unwrap()).is_empty(),
         "(b) the stale mirror was kept aside first"
     );
 }
@@ -472,7 +547,8 @@ fn json<T: serde::Serialize>(value: &T) -> serde_json::Value {
 
 /// One computer in shared-folder mode on a promoted folder.
 fn alone() -> (tempfile::TempDir, Store, PathBuf) {
-    on();
+    // The folder starts as an 8 (since N3b2 a new one is born at -g3).
+    hooks::PROMOTION.with(|c| c.set(false));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Drive").join("ponte-sync.ponte");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -481,6 +557,7 @@ fn alone() -> (tempfile::TempDir, Store, PathBuf) {
         .unwrap();
     a.import_capture(&crate::model::sample_capture()).unwrap();
     sync(&mut a);
+    on();
     let report = sync(&mut a);
     assert!(report.promoted, "{:?}", report.promotion_wait);
     (dir, a, path)
@@ -568,7 +645,7 @@ fn f3_0_refs_round_trip() {
     let uid = entry.uid.clone();
     let expected = refs.clone();
     sync(&mut a);
-    let copy = copy_at(&sharedfolder::nine_path(&path));
+    let copy = copy_at(&sharedfolder::g3_path(&path));
     let journal = copy
         .payload
         .journal
@@ -877,28 +954,6 @@ fn forget_f3_config_fields(store: &mut Store) {
         .unwrap();
 }
 
-/// Exchanges `store` with only the configured path `only`, as a Ponte of
-/// F2b would: the files written there and the guard are left at 9/1, the
-/// floor at (9, 1), and the configuration without the fields of F3.
-fn exchange_as_f2b(t: &mut Mirrors, who: &str, only: &Path) {
-    let store = if who == "a" { &mut t.a } else { &mut t.b };
-    let full = store.load_intranet_config().unwrap();
-    let mut narrow = full.clone();
-    narrow.folder_files = vec![only.display().to_string()];
-    store.save_intranet_config(&narrow).unwrap();
-    sync(store);
-    let mut after = store.load_intranet_config().unwrap();
-    after.folder_files = full.folder_files;
-    store.save_intranet_config(&after).unwrap();
-    forget_f3_config_fields(store);
-    sharedfolder::reseal_for_test(&sharedfolder::nine_path(only), KEY, 1, |_, _| {}).unwrap();
-    let guard = guard_of(t, who);
-    if guard.exists() {
-        sharedfolder::reseal_for_test(&guard, KEY, 1, |_, _| {}).unwrap();
-    }
-    t.set_floor(who, 1);
-}
-
 /// Review F3.0a1, finding 3. Two mirrors parted at 9/1: a Ponte of F2b on
 /// A moved the pendrive and A's guard two revisions ahead (two tasks),
 /// while another device took only the Drive to 9/2, at a lower revision.
@@ -911,40 +966,48 @@ fn exchange_as_f2b(t: &mut Mirrors, who: &str, only: &Path) {
 ///
 /// Red on 5553b64: the revision check (Drive below A's revision) stops
 /// every exchange at the same point, forever.
+///
+/// N3b2: the other device takes the Drive to its destination `-g3`; the
+/// pendrive's 9/1 (at `-formato9`) is a donor of A's move to it. The two
+/// pendrive exchanges are made before the folder is taken back to 9/1.
 #[test]
 fn f3_0a_higher_local_9_1_revision_does_not_block_the_move_to_9_2() {
     let mut t = mirrors();
-    t.as_f2b();
-    forget_f3_config_fields(&mut t.a);
-    forget_f3_config_fields(&mut t.b);
     let [drive, pendrive] = t.nines();
     let start = t.a.load_intranet_config().unwrap().synced_revision;
-    let pendrive_name = t.paths[1].clone();
+    let mut narrow = t.a.load_intranet_config().unwrap();
+    let both = narrow.folder_files.clone();
+    narrow.folder_files = vec![t.paths[1].display().to_string()];
+    t.a.save_intranet_config(&narrow).unwrap();
     for title in ["Primeira do pendrive", "Segunda do pendrive"] {
         let mut task = crate::tasks::Task::blank(None);
         task.title = title.into();
         t.a.save_task(&task).unwrap();
-        exchange_as_f2b(&mut t, "a", &pendrive_name);
+        sync(&mut t.a);
     }
-    assert_eq!(level(&pendrive), 1);
+    let mut cfg = t.a.load_intranet_config().unwrap();
+    cfg.folder_files = both.clone();
+    t.a.save_intranet_config(&cfg).unwrap();
+    t.as_f2b();
+    forget_f3_config_fields(&mut t.a);
+    forget_f3_config_fields(&mut t.b);
+    let pendrive_nine = sharedfolder::nine_path(&t.paths[1]);
+    assert_eq!(level(&pendrive_nine), 1);
     let local = t.a.load_intranet_config().unwrap().synced_revision;
-    assert_eq!(copy_at(&pendrive).header.revision, local);
+    assert_eq!(copy_at(&pendrive_nine).header.revision, local);
     assert!(local >= start + 2, "{start} {local}");
-    // B (updated) takes only the Drive to 9/2, with nothing new.
+    // B (updated) takes only the Drive to its destination, with nothing new.
     let mut narrow = t.b.load_intranet_config().unwrap();
-    let both = narrow.folder_files.clone();
     narrow.folder_files = vec![t.paths[0].display().to_string()];
     t.b.save_intranet_config(&narrow).unwrap();
     sync(&mut t.b);
-    narrow.folder_files = both;
-    let _ = narrow;
     assert_eq!(level(&drive), F3_LEVEL);
     let on_drive = copy_at(&drive).header.revision;
     assert!(on_drive < local, "Drive {on_drive}, A {local}");
     let older_drive = std::fs::read(&drive).unwrap();
 
     let moved = try_sync(&mut t.a);
-    let report = moved.unwrap_or_else(|e| panic!("A moves to 9/2: {e}"));
+    let report = moved.unwrap_or_else(|e| panic!("A moves to -g3: {e}"));
     assert_eq!(t.floor("a"), (9, F3_LEVEL));
     let titles: Vec<String> =
         t.a.list_tasks()
@@ -964,7 +1027,8 @@ fn f3_0a_higher_local_9_1_revision_does_not_block_the_move_to_9_2() {
         copy_at(&drive).content_identity(),
         copy_at(&pendrive).content_identity()
     );
-    // Same level now: an older 9/2 is a stale cloud copy, refused.
+    // Same level now: an older copy of the destination is a stale cloud
+    // copy, refused.
     let now = t.a.load_intranet_config().unwrap().synced_revision;
     assert_eq!(copy_at(&drive).header.revision, now);
     std::fs::write(&drive, &older_drive).unwrap();
@@ -1040,7 +1104,7 @@ fn f3_0a_old_merged_entry_then_new_edit_of_the_same_task_without_a_card() {
         a.list_sync_conflicts().unwrap()
     );
     assert_eq!(current(&a).title, "Edição depois da atualização");
-    let copy = copy_at(&sharedfolder::nine_path(&path));
+    let copy = copy_at(&sharedfolder::g3_path(&path));
     let there = copy
         .payload
         .snapshot
@@ -1074,42 +1138,43 @@ fn f3_0a_first_link_records_the_level_read_before_a_later_path_fails() {
         ],
     ))
     .unwrap();
-    assert!(try_sync(&mut c).is_err(), "the damaged path stops it");
+    // Since N3b2 (design 3a) an old name that does not open never stops
+    // the exchange (kept aside, then the stub): whatever the result, the
+    // level read is recorded.
+    let _ = try_sync(&mut c);
     assert_eq!(t.floor("c"), (9, F3_LEVEL), "the 9/2 read is recorded");
 }
 
-/// Review F3.0a1, finding 5 (no 9/2 confirmed). An exchange with nothing
-/// new on 9/1 mirrors whose every rewrite fails with an ordinary error:
-/// no 9/2 of the folder is confirmed, so the guard is not written at 9/2
-/// either (the floor stays (9, 1), and a guard above it would say a level
-/// no mirror has). Then a Ponte of F2b moves a mirror ahead: it is the
-/// base, as any newer 9/1 is while the floor is (9, 1).
+/// Review F3.0a1, finding 5 (no 9/2 confirmed). An exchange on 9/1
+/// mirrors whose every write fails with an ordinary error: no copy of this
+/// build's level is confirmed, so the guard is not written at it either
+/// (the floor stays (9, 1), and a guard above it would say a level no
+/// mirror has). Then a Ponte of F2b moves a mirror ahead: it is the base,
+/// as any newer 9/1 is while the floor is (9, 1).
 ///
 /// Red on 5553b64: the guard is rewritten at 9/2.
+///
+/// N3b2: the writes that fail are those of the destinations `-g3` (the
+/// rise from a 9 below level 3); read-only files no longer stop it.
 #[test]
-// Windows files: read-only is only ever set back to writable here.
-#[allow(clippy::permissions_set_readonly_false)]
 fn f3_0a_guard_stays_9_1_while_no_9_2_mirror_is_confirmed() {
     let mut t = mirrors();
     t.as_f2b();
-    let nines = t.nines();
+    let nines = t.old_nines();
+    let destinations = t.nines();
     let guard = guard_of(&t, "a");
     assert_eq!(level(&guard), 1);
-    let set_readonly = |on: bool| {
-        for path in &nines {
-            let mut permissions = std::fs::metadata(path).unwrap().permissions();
-            permissions.set_readonly(on);
-            std::fs::set_permissions(path, permissions).unwrap();
-        }
-    };
-    set_readonly(true);
+    failing_renames(destinations.to_vec());
     let failed = try_sync(&mut t.a);
-    set_readonly(false);
-    let failed = failed.unwrap_or_else(|e| panic!("nothing new: not an error ({e})"));
-    assert_eq!(failed.unwritten.len(), 2, "{:?}", failed.notes);
+    hooks::BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+    assert!(
+        destinations.iter().all(|d| !d.exists()),
+        "the rise did not happen: {:?}",
+        failed.map(|r| r.notes)
+    );
     assert_eq!((level(&nines[0]), level(&nines[1])), (1, 1));
     assert_eq!(t.floor("a"), (9, 1));
-    assert_eq!(level(&guard), 1, "no 9/2 confirmed: the guard stays 9/1");
+    assert_eq!(level(&guard), 1, "no 9/3 confirmed: the guard stays 9/1");
     // A Ponte of F2b moves a mirror ahead.
     sharedfolder::reseal_for_test(&nines[0], KEY, 1, |header, payload| {
         header.revision += 1;
@@ -1124,7 +1189,10 @@ fn f3_0a_guard_stays_9_1_while_no_9_2_mirror_is_confirmed() {
         t.a.list_documents("").unwrap()[0].title,
         "Título gravado pela F2b"
     );
-    assert_eq!((level(&nines[0]), level(&nines[1])), (F3_LEVEL, F3_LEVEL));
+    assert_eq!(
+        (level(&destinations[0]), level(&destinations[1])),
+        (F3_LEVEL, F3_LEVEL)
+    );
     assert_eq!(t.floor("a"), (9, F3_LEVEL));
 }
 
@@ -1140,8 +1208,14 @@ fn f3_0a_authenticated_9_2_guard_raises_the_floor_before_the_base_is_chosen() {
     let mut t = mirrors();
     t.as_f2b();
     let guard = guard_of(&t, "a");
-    sharedfolder::reseal_for_test(&guard, KEY, F3_LEVEL, |_, _| {}).unwrap();
-    let [n1, _] = t.nines();
+    // A guard of this build's level (N3b2: of the destination `-g3`).
+    sharedfolder::reseal_for_test(&guard, KEY, F3_LEVEL, |header, payload| {
+        header.destino = 3;
+        header.schema_version = crate::storage::LIBRARY_SCHEMA as _;
+        payload.snapshot.schema_version = crate::storage::SCHEMA_VERSION as _;
+    })
+    .unwrap();
+    let [n1, _] = t.old_nines();
     let title = t.a.list_documents("").unwrap()[0].title.clone();
     sharedfolder::reseal_for_test(&n1, KEY, 1, |header, payload| {
         header.revision += 1;

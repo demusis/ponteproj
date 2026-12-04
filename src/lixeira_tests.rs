@@ -106,7 +106,8 @@ struct Folder {
 /// finds on its first opening of a 0.51.0 library). X and Y are in both
 /// libraries, X in the Lixeira on both.
 fn folder(promotion: bool) -> Folder {
-    on(promotion);
+    // The folder starts as an 8 (since N3b2 a new one is born at -g3).
+    on(false);
     let dir = tempfile::tempdir().unwrap();
     let drive = dir.path().join("Drive").join("ponte-sync.ponte");
     std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
@@ -123,6 +124,7 @@ fn folder(promotion: bool) -> Folder {
     let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
     b.save_intranet_config(&config("Notebook", files)).unwrap();
     sync(&mut b);
+    on(promotion);
     if promotion {
         assert!(sync(&mut a).promoted, "A promotes");
         sync(&mut b);
@@ -460,7 +462,7 @@ fn lixeira_old_copy_purge_already_done_is_no_card() {
     let xa = x_of(&a);
     a.purge_trash_item(target(xa)).unwrap();
     sync(&mut a);
-    let nine = sharedfolder::nine_path(&drive);
+    let nine = sharedfolder::g3_path(&drive);
     let copy = match sharedfolder::read_any(&nine, KEY).unwrap() {
         Some(sharedfolder::Found::Copy(copy)) => copy,
         _ => panic!("no 9"),

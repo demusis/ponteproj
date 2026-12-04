@@ -226,10 +226,13 @@ fn two_files() -> (tempfile::TempDir, PathBuf, PathBuf, Store, Store) {
     let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
     a.save_intranet_config(&config("Casa")).unwrap();
     a.import_capture(&crate::model::sample_capture()).unwrap();
+    // The folder starts as an 8 (since N3b2 a new one is born at -g3).
+    crate::idents::hooks::PROMOTION.with(|c| c.set(false));
     sync(&mut a);
     let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
     b.save_intranet_config(&config("Trabalho")).unwrap();
     sync(&mut b);
+    crate::idents::hooks::PROMOTION.with(|c| c.set(true));
     assert!(sync(&mut a).promoted);
     sync(&mut b);
     sync(&mut a);

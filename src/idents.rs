@@ -144,7 +144,34 @@ pub fn check(
         }
         return Ok(());
     }
+    check_trash(snapshot)?;
     check_triples(snapshot)
+}
+
+/// As linhas da Lixeira como a tabela as aceita (N3b2): um tipo conhecido, o
+/// uid exatamente nos tipos endereçados por ele, e passagem e apelidos sem
+/// espaços. Uma linha fora disso recusaria a adoção inteira.
+fn check_trash(snapshot: &crate::intranet::CabinetSnapshot) -> Result<()> {
+    const BY_UID: [&str; 3] = ["project", "category", "resource_use"];
+    const OTHERS: [&str; 5] = ["document", "capture", "task", "attachment", "saiop"];
+    let word = |text: &str| !text.is_empty() && !text.chars().any(char::is_whitespace);
+    for row in &snapshot.trash {
+        let by_uid = BY_UID.contains(&row.kind.as_str());
+        let fits = (by_uid || OTHERS.contains(&row.kind.as_str()))
+            && row
+                .uid
+                .as_deref()
+                .map_or(!by_uid, |uid| by_uid && word(uid))
+            && (row.passage.is_empty() || word(&row.passage))
+            && row.aliases.iter().all(|alias| word(alias));
+        if !fits {
+            return Err(broken(format!(
+                "linha da Lixeira fora do lugar ({} {})",
+                row.kind, row.item_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The triples of [`check`] alone (a portable copy may carry them without

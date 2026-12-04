@@ -1,7 +1,7 @@
 //! O contrato de entrada, a descoberta do destino de uma pasta e a regra do
 //! piso (desenho do fechamento §1.2, §1.4 e §1.7, etapa N3b1): funções puras
-//! sobre a pasta. Nada aqui grava, e a descoberta e o piso ainda não estão
-//! ligados à troca (N3b2).
+//! sobre a pasta. Nada aqui grava; a troca (N3b2) usa [`descobrir`], que
+//! guarda o que abriu para não abrir de novo.
 //!
 //! O destino 1 é `<raiz>.ponte` (formato 8), o 2 é `<raiz>-formato9.ponte`
 //! e o destino N, de 3 em diante, é `<raiz>-g<N>.ponte`.
@@ -198,6 +198,32 @@ pub fn discover(
     senha_nova_desde_a_ultima_troca: bool,
     selecao: &Selecao<'_>,
 ) -> Descoberta {
+    descobrir(
+        pasta,
+        raiz,
+        senha,
+        &|| senha_nova_desde_a_ultima_troca,
+        selecao,
+        &mut Lidos::new(),
+    )
+}
+
+/// O que a descoberta abriu, por caminho: a troca usa sem abrir de novo.
+pub type Lidos = std::collections::BTreeMap<PathBuf, Result<Option<Found>>>;
+
+/// [`discover`] para a troca: a regra do V1 só pergunta `senha_nova` (que lê
+/// a guarda) quando um destino acima do piso aparece, e cada arquivo aberto
+/// fica em `lidos`.
+pub(crate) fn descobrir(
+    pasta: &Path,
+    raiz: &str,
+    senha: &str,
+    senha_nova: &dyn Fn() -> bool,
+    selecao: &Selecao<'_>,
+    lidos: &mut Lidos,
+) -> Descoberta {
+    let resposta = std::cell::OnceCell::new();
+    let senha_nova = || *resposta.get_or_init(senha_nova);
     let nomes = match nomes_da_pasta(pasta) {
         Ok(nomes) => nomes,
         Err(error) => {
@@ -220,9 +246,11 @@ pub fn discover(
             // que não abre nunca para nada.
             NomeDeDestino::Outro => {
                 if antigos.iter().any(|a| a.eq_ignore_ascii_case(&nome)) {
-                    if let Ok(Some(Found::Moved { header, moved_to })) = abrir(&caminho, senha) {
-                        listagem.anunciar(raiz, &header, &moved_to, selecao);
+                    let lido = abrir(&caminho, senha);
+                    if let Ok(Some(Found::Moved { header, moved_to })) = &lido {
+                        listagem.anunciar(raiz, header, moved_to, selecao);
                     }
+                    lidos.insert(caminho, lido);
                 }
             }
             NomeDeDestino::Destino(destino) => {
@@ -233,23 +261,23 @@ pub fn discover(
                 let situacao = if mais_novo {
                     Situacao::MaisNovo
                 } else {
-                    match abrir(&caminho, senha) {
-                        Ok(Some(Found::Copy(copia))) => situacao_da_copia(
-                            destino,
-                            copia,
-                            senha_nova_desde_a_ultima_troca,
-                            selecao,
-                        ),
+                    let lido = abrir(&caminho, senha);
+                    let situacao = match &lido {
+                        Ok(Some(Found::Copy(copia))) => {
+                            situacao_da_copia(destino, copia, &senha_nova, selecao)
+                        }
                         Ok(Some(Found::Moved { header, moved_to })) => {
                             if selecao.linhagem.is_some_and(|l| l != header.lineage) {
                                 Situacao::OutraLinhagem
                             } else {
-                                listagem.anunciar(raiz, &header, &moved_to, selecao);
+                                listagem.anunciar(raiz, header, moved_to, selecao);
                                 Situacao::Marcador
                             }
                         }
                         Ok(None) | Err(_) => Situacao::NaoAbre,
-                    }
+                    };
+                    lidos.insert(caminho.clone(), lido);
+                    situacao
                 };
                 listagem.arquivos.push(Arquivo {
                     destino,
@@ -279,11 +307,11 @@ pub fn discover(
 /// O que é uma cópia autenticada achada no nome do destino `destino`.
 fn situacao_da_copia(
     destino: u32,
-    copia: Copy,
-    senha_nova: bool,
+    copia: &Copy,
+    senha_nova: &dyn Fn() -> bool,
     selecao: &Selecao<'_>,
 ) -> Situacao {
-    let header = copia.header;
+    let header = &copia.header;
     let no_contrato = header.format == FORMAT_9
         && header.level == NIVEL_DESTINO
         && contract(header.format, header.level).is_some_and(|c| {
@@ -300,10 +328,10 @@ fn situacao_da_copia(
         Situacao::ForaDoContrato
     } else if destino < selecao.piso.destino {
         Situacao::Anterior
-    } else if !senha_nova && destino > selecao.piso.destino.max(PRIMEIRO_DESTINO) {
+    } else if destino > selecao.piso.destino.max(PRIMEIRO_DESTINO) && !senha_nova() {
         Situacao::SemSenhaNova
     } else {
-        Situacao::Copia(Box::new(header))
+        Situacao::Copia(Box::new(header.clone()))
     }
 }
 
@@ -331,6 +359,19 @@ fn sem_sufixo(stem: &str) -> Option<(&str, u32)> {
     match destination_of(candidata, &format!("{stem}.ponte")) {
         NomeDeDestino::Destino(destino) => Some((candidata, destino)),
         _ => None,
+    }
+}
+
+/// O nome de `path` sem sufixo de destino, sem prova nenhuma: só para uma
+/// mensagem (o celular, que não lista a pasta).
+pub fn bare_root(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match sem_sufixo(&stem) {
+        Some((raiz, _)) => raiz.to_owned(),
+        None => stem,
     }
 }
 

@@ -11,7 +11,7 @@ use crate::idents::hooks;
 use crate::intranet::{
     FolderSyncReport, IntranetConfig, IntranetMode, IntranetMutation, RpcRequest, RpcResponse,
 };
-use crate::sharedfolder::{self, Found, JournalEntry};
+use crate::sharedfolder::{self, g3_path, Found, JournalEntry};
 use crate::storage::Store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -152,7 +152,9 @@ struct Two {
 }
 
 fn two_named(name: &str) -> Two {
-    on();
+    // The folder as 0.53 leaves it: an 8 (since N3b2 a new folder is born
+    // at its destination, m8).
+    hooks::PROMOTION.with(|c| c.set(false));
     let dir = tempfile::tempdir().unwrap();
     let drive = dir.path().join("Drive").join(name);
     std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
@@ -168,6 +170,7 @@ fn two_named(name: &str) -> Two {
         .unwrap();
     let join = sync(&mut b);
     assert!(!join.promoted, "a computer joining never promotes");
+    on();
     Two { dir, drive, a, b }
 }
 
@@ -176,8 +179,9 @@ fn two() -> Two {
 }
 
 impl Two {
+    /// The file the folder rises to (N3b2: its destination `-g3`).
     fn nine(&self) -> PathBuf {
-        sharedfolder::nine_path(&self.drive)
+        g3_path(&self.drive)
     }
     fn lineage(&self) -> String {
         self.a.load_intranet_config().unwrap().folder_lineage
@@ -283,7 +287,10 @@ fn f2b_b1_divergent_merge_with_a_reused_row() {
     let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
     a.save_intranet_config(&folder_config("Casa", both.clone()))
         .unwrap();
+    // The folders start as 8 (a new one is born at -g3 since N3b2).
+    hooks::PROMOTION.with(|c| c.set(false));
     sync(&mut a);
+    on();
     assert!(sync(&mut a).promoted, "both folders promoted");
     let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
     b.save_intranet_config(&folder_config("Trabalho", both.clone()))
@@ -344,7 +351,7 @@ fn f2b_b1_divergent_merge_with_a_reused_row() {
         "X's identity is held by no row"
     );
     assert_eq!(
-        triples(&sharedfolder::nine_path(&drive)).get(&("document".to_owned(), y_after)),
+        triples(&g3_path(&drive)).get(&("document".to_owned(), y_after)),
         Some(&ident_y)
     );
 }
@@ -659,8 +666,8 @@ fn f2b_b8_first_9_revision_is_coherent() {
     let Some(Found::Moved { header, moved_to }) = stub else {
         panic!("a stub at the old name")
     };
-    assert_eq!(header.format, 9);
-    assert_eq!(moved_to, "ponte-sync-formato9.ponte");
+    assert_eq!((header.format, header.level, header.destino), (9, 3, 3));
+    assert_eq!(moved_to, "ponte-sync-g3.ponte");
 }
 
 // -------------------------------------------------------------- B9–B15 --
@@ -670,7 +677,7 @@ fn f2b_b8_first_9_revision_is_coherent() {
 #[test]
 fn f2b_b9_an_existing_formato9_name_that_is_8_blocks_promotion() {
     let mut t = two_named("registro.ponte");
-    let nine = t.nine();
+    let nine = sharedfolder::nine_path(&t.drive);
     assert!(nine.ends_with("registro-formato9.ponte"));
     std::fs::copy(&t.drive, &nine).unwrap();
     let before = (
@@ -915,7 +922,8 @@ fn f2b_b15_old_writer_over_the_stub() {
 // ------------------------------------------------------------- B16–B19 --
 
 /// B16. An empty folder lineage is promoted with zero triples and a
-/// non-empty epoch, and a second computer adopts it.
+/// non-empty epoch, and a second computer adopts it. Since N3b2 (m8) the
+/// empty folder is born at its destination `-g3` in the first exchange.
 #[test]
 fn f2b_b16_empty_library_round_trips_as_9() {
     on();
@@ -927,8 +935,7 @@ fn f2b_b16_empty_library_round_trips_as_9() {
     a.save_intranet_config(&folder_config("Casa", files.clone()))
         .unwrap();
     sync(&mut a);
-    assert!(sync(&mut a).promoted);
-    let nine = sharedfolder::nine_path(&drive);
+    let nine = g3_path(&drive);
     let copy = copy_at(&nine);
     assert!(copy.payload.snapshot.idents.is_empty(), "zero triples");
     assert!(!copy.payload.snapshot.ident_epoch.is_empty());
@@ -1163,7 +1170,10 @@ fn f2b_b24_unreachable_folder_stops() {
     let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
     a.save_intranet_config(&folder_config("Casa", both))
         .unwrap();
+    // The folders start as 8 (a new one is born at -g3 since N3b2).
+    hooks::PROMOTION.with(|c| c.set(false));
     sync(&mut a);
+    on();
     std::fs::remove_dir_all(pen.parent().unwrap()).unwrap();
     let before = std::fs::read(&drive).unwrap();
     // Nothing to do: the exchange ends well and says why the folder waits.
@@ -1174,6 +1184,7 @@ fn f2b_b24_unreachable_folder_stops() {
     assert!(error.contains("Pendrive"), "{error}");
     assert_eq!(std::fs::read(&drive).unwrap(), before);
     assert!(!sharedfolder::nine_path(&drive).exists(), "the 9 waits");
+    assert!(!g3_path(&drive).exists(), "the 9 waits");
 }
 
 // ------------------------------------------------------------- B25–B29 --

@@ -290,7 +290,7 @@ fn idents_stable(store: &Store) -> Result<bool> {
         crate::intranet::IntranetMode::Local | crate::intranet::IntranetMode::Host => true,
         crate::intranet::IntranetMode::Client => config.synced_revision > 0,
         crate::intranet::IntranetMode::SharedFolder => {
-            config.synced_level >= crate::sharedfolder::LEVEL
+            config.synced_level >= crate::sharedfolder::PROOF_LEVEL
         }
     })
 }

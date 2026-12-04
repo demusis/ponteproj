@@ -62,7 +62,9 @@ struct Two {
 }
 
 fn two_named(name: &str) -> Two {
-    on();
+    // The folder as 0.53 leaves it: an 8 (since N3b2 a new folder is born
+    // at its destination, m8).
+    hooks::PROMOTION.with(|c| c.set(false));
     let dir = tempfile::tempdir().unwrap();
     let drive = dir.path().join("Drive").join(name);
     std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
@@ -76,6 +78,7 @@ fn two_named(name: &str) -> Two {
     b.save_intranet_config(&folder_config("Trabalho", files))
         .unwrap();
     sync(&mut b);
+    on();
     Two { dir, drive, a, b }
 }
 
@@ -90,8 +93,9 @@ fn promoted() -> Two {
     t
 }
 
+/// The file the folder rises to (N3b2: its destination `-g3`).
 fn nine(t: &Two) -> PathBuf {
-    sharedfolder::nine_path(&t.drive)
+    sharedfolder::g3_path(&t.drive)
 }
 
 fn entry(
@@ -378,8 +382,11 @@ fn f2b_r03_two_mirrors_end_with_their_9_and_stub_or_stay_8() {
     a.save_intranet_config(&folder_config("Casa", both))
         .unwrap();
     a.import_capture(&crate::model::sample_capture()).unwrap();
+    // The folders start as 8 (a new one is born at -g3 since N3b2).
+    hooks::PROMOTION.with(|c| c.set(false));
     sync(&mut a);
-    let pen_nine = sharedfolder::nine_path(&pen);
+    on();
+    let pen_nine = sharedfolder::g3_path(&pen);
     fail_publishing(pen_nine.clone());
     // Whatever the first mirror got, the exchange does not declare success
     // and the second keeps its 8.
@@ -391,7 +398,7 @@ fn f2b_r03_two_mirrors_end_with_their_9_and_stub_or_stay_8() {
     let _ = try_sync(&mut a);
     for path in [&drive, &pen] {
         assert!(is_stub(path), "{} has its stub", path.display());
-        assert_eq!(format_of(&sharedfolder::nine_path(path)), 9);
+        assert_eq!(format_of(&sharedfolder::g3_path(path)), 9);
     }
 }
 
@@ -614,15 +621,15 @@ fn f2b_r10_a_reserved_name_of_another_library_stops() {
         vec![elsewhere.display().to_string()],
     ))
     .unwrap();
+    // Born at its destination (m8, N3b2).
     sync(&mut x);
-    assert!(sync(&mut x).promoted);
-    std::fs::copy(sharedfolder::nine_path(&elsewhere), nine(&t)).unwrap();
+    std::fs::copy(sharedfolder::g3_path(&elsewhere), nine(&t)).unwrap();
     t.a.save_note(t.a.list_documents("").unwrap()[0].id, "Nota que espera")
         .unwrap();
     let before = std::fs::read(&t.drive).unwrap();
     let error = try_sync(&mut t.a).unwrap_err().to_string();
     assert!(
-        error.contains("registro-formato9.ponte") && error.contains("renomeie-o"),
+        error.contains("registro-g3.ponte") && error.contains("renomeie-o"),
         "{error}"
     );
     assert_eq!(std::fs::read(&t.drive).unwrap(), before);
@@ -632,7 +639,9 @@ fn f2b_r10_a_reserved_name_of_another_library_stops() {
 // ---------------------------------------------------------------- F2B-11 --
 
 /// F2B-11. A library that once served the protocol V2 (origin `host`)
-/// starts a new folder: the folder is promoted all the same.
+/// starts a new folder: the folder is promoted all the same. Since N3b2
+/// (m8) a new folder is born at its destination `-g3` in the first
+/// exchange, with the stamp: no later rise to report.
 #[test]
 fn f2b_r11_a_library_that_served_v2_still_promotes_a_folder() {
     on();
@@ -648,7 +657,9 @@ fn f2b_r11_a_library_that_served_v2_still_promotes_a_folder() {
         .save_intranet_config(&folder_config("Casa", vec![drive.display().to_string()]))
         .unwrap();
     sync(&mut store);
-    let report = sync(&mut store);
-    assert!(report.promoted, "{:?}", report.promotion_wait);
+    let born = crate::sharedfolder::read_header(&crate::sharedfolder::g3_path(&drive))
+        .unwrap()
+        .unwrap();
+    assert_eq!((born.format, born.level), (9, crate::sharedfolder::LEVEL));
     assert_eq!(origin(&store).0, "stamped");
 }

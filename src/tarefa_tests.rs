@@ -788,7 +788,7 @@ fn rev3_leaves_through_the_old_copy_replay() {
     use crate::intranet::IntranetMutation;
     use crate::sharedfolder;
     let mut p = pair();
-    let nine = sharedfolder::nine_path(&p.drive);
+    let nine = sharedfolder::g3_path(&p.drive);
     let copy = match sharedfolder::read_any(&nine, KEY).unwrap() {
         Some(sharedfolder::Found::Copy(copy)) => copy,
         _ => panic!("no 9"),

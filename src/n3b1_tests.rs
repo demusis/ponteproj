@@ -281,8 +281,8 @@ fn n3b_only_a_finished_copy_in_its_own_name_is_offered() {
         panic!("listada")
     };
     assert_eq!(open.oferecido, None);
-    // Os leitores de hoje continuam recusando o nível 3.
-    assert!(sharedfolder::read_header(&at(folder, "ponte-sync-g3.ponte")).is_err());
+    // Os leitores de nível 2 continuam recusando o nível 3.
+    assert!(sharedfolder::read_header_as(&at(folder, "ponte-sync-g3.ponte"), 9, 2).is_err());
 }
 
 #[test]
@@ -518,11 +518,12 @@ fn n3b_g_suffix_lowercase_not_onedrive_copy_for_0_53() {
 
 // ------------------------------------------------------- nothing written --
 
-/// Nada novo é gravado: o cabeçalho, o retrato e o piso de hoje não levam
-/// os campos novos.
+/// Desde a N3b2 o 9 é gravado no nível 3, no destino 3, e a Lixeira leva a
+/// passagem; nada do que é da F4b e da F4c (marcas, exclusões) nem `subida`
+/// fora de uma subida.
 #[test]
 fn n3b1_writes_nothing_new() {
-    assert_eq!(sharedfolder::LEVEL, 2);
+    assert_eq!(sharedfolder::LEVEL, 3);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ponte-sync-formato9.ponte");
     let payload = sharedfolder::Payload {
@@ -540,8 +541,8 @@ fn n3b1_writes_nothing_new() {
     )
     .unwrap();
     let line = String::from_utf8(sharedfolder::header_line(&path).unwrap().unwrap()).unwrap();
-    assert!(!line.contains("destino") && !line.contains("em_preparo"));
-    assert_eq!((written.destino, written.level), (0, 2));
+    assert!(line.contains("destino") && !line.contains("em_preparo"));
+    assert_eq!((written.destino, written.level), (3, 3));
     let mut store = Store::open(&dir.path().join("a.sqlite3")).unwrap();
     let doc = store
         .import_capture(&crate::model::sample_capture())
@@ -556,9 +557,12 @@ fn n3b1_writes_nothing_new() {
     for key in ["manual_high", "purged", "subida"] {
         assert!(json.get(key).is_none(), "{key}");
     }
-    for key in ["uid", "passage", "aliases"] {
+    for key in ["uid", "aliases"] {
         assert!(json["trash"][0].get(key).is_none(), "{key}");
     }
+    assert!(json["trash"][0]["passage"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty()));
     let floors = dir.path().join("formato-minimo.json");
     crate::formatfloor::raise(&floors, LINEAGE, floor(0)).unwrap();
     assert!(!std::fs::read_to_string(floors).unwrap().contains("destino"));
@@ -607,15 +611,25 @@ fn n3b_trash_row_passage_kept_on_apply() {
     let first = row(carried.item_id);
     assert_eq!(first.2, "passagem-de-teste");
     assert_eq!(first.3, "apelido-um apelido-dois");
+    // Desde a N3b2 a passagem da origem vem na linha e é a que fica.
     let second = row(plain.item_id);
-    let ident = crate::idents::ident_of(&b.conn, &plain.kind, plain.item_id)
+    assert!(!plain.passage.is_empty());
+    assert_eq!(second.2, plain.passage);
+    assert_eq!(second.3, "");
+    // Sem passagem (uma cópia de antes dela), é a de legado, daqui.
+    let mut old = snapshot.clone();
+    old.trash[1].passage.clear();
+    let mut c = Store::open(&dir.path().join("c.sqlite3")).unwrap();
+    c.apply_snapshot(&old, |_, _| unreachable!(), |_| unreachable!())
+        .unwrap();
+    let ident = crate::idents::ident_of(&c.conn, &plain.kind, plain.item_id)
         .unwrap()
         .unwrap();
+    let rows = trash_table(&c);
     assert_eq!(
-        second.2,
+        rows.iter().find(|r| r.1 == plain.item_id).unwrap().2,
         crate::storage::legacy_passage(&plain.kind, &ident, &plain.deleted_at)
     );
-    assert_eq!(second.3, "");
 }
 
 // ----------------------------------------------------------- session gate --

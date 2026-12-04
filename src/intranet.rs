@@ -571,8 +571,8 @@ pub struct TrashRow {
     /// `None` for a task without document (and its attachments).
     pub document_id: Option<i64>,
     pub deleted_at: String,
-    /// O uid, nos tipos endereçados por uid (F6a). Os quatro campos
-    /// abaixo ficam vazios, e fora do arquivo, no que esta etapa grava.
+    /// O uid, nos tipos endereçados por uid (F6a): exatamente neles
+    /// (`idents::check` confere antes do CHECK da tabela).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
     /// A passagem pela Lixeira (RF9); vazia numa cópia de antes dela.
@@ -3509,18 +3509,33 @@ impl Store {
             });
         }
 
+        // A library still at 21 (left so by an older Ponte) has none of the
+        // columns of N3b1: its rows go as the legacy ones they are.
+        let n3b1_columns: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trash') WHERE name='passage')",
+            [],
+            |r| r.get(0),
+        )?;
         let trash = self
             .conn
-            .prepare("SELECT kind,item_id,document_id,deleted_at FROM trash ORDER BY kind,item_id")?
+            .prepare(if n3b1_columns {
+                "SELECT kind,item_id,document_id,deleted_at,uid,passage,aliases FROM trash ORDER BY kind,item_id"
+            } else {
+                "SELECT kind,item_id,document_id,deleted_at,NULL,'','' FROM trash ORDER BY kind,item_id"
+            })?
             .query_map([], |r| {
                 Ok(TrashRow {
                     kind: r.get(0)?,
                     item_id: r.get(1)?,
                     document_id: r.get(2)?,
                     deleted_at: r.get(3)?,
-                    uid: None,
-                    passage: String::new(),
-                    aliases: Vec::new(),
+                    uid: r.get(4)?,
+                    passage: r.get(5)?,
+                    aliases: r
+                        .get::<_, String>(6)?
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5122,7 +5137,7 @@ impl Store {
                     Ok(RpcResponse::Snapshot(snap)) => {
                         // Checked before anything is translated against it.
                         crate::idents::check(&snap, None)?;
-                        store.note_host_level(&cfg, crate::sharedfolder::LEVEL);
+                        store.note_host_level(&cfg, snapshot_level(&snap));
                         Ok(Some(snap))
                     }
                     Ok(RpcResponse::Error { message }) => bail!("{message}"),
@@ -5616,12 +5631,10 @@ impl Store {
         if let RpcResponse::Snapshot(snapshot) = &response {
             crate::idents::check(snapshot, None)?;
         }
-        // A snapshot does not say the level, but who answered it to the
-        // envelope of this Ponte speaks at least that one (a lower one
-        // refuses).
+        // A snapshot does not say the level: its schema does (N3b2).
         match &response {
             RpcResponse::UpToDate { level, .. } => self.note_host_level(&cfg, *level),
-            RpcResponse::Snapshot(_) => self.note_host_level(&cfg, crate::sharedfolder::LEVEL),
+            RpcResponse::Snapshot(snapshot) => self.note_host_level(&cfg, snapshot_level(snapshot)),
             _ => {}
         }
         let broken = match &response {
@@ -5789,6 +5802,9 @@ impl Store {
         let here = {
             let mut mine = self.export_snapshot()?;
             mine.revision = snapshot.revision;
+            // The schema says the level of the main computer (N3b2), not
+            // the content.
+            mine.schema_version = snapshot.schema_version;
             content(&mine)?
         };
         if !numbered_here && here == content(snapshot)? && crate::idents::has_idents(&tx)? {
@@ -5930,6 +5946,8 @@ impl Store {
             !key.is_empty(),
             "Informe a senha de sincronização em Ajustes ▸ Equipe e sincronização."
         );
+        use crate::formatfloor::Floor;
+        use sharedfolder::{Descoberta, Situacao, LEVEL, PRIMEIRO_DESTINO};
         let phone = self.folder_role == crate::formatfloor::FolderRole::Phone;
         let paths = cfg.folder_paths();
         let mut report = FolderSyncReport::default();
@@ -5938,181 +5956,234 @@ impl Store {
         // included): a writer compares it, byte for byte, right before it
         // replaces the file (design F2b §3.2).
         let mut expected: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
-        // Copies of format 8 at a configured path, files of format 9 (at a
-        // configured path or beside one), stubs and paths with nothing.
+        // Copies at the old names of each folder (format 8, a 9 below level
+        // 3; on the phone, the files it was given), copies of the current
+        // destination `<raiz>-g<N>` (and the cloud's conflict copies of it),
+        // stubs and configured paths with nothing.
         let mut copies = Vec::new();
         let mut nines: Vec<sharedfolder::Copy> = Vec::new();
         let mut stubs: Vec<(PathBuf, sharedfolder::Header, String)> = Vec::new();
         let mut absent = Vec::new();
-        // The lineages the configured paths hold, in the order of the list.
+        // Old names that do not open: never an obstacle once the destination
+        // gives a base (3a); before it, as before.
+        let mut unreadable: Vec<(PathBuf, anyhow::Error)> = Vec::new();
+        // The lineages the old names hold, in the order of the list.
         let mut seen_lineages: Vec<String> = Vec::new();
-        // First the configured paths themselves.
-        let mut reachable: Vec<(PathBuf, bool)> = Vec::new();
+        let mut mirrors: Vec<Mirror> = Vec::new();
+        // This computer's own last written copy, kept beside the library:
+        // if another member overwrites the folder copy from an old base
+        // (a phone whose Drive app served a cached file, two computers
+        // writing at once), what this computer wrote comes back from here.
+        let guard_path = self.guard_copy_path();
+        let known = (!cfg.folder_lineage.trim().is_empty()).then(|| cfg.folder_lineage.clone());
+        let start_floor = match &known {
+            Some(lineage) => self.floor(lineage)?,
+            None => Floor::default(),
+        };
         for path in &paths {
             let folder = path.parent().context("Caminho de pasta inválido.")?;
             if !folder.is_dir() {
                 report.unreachable.push(path.display().to_string());
                 continue;
             }
-            expected.insert(path.clone(), sharedfolder::header_line(path)?);
-            let mut is_nine = false;
-            let read = sharedfolder::read_any(path, key);
-            // Recorded as soon as it is read (a later path that cannot be
-            // read must not make this device forget a 9 it saw), with the
-            // level of the file read: never more than was seen.
-            let observed = match &read {
-                Ok(Some(Found::Copy(c))) if c.header.format >= sharedfolder::FORMAT_9 => {
-                    Some((c.header.lineage.clone(), c.header.level))
+            if phone {
+                // The phone reads only the files it was given; the first is
+                // the one the person picked, and it never makes a folder (m8).
+                let picked = paths.first() == Some(path);
+                if picked && std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
+                    bail!(
+                        "Crie a pasta num computador com o Ponte atualizado e escolha aqui o arquivo {}.",
+                        crate::folder_health::destination_name(
+                            &sharedfolder::bare_root(path),
+                            PRIMEIRO_DESTINO
+                        )
+                    );
                 }
-                Ok(Some(Found::Moved { header, .. })) => {
-                    Some((header.lineage.clone(), header.level))
-                }
-                _ => None,
-            };
-            if let Some((seen, level)) = observed {
-                // The lineage this exchange takes: the configured one, else
-                // the first one a configured path holds (this one, when no
-                // path before it held any: the first link).
-                let selected = if cfg.folder_lineage.trim().is_empty() {
-                    seen_lineages.first().unwrap_or(&seen)
-                } else {
-                    &cfg.folder_lineage
-                };
-                if seen == *selected {
-                    self.raise_floor(&seen, nine_floor(level))?;
-                }
-            }
-            match read {
-                Ok(Some(Found::Copy(copy))) => {
-                    seen_lineages.push(copy.header.lineage.clone());
-                    if copy.header.format >= sharedfolder::FORMAT_9 {
-                        is_nine = true;
-                        nines.push(copy);
-                    } else {
-                        copies.push(copy);
+                expected.insert(path.clone(), sharedfolder::header_line(path)?);
+                match sharedfolder::read_any(path, key) {
+                    Ok(Some(Found::Copy(copy))) => {
+                        ensure!(
+                            !(picked
+                                && copy.header.format >= sharedfolder::FORMAT_9
+                                && copy.header.level < LEVEL),
+                            "O arquivo da pasta ainda é da versão anterior. Sincronize primeiro um computador com o Ponte atualizado; até lá o trabalho fica guardado aqui."
+                        );
+                        seen_lineages.push(copy.header.lineage.clone());
+                        if copy.header.format >= sharedfolder::FORMAT_9 {
+                            nines.push(copy);
+                        } else {
+                            copies.push(copy);
+                        }
                     }
+                    Ok(Some(Found::Moved { header, moved_to })) => {
+                        seen_lineages.push(header.lineage.clone());
+                        stubs.push((path.clone(), header, moved_to))
+                    }
+                    Ok(None) => absent.push(path.clone()),
+                    // Only the hint: a stub sealed with another password.
+                    Err(_)
+                        if picked
+                            && sharedfolder::read_hint(path).is_some_and(|hint| {
+                                hint.level >= LEVEL && !hint.points_to.is_empty()
+                            }) =>
+                    {
+                        bail!(
+                            "A senha da pasta mudou em outro aparelho. Digite a senha nova e escolha em Ajustes o arquivo {}. {}",
+                            sharedfolder::read_hint(path).unwrap_or_default().points_to,
+                            CLOUD_NOT_DONE
+                        )
+                    }
+                    Err(error) => bail!("{}: {error}", path.display()),
                 }
-                Ok(Some(Found::Moved { header, moved_to })) => {
-                    seen_lineages.push(header.lineage.clone());
-                    stubs.push((path.clone(), header, moved_to))
-                }
-                Ok(None) => absent.push(path.clone()),
-                Err(error) => bail!("{}: {error}", path.display()),
-            }
-            reachable.push((path.clone(), is_nine));
-        }
-        // The lineage of this folder: the one this computer knows, else the
-        // one the first configured path holds (list order), else the one of
-        // the first file of format 9 beside a configured path (the old name
-        // gone), else a new one.
-        let mut lineage = if !cfg.folder_lineage.trim().is_empty() {
-            Some(cfg.folder_lineage.clone())
-        } else {
-            seen_lineages.first().cloned()
-        };
-        // On a computer, for each configured path that is not itself a file
-        // of format 9: (the path, its file of format 9, whether that one is
-        // a 9 of this folder). Classified by what the file says, never by
-        // its name.
-        let mut entries: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
-        // A name of format 9 taken by something that is not a 9 of this
-        // folder: it postpones the promotion, never the exchange.
-        let mut nine_blocked: Vec<String> = Vec::new();
-        for (path, is_nine) in &reachable {
-            if phone || *is_nine {
                 continue;
             }
-            let nine = sharedfolder::nine_path(path);
-            expected.insert(
-                nine.clone(),
-                sharedfolder::header_line(&nine).unwrap_or(None),
-            );
-            let read = if nine.exists() {
-                sharedfolder::read_any(&nine, key)
-            } else {
-                Ok(None)
+            // A computer finds the destination by listing the folder (RF16):
+            // the files that open are read once, here.
+            let raiz = sharedfolder::raiz(path, key);
+            let mut lidos = sharedfolder::Lidos::new();
+            let senha_nova =
+                || sharedfolder::senha_nova_desde_a_ultima_troca(guard_path.as_deref(), key);
+            let selecao = sharedfolder::Selecao {
+                linhagem: known.as_deref(),
+                piso: start_floor,
             };
-            let name = nine
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let mut good = false;
-            match read {
-                Ok(Some(Found::Copy(copy)))
-                    if copy.header.format >= sharedfolder::FORMAT_9
-                        && lineage.as_ref().is_none_or(|l| *l == copy.header.lineage) =>
-                {
-                    lineage.get_or_insert_with(|| copy.header.lineage.clone());
-                    good = true;
-                    nines.push(copy);
+            let listagem = match sharedfolder::descobrir(
+                folder,
+                &raiz,
+                key,
+                &senha_nova,
+                &selecao,
+                &mut lidos,
+            ) {
+                Descoberta::Listada(listagem) => listagem,
+                Descoberta::EspelhoFora(why) => {
+                    report.unreachable.push(path.display().to_string());
+                    report.notes.push(why);
+                    continue;
                 }
-                Ok(None) => {}
-                _ => nine_blocked.push(format!(
-                    "Já existe {name} nesta pasta e não é do formato novo deste acervo; renomeie-o ou retire-o para continuar a atualização"
-                )),
+            };
+            let olds = [
+                folder.join(format!("{raiz}.ponte")),
+                folder.join(format!("{raiz}{}.ponte", sharedfolder::NINE_SUFFIX)),
+            ];
+            for old in &olds {
+                expected.insert(old.clone(), sharedfolder::header_line(old).unwrap_or(None));
+                let read = match lidos.remove(old) {
+                    Some(read) => read,
+                    None => sharedfolder::read_any(old, key),
+                };
+                match read {
+                    Ok(Some(Found::Copy(copy))) => {
+                        seen_lineages.push(copy.header.lineage.clone());
+                        copies.push(copy);
+                    }
+                    Ok(Some(Found::Moved { header, moved_to })) => {
+                        seen_lineages.push(header.lineage.clone());
+                        stubs.push((old.clone(), header, moved_to));
+                    }
+                    Ok(None) if old == path => absent.push(old.clone()),
+                    Ok(None) => {}
+                    Err(error) => unreadable.push((old.clone(), error)),
+                }
             }
-            entries.push((path.clone(), nine, good));
+            mirrors.push(Mirror {
+                raiz,
+                olds,
+                listagem,
+                lidos,
+                destination: PathBuf::new(),
+                state: MirrorState::Absent,
+            });
         }
         ensure!(
-            !(copies.is_empty() && nines.is_empty() && stubs.is_empty() && absent.is_empty()),
+            !(mirrors.is_empty()
+                && copies.is_empty()
+                && nines.is_empty()
+                && stubs.is_empty()
+                && absent.is_empty()),
             "Nenhuma pasta está acessível agora ({}). Conecte o pendrive ou espere a nuvem ficar disponível.",
             report.unreachable.join("; ")
         );
-        let lineage = lineage.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-        // This computer's own last written copy, kept beside the library:
-        // if another member overwrites the folder copy from an old base
-        // (a phone whose Drive app served a cached file, two computers
-        // writing at once), what this computer wrote comes back from here.
-        let guard_path = self.guard_copy_path();
+        // The lineage of this folder: the one this computer knows, else the
+        // one the first old name holds (list order), else the one of a
+        // destination's copy, else a new one.
+        let lineage = known
+            .clone()
+            .or_else(|| seen_lineages.first().cloned())
+            .or_else(|| {
+                mirrors
+                    .iter()
+                    .flat_map(|m| &m.listagem.arquivos)
+                    .find_map(|a| match &a.situacao {
+                        Situacao::Copia(header) => Some(header.lineage.clone()),
+                        _ => None,
+                    })
+            })
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let mut guard_header = guard_path
             .as_ref()
             .and_then(|path| sharedfolder::read_header(path).ok().flatten());
-        // The minimum format this device has seen of this folder: every 9
-        // or stub of it read now raises it at once, before anything else can
-        // stop the exchange (it never goes down). Its level is the highest
-        // of the authenticated files read (the guard's header alone is not
-        // authenticated: it says format 9, never a level).
+        // The minimum format this device has seen of this folder (emenda
+        // 2a): raised by every authenticated copy of it read now (a 9 below
+        // level 3 at an old name, a destination's copy it offers), by the
+        // stubs below level 3, never by a stub of level 3 (a marker); before
+        // anything else can stop the exchange (it never goes down).
+        let floor_of = |h: &sharedfolder::Header| {
+            nine_floor(h.level, if h.level >= LEVEL { h.destino } else { 0 })
+        };
+        let mut seen: Option<Floor> = None;
+        fn see(seen: &mut Option<Floor>, floor: Floor) {
+            *seen = Some(seen.map_or(floor, |s| s.raised_by(floor)));
+        }
+        for header in nines
+            .iter()
+            .chain(copies.iter())
+            .map(|c| &c.header)
+            .filter(|h| h.format >= sharedfolder::FORMAT_9 && (phone || h.level < LEVEL))
+            .chain(stubs.iter().map(|(_, h, _)| h).filter(|h| h.level < LEVEL))
+            .filter(|h| h.lineage == lineage)
+        {
+            see(&mut seen, floor_of(header));
+        }
+        for mirror in &mirrors {
+            for arquivo in &mirror.listagem.arquivos {
+                if let Situacao::Copia(header) = &arquivo.situacao {
+                    if mirror.listagem.oferecido == Some(arquivo.destino)
+                        && header.lineage == lineage
+                    {
+                        see(&mut seen, floor_of(header));
+                    }
+                }
+            }
+        }
+        // The guard counts too, read authenticated, when its header says a
+        // level or destination above the floor: before any copy is taken as
+        // the base, so no copy below it is one.
         let guard_is_nine = guard_header
             .as_ref()
             .is_some_and(|h| h.lineage == lineage && h.format >= sharedfolder::FORMAT_9);
-        let seen_level = nines
-            .iter()
-            .map(|c| &c.header)
-            .chain(stubs.iter().map(|(_, h, _)| h))
-            .filter(|h| h.lineage == lineage)
-            .map(|h| h.level)
-            .max();
-        // The guard counts too, read authenticated, when its header says a
-        // level that would raise the floor: before any copy is taken as the
-        // base, so no 9 below it is one.
-        let guard_level = match (&guard_path, &guard_header) {
-            (Some(path), Some(header))
-                if guard_is_nine
-                    && header.level > seen_level.unwrap_or(0)
-                    && header.level > self.floor(&lineage)?.level =>
-            {
-                sharedfolder::read(path, key)
-                    .ok()
-                    .flatten()
-                    .filter(|c| {
-                        c.header.lineage == lineage && c.header.format >= sharedfolder::FORMAT_9
-                    })
-                    .map(|c| c.header.level)
+        let current = self.floor(&lineage)?.raised_by(seen.unwrap_or_default());
+        if let (Some(path), Some(header), true) = (&guard_path, &guard_header, guard_is_nine) {
+            if header.level > current.level || header.destino > current.destino {
+                if let Some(copy) = sharedfolder::read(path, key).ok().flatten().filter(|c| {
+                    c.header.lineage == lineage && c.header.format >= sharedfolder::FORMAT_9
+                }) {
+                    see(&mut seen, floor_of(&copy.header));
+                }
             }
-            _ => None,
-        };
-        let seen_level = seen_level.max(guard_level);
-        if seen_level.is_some() || guard_is_nine {
-            self.raise_floor(&lineage, nine_floor(seen_level.unwrap_or(0)))?;
+        }
+        if seen.is_some() || guard_is_nine {
+            self.raise_floor(&lineage, seen.unwrap_or(nine_floor(0, 0)))?;
         }
         // Once this device has seen a 9 of this folder, a file of format 8
-        // of ANOTHER lineage at a configured path is what an older Ponte
-        // wrote there (an empty name looks like a new folder to it): it is
-        // kept aside and named, and the stub goes back (never an error).
+        // of ANOTHER lineage at an old name is what an older Ponte wrote
+        // there (an empty name looks like a new folder to it): it is kept
+        // aside and named, and the stub goes back (never an error).
         let mut strangers: Vec<PathBuf> = Vec::new();
         if self.floor(&lineage)?.format >= sharedfolder::FORMAT_9 {
             copies.retain(|c| {
-                let stranger = c.header.lineage != lineage;
+                let stranger =
+                    c.header.lineage != lineage && c.header.format < sharedfolder::FORMAT_9;
                 if stranger {
                     strangers.push(c.path.clone());
                 }
@@ -6137,21 +6208,27 @@ impl Store {
             );
         }
         // Every file of format 9 is checked before it is chosen or used.
-        for copy in &nines {
+        for copy in nines
+            .iter()
+            .chain(copies.iter())
+            .filter(|c| c.header.format >= sharedfolder::FORMAT_9)
+        {
             crate::idents::check(&copy.payload.snapshot, Some(&copy.header))
                 .with_context(|| copy.path.display().to_string())?;
         }
         let floor = self.floor(&lineage)?;
         let nine_mode = floor.format >= sharedfolder::FORMAT_9;
+        // The folder lives at a destination `-g<N>` (N3b2) for this device.
+        let at_destination = floor.destino >= PRIMEIRO_DESTINO;
+        let destino = floor.destino.max(PRIMEIRO_DESTINO);
         // Whether this library already cut or took a 9 of this folder.
         let (origin, origin_lineage, _) = crate::idents::origin(&self.conn)?;
         let cut_here = matches!(origin.as_str(), "stamped" | "adopted")
             && origin_lineage.as_deref() == Some(lineage.as_str());
-        // Taking the first 9 of this folder: until every configured mirror
-        // holds it (a promotion stopped half-way), nothing is adopted and no
-        // old name gets its stub.
-        let completing = nine_mode && !cut_here;
-        if completing && !phone && !report.unreachable.is_empty() {
+        // Taking the first copy of this destination: until every configured
+        // mirror holds it (a rise stopped half-way), nothing is adopted.
+        let completing = (nine_mode && !cut_here) || (at_destination && cfg.synced_level < LEVEL);
+        if completing && !phone && !at_destination && !report.unreachable.is_empty() {
             bail!(
                 "A atualização do arquivo da pasta ainda não terminou: {} não {} acessível agora. Conecte ou retire da lista e sincronize de novo; até lá nada é substituído.",
                 report.unreachable.join(", "),
@@ -6164,70 +6241,220 @@ impl Store {
             let name = stubs
                 .first()
                 .map(|(_, _, to)| to.clone())
-                .unwrap_or_else(|| format!("ponte-sync{}.ponte", sharedfolder::NINE_SUFFIX));
+                .unwrap_or_else(|| crate::folder_health::destination_name("ponte-sync", destino));
             bail!("O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo {name}, na mesma pasta do Drive.");
         }
         // The copies this exchange works with, and the old ones it only
         // takes changes from (design §3.5).
         let mut donors: Vec<sharedfolder::Copy> = Vec::new();
-        // Paths that get the stub back, pointing to their file of format 9.
+        // Old names that get the stub (back), pointing to the destination.
         let mut stub_targets: Vec<(PathBuf, String)> = Vec::new();
-        // Files of format 9 below the level of the floor (F3, adendo §1): an
-        // older Ponte of format 9 wrote them, or they were restored later.
-        // Never a base again: their changes are taken as an old copy's
-        // (Q6), and each path is written again, kept aside first.
-        let mut stale_nines: Vec<sharedfolder::Copy> = Vec::new();
+        // What stands in the way of the rise to the destination (§1.5).
+        let mut blocked: Vec<String> = Vec::new();
+        // The cloud's conflict copies of the destination (RF18): read like
+        // any copy, never written, deleted or taken as a mirror.
+        let mut siblings: Vec<PathBuf> = Vec::new();
+        // The rise: (old name, destination) of every mirror.
+        let mut rise: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // Files of format 9 below the level of the floor, on the phone (F3,
+        // adendo §1): never a base again; their changes are taken as an old
+        // copy's (Q6), and each path is written again, kept aside first.
+        let mut stale_paths: Vec<PathBuf> = Vec::new();
         // The guard became a donor: kept aside before it is replaced.
         let mut guard_demoted = false;
-        if nine_mode {
-            let (fresh, stale) = std::mem::take(&mut nines)
-                .into_iter()
-                .partition(|c| c.header.level >= floor.level);
-            nines = fresh;
-            stale_nines = stale;
+        if !phone {
+            place_destinations(
+                &mut mirrors,
+                key,
+                (&lineage, destino, at_destination),
+                &mut nines,
+                &mut siblings,
+                &mut expected,
+                &mut report,
+                &mut blocked,
+            )?;
+        }
+        let conflict_names: Vec<String> = mirrors
+            .iter()
+            .flat_map(|m| crate::folder_health::conflict_copy_names(&m.olds[0]))
+            .collect();
+        if !phone && at_destination {
+            // Only the destination is written now.
+            absent.clear();
             if nines.is_empty() {
-                let name = stale_nines
-                    .first()
-                    .and_then(|c| c.path.file_name())
-                    .or_else(|| {
-                        entries
-                            .iter()
-                            .find(|(_, _, good)| !good)
-                            .and_then(|(_, nine, _)| nine.file_name())
+                // Nothing of the destination to build on: never a folder
+                // made again from here.
+                let name = mirrors
+                    .iter()
+                    .find_map(|m| match &m.state {
+                        MirrorState::Held(why) | MirrorState::Misplaced(why) => Some(why.clone()),
+                        _ => None,
                     })
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "o arquivo do formato novo".to_owned());
+                    .unwrap_or_else(|| {
+                        format!(
+                            "A pasta foi atualizada, mas {} ainda não chegou a este computador. Espere a nuvem sincronizar e tente de novo.",
+                            mirrors.first().map_or(String::new(), |m| file_name(&m.destination))
+                        )
+                    });
+                bail!("{name}");
+            }
+            // A destination missing from a mirror is created only with every
+            // mirror at hand and no conflict copy in any (RF19, V10).
+            let may_create = report.unreachable.is_empty() && conflict_names.is_empty();
+            let mut resume = Vec::new();
+            for mirror in &mut mirrors {
+                let name = file_name(&mirror.destination);
+                match &mirror.state {
+                    MirrorState::Absent if !may_create => {
+                        report.notes.push(format!(
+                            "{} ainda não foi criado nesta pasta: falta um espelho ou há cópias em conflito da nuvem; a próxima sincronização tenta de novo.",
+                            mirror.destination.display()
+                        ));
+                        mirror.state = MirrorState::Held(String::new());
+                        continue;
+                    }
+                    MirrorState::Absent | MirrorState::Misplaced(_) => {
+                        absent.push(mirror.destination.clone())
+                    }
+                    MirrorState::Good(..) => {}
+                    MirrorState::Held(_) => continue,
+                }
+                for old in &mirror.olds {
+                    // A file a newer Ponte wrote there is never covered.
+                    let newer = unreadable.iter().any(|(p, _)| p == old)
+                        && sharedfolder::read_hint(old).is_some_and(|h| {
+                            h.format > sharedfolder::NEWEST_FORMAT || h.level > LEVEL
+                        });
+                    if newer {
+                        report.notes.push(format!(
+                            "{} foi gravado por um Ponte mais novo e ficou como está; atualize o Ponte neste computador.",
+                            old.display()
+                        ));
+                        continue;
+                    }
+                    let marked = stubs.iter().any(|(p, h, to)| {
+                        p == old
+                            && h.level >= LEVEL
+                            && h.destino == destino
+                            && h.em_preparo.is_empty()
+                            && to.eq_ignore_ascii_case(&name)
+                    });
+                    if !marked {
+                        stub_targets.push((old.clone(), name.clone()));
+                    }
+                    if let Some(at) = copies.iter().position(|c| c.path == *old) {
+                        donors.push(copies.remove(at));
+                    }
+                }
+                if let MirrorState::Good(subida, revision) = &mirror.state {
+                    resume.push((mirror.olds.clone(), name, subida.clone(), *revision));
+                }
+            }
+            let held: Vec<String> = mirrors
+                .iter()
+                .filter(|m| matches!(m.state, MirrorState::Held(_)))
+                .map(|m| m.destination.display().to_string())
+                .collect();
+            if completing && !(report.unreachable.is_empty() && held.is_empty()) {
+                // V3: the stubs go where the destination is verified, on the
+                // names that still hold what it came from; nothing is adopted.
+                stub_for_resume(
+                    cfg,
+                    key,
+                    (&lineage, destino),
+                    &resume,
+                    (&copies, &donors, &stubs),
+                    &expected,
+                );
+                let out: Vec<String> = report.unreachable.iter().cloned().chain(held).collect();
                 bail!(
-                    "A pasta foi atualizada, mas {name} ainda não chegou a este computador. Espere a nuvem sincronizar e tente de novo."
+                    "A atualização do arquivo da pasta ainda não terminou: {} não {} acessível agora. Conecte ou retire da lista e sincronize de novo; até lá nada é substituído.",
+                    out.join(", "),
+                    if out.len() == 1 { "está" } else { "estão" }
                 );
             }
-            if let Some(blocked) = nine_blocked.first() {
-                bail!("{blocked}.");
+            // An old name of a mirror left out is left as it is.
+            copies.clear();
+        } else if !phone {
+            // Before the destination: an authenticated stub of level 3 says
+            // the folder moved, and its destination has not come yet.
+            if let Some((_, _, to)) = stubs
+                .iter()
+                .find(|(_, h, _)| h.level >= LEVEL && h.lineage == lineage)
+            {
+                bail!("A pasta foi atualizada, mas {to} ainda não chegou a este computador. Espere a nuvem sincronizar e tente de novo.");
             }
-            // Every copy of format 8 read now is an old one: a donor.
+            if let Some(copy) = copies.iter().find(|c| c.header.level >= LEVEL) {
+                bail!(
+                    "O arquivo {} guarda uma cópia de outra etapa da pasta, talvez copiada ou restaurada à mão. Retire-o da pasta e sincronize de novo.",
+                    copy.path.display()
+                );
+            }
+            for (old, error) in &unreadable {
+                ensure!(!paths.contains(old), "{}: {error}", old.display());
+                blocked.push(format!(
+                    "Já existe {} nesta pasta e não abre com a senha deste computador; renomeie-o ou retire-o para continuar a atualização",
+                    file_name(old)
+                ));
+            }
+            for mirror in &mirrors {
+                let second = &mirror.olds[1];
+                let odd = stubs.iter().any(|(p, _, _)| p == second)
+                    || copies
+                        .iter()
+                        .any(|c| c.path == *second && c.header.format < sharedfolder::FORMAT_9);
+                if odd {
+                    blocked.push(format!(
+                        "Já existe {} nesta pasta e não é do formato novo deste acervo; renomeie-o ou retire-o para continuar a atualização",
+                        file_name(second)
+                    ));
+                }
+                for old in &mirror.olds {
+                    rise.push((old.clone(), mirror.destination.clone()));
+                }
+            }
+            if nine_mode {
+                // The copies at the floor's level are the base; the rest
+                // (an 8, a 9 below it) are old copies.
+                let (fresh, old): (Vec<_>, Vec<_>) = std::mem::take(&mut copies)
+                    .into_iter()
+                    .partition(|c: &sharedfolder::Copy| {
+                        c.header.format >= sharedfolder::FORMAT_9
+                            && c.header.level >= floor.level
+                            && c.header.level < LEVEL
+                    });
+                copies = fresh;
+                donors = old;
+                if copies.is_empty() {
+                    bail!(
+                        "A pasta foi atualizada, mas {} ainda não chegou a este computador. Espere a nuvem sincronizar e tente de novo.",
+                        mirrors.first().map_or(String::new(), |m| file_name(&m.olds[1]))
+                    );
+                }
+            }
+        }
+        if phone && nine_mode {
+            let (fresh, stale): (Vec<_>, Vec<_>) = std::mem::take(&mut nines)
+                .into_iter()
+                .partition(|c| c.header.level >= floor.level);
+            if fresh.is_empty() {
+                bail!(
+                    "A pasta foi atualizada, mas {} ainda não chegou a este computador. Espere a nuvem sincronizar e tente de novo.",
+                    stale
+                        .first()
+                        .map_or("o arquivo do formato novo".to_owned(), |c| file_name(&c.path))
+                );
+            }
+            // Every copy of format 8 read now is an old one: a donor; a
+            // pending path with nothing is simply not there.
             donors = std::mem::take(&mut copies);
-            // The paths with nothing get their file of format 9 beside them
-            // (and the stub); on the phone, a pending path with nothing is
-            // simply not there.
             absent.clear();
-            for (path, nine, good) in &entries {
-                let name = nine
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !good {
-                    absent.push(nine.clone());
-                }
-                let stub_ok = stubs
-                    .iter()
-                    .any(|(p, _, to)| p == path && to.eq_ignore_ascii_case(&name));
-                if !stub_ok {
-                    stub_targets.push((path.clone(), name));
-                }
-            }
-            for stale in &stale_nines {
-                absent.push(stale.path.clone());
-            }
+            stale_paths = stale.iter().map(|c| c.path.clone()).collect();
+            absent.extend(stale_paths.iter().cloned());
+            donors.extend(stale);
+            copies = fresh;
+        }
+        if nine_mode {
             // The guard is this computer's last write; one of format 8, or
             // a 9 below the floor's level, is an old copy now (kept aside
             // before it is rewritten, readable or not).
@@ -6242,10 +6469,11 @@ impl Store {
                     guard_demoted = true;
                 }
             }
-            copies = std::mem::take(&mut nines);
+            copies.append(&mut nines);
         }
-        let stale_paths: Vec<PathBuf> = stale_nines.iter().map(|c| c.path.clone()).collect();
-        donors.extend(stale_nines);
+        // The folder's file is one this build no longer writes (an 8 with
+        // the promotion on, a 9 below level 3): it only rises (F4a, N3b2).
+        let frozen = !at_destination && (nine_mode || promotion_on());
         // The guard copy counts only as this computer's last write: same
         // library, written by this computer, not older than the last
         // exchange (a guard whose write failed is stale and would roll
@@ -6374,33 +6602,51 @@ impl Store {
                 pure = restored;
             }
         }
-        // The promotion of the folder to the shared file of format 9 (design
-        // §3.4): attempted by a computer of this build whose identities are
-        // still provisional, on a folder still at format 8. Conditions P2-P4
-        // and P6 are read here; P5 after the queue was replayed.
+        // The rise of the folder to its destination `-g3` (design §3.4 and
+        // N3b2 §1.5), by a computer of this build: from format 8 only with
+        // identities still provisional (P1), from a 9 below level 3 always.
+        // Conditions P2-P4 and P6 are read here; P5 after the queue was
+        // replayed (from 8 only).
         let mut promote: Option<Vec<(PathBuf, PathBuf)>> = None;
+        let from_eight = !nine_mode;
         // Eligibility is the state of THIS folder: identities that came from
         // another folder or served a team (origin `host`) never stop it; only
         // a library that already took or cut a 9 of this very lineage does
         // (its 9 is out there: never cut again).
         let p1 = !phone
-            && !nine_mode
-            && promotion_on()
-            && crate::idents::has_idents(&self.conn)?
-            && !cut_here;
+            && !at_destination
+            && (!from_eight
+                || (promotion_on() && crate::idents::has_idents(&self.conn)? && !cut_here));
+        let olds: Vec<PathBuf> = mirrors.iter().map(|m| m.olds[0].clone()).collect();
         if p1 && !first_write && !joining && !pure {
-            let reason = self.promotion_obstacle(&report, &nine_blocked, &copies, &entries)?;
-            match reason {
+            let diverging: &[sharedfolder::Copy] = if from_eight { &copies } else { &[] };
+            match promotion_obstacle(&report, &blocked, diverging, &olds) {
                 Some(reason) => report.promotion_wait = Some(promotion_wait_line(&reason)),
-                None => {
-                    promote = Some(
-                        entries
-                            .iter()
-                            .map(|(path, nine, _)| (path.clone(), nine.clone()))
-                            .collect(),
-                    )
-                }
+                None => promote = Some(std::mem::take(&mut rise)),
             }
+        }
+        // What the rise is made from (V3): its stubs on a resume go only to
+        // the names that still hold it.
+        let subida = promote.as_ref().and(copies.first()).map(|base| Subida {
+            revision: base.header.revision,
+            identity: base.content_identity(),
+        });
+        // m8: a new folder is born at the destination, with the stubs on
+        // both old names, by a computer with every mirror at hand.
+        let new_folder = first_write && !phone && promotion_on();
+        if new_folder {
+            ensure!(
+                crate::idents::has_idents(&self.conn)?,
+                "Este acervo ainda não pode criar o arquivo da pasta: abra-o uma vez nesta versão do Ponte e sincronize de novo."
+            );
+            if let Some(reason) = promotion_obstacle(&report, &blocked, &[], &olds) {
+                bail!("{}", promotion_wait_line(&reason));
+            }
+            absent = mirrors.iter().map(|m| m.destination.clone()).collect();
+            stub_targets = rise
+                .iter()
+                .map(|(old, destination)| (old.clone(), file_name(destination)))
+                .collect();
         }
         // The guard copy joins the copies read (never as a folder, never in
         // place of an empty folder): its changes missing from the newest
@@ -6430,7 +6676,10 @@ impl Store {
                         && !copy.payload.journal.iter().any(|e| &e.uid == *uid)
                 })
                 .count();
-            if missing_from_journal > 0 && guard_path.as_deref() != Some(copy.path.as_path()) {
+            if missing_from_journal > 0
+                && guard_path.as_deref() != Some(copy.path.as_path())
+                && !siblings.contains(&copy.path)
+            {
                 report.notes.push(format!(
                     "{}: {} antigas não puderam ser recuperadas (o histórico dessa cópia já foi resumido).",
                     copy.path.display(),
@@ -6460,6 +6709,7 @@ impl Store {
                 if copy.header.revision != best.header.revision
                     || copy.header.schema_version != best.header.schema_version
                     || guard_path.as_deref() == Some(copy.path.as_path())
+                    || siblings.contains(&copy.path)
                     || preserve.contains(&copy.path)
                     || copy
                         .payload
@@ -6483,6 +6733,7 @@ impl Store {
         let lagging = copies
             .iter()
             .skip(1)
+            .filter(|c| !siblings.contains(&c.path))
             .any(|c| copies[0].header.revision > c.header.revision)
             || !absent.is_empty()
             || guard_missing;
@@ -6495,8 +6746,9 @@ impl Store {
             && copies[0].header.revision == cfg.synced_revision
             && !lagging
             // Every 9 below the level of this build is written again, even
-            // with the very same content (F3, adendo §1).
-            && (!nine_mode
+            // with the very same content (F3, adendo §1); before the
+            // destination nothing is written but the rise.
+            && (!at_destination
                 || (copies.iter().all(|c| c.header.level >= sharedfolder::LEVEL)
                     && guard_header
                         .as_ref()
@@ -6515,6 +6767,7 @@ impl Store {
             // is merged, and kept aside if it holds what the result lacks).
             && copies.iter().skip(1).all(|c| {
                 guard_path.as_deref() == Some(c.path.as_path())
+                    || siblings.contains(&c.path)
                     || (c.header.revision == copies[0].header.revision
                         && c.header.writer == copies[0].header.writer
                         && c.header.written_at == copies[0].header.written_at)
@@ -6524,11 +6777,11 @@ impl Store {
             report.revision = cfg.synced_revision;
             return Ok(report);
         }
-        // Format 8 is only read, to be promoted (F4a): an exchange with
-        // something to do that cannot promote stops before writing anything.
-        // A computer joining takes the folder in without writing it, and the
-        // first copy of a new folder is written as before.
-        if promotion_on() && !nine_mode && !first_write && !joining && promote.is_none() {
+        // Format 8 and a 9 below level 3 are only read, to rise (F4a, N3b2):
+        // an exchange with something to do that cannot rise stops before
+        // writing anything. A computer joining takes the folder in without
+        // writing it; a new folder is born at the destination (m8).
+        if frozen && !first_write && !joining && promote.is_none() {
             match &report.promotion_wait {
                 Some(wait) => bail!("{wait}"),
                 None => bail!("O arquivo desta pasta ainda é do formato anterior do Ponte, que esta versão não grava mais. Sincronize num computador que possa atualizá-lo (no celular, escolha depois o arquivo novo). Nada foi gravado na pasta; o trabalho deste aparelho continua guardado aqui."),
@@ -6542,7 +6795,12 @@ impl Store {
             completing,
             guard_demoted,
             strangers,
-            nine: nine_mode,
+            nine: nine_mode || new_folder,
+            frozen,
+            destino,
+            stamp: from_eight,
+            subida,
+            siblings,
             donors,
             stub_targets,
             promote,
@@ -6572,67 +6830,6 @@ impl Store {
         result
     }
 
-    /// Why the folder cannot be promoted to the shared file of format 9 in
-    /// this exchange (conditions P2-P4 and P6 of design §3.4), in words for
-    /// the person; `None` when nothing stands in the way.
-    fn promotion_obstacle(
-        &self,
-        report: &FolderSyncReport,
-        nine_blocked: &[String],
-        copies: &[crate::sharedfolder::Copy],
-        entries: &[(PathBuf, PathBuf, bool)],
-    ) -> Result<Option<String>> {
-        if !report.unreachable.is_empty() {
-            return Ok(Some(format!(
-                "{} não {} acessível agora; conecte ou retire da lista",
-                report.unreachable.join(", "),
-                if report.unreachable.len() == 1 {
-                    "está"
-                } else {
-                    "estão"
-                }
-            )));
-        }
-        if let Some(blocked) = nine_blocked.first() {
-            return Ok(Some(blocked.clone()));
-        }
-        if let Some(best) = copies.first() {
-            // No divergence between the folders: every other copy holds the
-            // same content at the same revision, or is merely behind: older,
-            // with nothing the newest one never took. Nothing else can be
-            // evened out any more, since format 8 is not written again. The
-            // guard copy of this computer is no folder and no obstacle: its
-            // changes the newest copy lacks are replayed into the result, as
-            // in any exchange (a refused one is a card).
-            let identity = best.content_identity();
-            let taken: std::collections::BTreeSet<&String> = best.payload.applied.iter().collect();
-            if !copies.iter().skip(1).all(|c| {
-                if c.header.revision < best.header.revision {
-                    c.payload.applied.iter().all(|uid| taken.contains(uid))
-                } else {
-                    c.content_identity() == identity
-                }
-            }) {
-                return Ok(Some(
-                    "as cópias das pastas têm alterações diferentes; retire da lista a que está diferente, sincronize e inclua-a de novo"
-                        .into(),
-                ));
-            }
-        }
-        // P6: the same rule as the folder card of 0.51 (`folder_health`), for
-        // the old name and for its file of format 9.
-        for (path, _, _) in entries {
-            let found = crate::folder_health::conflict_copy_names(path);
-            if !found.is_empty() {
-                return Ok(Some(format!(
-                    "a pasta tem cópias em conflito da nuvem ({}); junte o que for preciso e apague-as",
-                    found.join(", ")
-                )));
-            }
-        }
-        Ok(None)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn reconcile_with_folders(
         &mut self,
@@ -6659,11 +6856,19 @@ impl Store {
             guard_demoted,
             strangers,
             nine: nine_mode,
+            frozen,
+            destino,
+            stamp,
+            subida,
+            siblings,
             donors,
             stub_targets,
             promote,
             expected,
         } = plan;
+        // The identities of the result are cut here: a rise from format 8,
+        // or a new folder (m8).
+        let cut = (promote.is_some() && stamp) || (first_write && nine_mode);
         // Where this device keeps the floor of the folders: read again
         // right before an 8 is written and inside the adoption of an 8.
         let floor_file = self.floor_file();
@@ -6681,7 +6886,7 @@ impl Store {
         // A folder still at format 8 is never written again (F4a): only a
         // computer joining it gets here without promoting it; it takes the
         // folder in and leaves what it would send queued.
-        let read_only = promotion_on() && !nine_mode && !first_write && promote.is_none();
+        let read_only = frozen && !first_write && promote.is_none();
         let mut waiting: Vec<(i64, String)> = Vec::new();
         // Recorded only once the exchange succeeds: until then they refer to
         // a copy that may never be written.
@@ -7071,7 +7276,7 @@ impl Store {
                 // number never holds here: its frame is not this one.
                 let legacy = entry.legacy
                     || !use_refs
-                    || source.header.level < sharedfolder::LEVEL
+                    || source.header.level < sharedfolder::PROOF_LEVEL
                     || source
                         .payload
                         .refs_since
@@ -7620,13 +7825,13 @@ impl Store {
         // refused change of another copy is only a card, as always: it is in
         // no queue, and waiting for it would never end.
         let own_refused = |c: &SyncConflict| outbox.iter().any(|e| e.uid == c.mutation_uid);
-        if promote.is_some() && conflicts.iter().any(own_refused) {
+        if promote.is_some() && stamp && conflicts.iter().any(own_refused) {
             return self.card_refused_locally(&outbox, conflicts, report);
         }
         let nine_out = nine_mode || promote.is_some();
 
         reporter.step("Reunindo PDFs e anexos…");
-        let (final_snapshot, source): (_, &Store) = match &temp {
+        let (mut final_snapshot, source): (_, &Store) = match &temp {
             Some(store) => {
                 #[cfg(any(test, feature = "test-support"))]
                 crate::idents::hooks::PEEK_TEMP.with(|h| {
@@ -7640,7 +7845,7 @@ impl Store {
                     // holds, and every row of it gets the identity derived
                     // from it, in the temporary library alone. Otherwise the
                     // epoch of the file of format 9 the result was built on.
-                    let epoch = if promote.is_some() {
+                    let epoch = if promote.is_some() && stamp {
                         let epoch = sharedfolder::snapshot_identity(&snapshot);
                         crate::idents::stamp(&store.conn, lineage, &epoch)?;
                         epoch
@@ -7660,11 +7865,21 @@ impl Store {
             None => {
                 let mut snapshot = self.export_snapshot()?;
                 if nine_out {
+                    // m8: a new folder carries this library's own
+                    // identities, under the epoch of what it holds.
+                    let epoch = sharedfolder::snapshot_identity(&snapshot);
+                    crate::idents::attach(&self.conn, &mut snapshot, &epoch)?;
                     snapshot.id_high = crate::idents::id_floor(&self.conn)?;
                 }
                 (snapshot, &*self)
             }
         };
+        if nine_out {
+            // The content of level 3 (§1.4), and, in a rise, the copy it
+            // came from (V3).
+            final_snapshot.schema_version = crate::storage::SCHEMA_VERSION;
+            final_snapshot.subida = subida.clone();
+        }
         // What the PDFs and attachments alone take is known from the
         // snapshot: a library already over the limit is refused here, without
         // reading them, and nothing is built or written (see below).
@@ -7728,7 +7943,7 @@ impl Store {
             writer: &cfg.folder_writer,
             writer_name: cfg.member_name.trim(),
             schema_version: if nine_out {
-                crate::storage::FOLDER_HEADER_SCHEMA
+                crate::storage::LIBRARY_SCHEMA
             } else {
                 crate::storage::FOLDER_CONTENT_SCHEMA
             },
@@ -7748,7 +7963,7 @@ impl Store {
                 nonce: String::new(),
                 level: sharedfolder::LEVEL,
                 points_to: String::new(),
-                destino: 0,
+                destino,
                 em_preparo: String::new(),
             };
             crate::idents::check(&payload.snapshot, Some(&shape))?;
@@ -7757,9 +7972,10 @@ impl Store {
         // the blobs alone left standing (the library's own data, the framing
         // and the seal can still push it over) is refused here, so that no
         // copy is kept aside for a rewrite that is not going to happen.
+        let shape = (format, if nine_out { destino } else { 0 });
         let mut size = bound;
         if too_big_early.is_none() {
-            size = sharedfolder::exact_len(&request, format, &payload, &blobs)?;
+            size = sharedfolder::exact_len(&request, shape, &payload, &blobs)?;
             if size > sharedfolder::write_limit() {
                 too_big_early = Some(crate::folder_health::too_big_message(Some(size)));
             }
@@ -7784,9 +8000,13 @@ impl Store {
             || report.conflicts > 0;
         let mut targets: Vec<PathBuf> = absent.to_vec();
         for copy in copies {
-            if guard_path == Some(copy.path.as_path()) || promote.is_some() {
-                // A promotion leaves the copies of format 8 where they are
-                // (each is kept aside before its stub replaces it).
+            if guard_path == Some(copy.path.as_path())
+                || promote.is_some()
+                || siblings.contains(&copy.path)
+            {
+                // A rise leaves the old copies where they are (each is kept
+                // aside before its stub replaces it); a conflict copy of the
+                // destination is never written (RF18).
                 continue;
             }
             // A copy already at this exact state is left alone; one at the
@@ -7804,7 +8024,12 @@ impl Store {
             }
         }
         if let Some(entries) = &promote {
-            targets = entries.iter().map(|(_, nine)| nine.clone()).collect();
+            targets.clear();
+            for (_, destination) in entries {
+                if !targets.contains(destination) {
+                    targets.push(destination.clone());
+                }
+            }
         }
         if read_only {
             targets.clear();
@@ -7979,7 +8204,7 @@ impl Store {
                     &request,
                     &payload,
                     &blobs,
-                    format,
+                    shape,
                     expected.get(path),
                     Some(&written_at),
                 )
@@ -7992,7 +8217,8 @@ impl Store {
                         Some(sharedfolder::Found::Copy(copy))
                             if copy.header.revision == revision
                                 && copy.content_identity() == final_identity
-                                && copy.header.level == sharedfolder::LEVEL =>
+                                && copy.header.level == sharedfolder::LEVEL
+                                && copy.header.destino == destino =>
                         {
                             Ok(Some(copy.header.level))
                         }
@@ -8011,7 +8237,7 @@ impl Store {
                         // takes a 9 below that level as a base, whatever
                         // happens next.
                         published_nine = true;
-                        self.raise_floor(lineage, nine_floor(level))?;
+                        self.raise_floor(lineage, nine_floor(level, destino))?;
                     }
                 }
                 Err(error) if error.is::<sharedfolder::ChangedMeanwhile>() => {
@@ -8117,13 +8343,19 @@ impl Store {
             let nine_there = sharedfolder::read_header(&nine)
                 .ok()
                 .flatten()
-                .is_some_and(|h| h.format >= sharedfolder::FORMAT_9 && h.lineage == lineage);
+                .is_some_and(|h| {
+                    h.format >= sharedfolder::FORMAT_9
+                        && h.lineage == lineage
+                        && h.level >= sharedfolder::LEVEL
+                        && h.destino == destino
+                        && h.points_to.is_empty()
+                });
             if !nine_there {
                 stubbed_all = false;
                 continue;
             }
             let start = expected.get(path).cloned().unwrap_or(None);
-            match sharedfolder::install_stub(path, key, &request, name, &start) {
+            match sharedfolder::install_stub(path, key, &request, (name, destino), &start) {
                 Ok(sharedfolder::Stubbed::Installed(aside)) => {
                     archived.push(path.clone());
                     if !report.written_to.contains(&path.display().to_string()) {
@@ -8165,7 +8397,7 @@ impl Store {
         // it, equal to it, or kept aside (for the phone: only such a pending
         // copy may be deleted).
         for copy in copies {
-            if guard_path == Some(copy.path.as_path()) {
+            if guard_path == Some(copy.path.as_path()) || siblings.contains(&copy.path) {
                 continue;
             }
             let shown = copy.path.display().to_string();
@@ -8208,7 +8440,7 @@ impl Store {
                     &request,
                     &payload,
                     &blobs,
-                    format,
+                    shape,
                     None,
                     Some(&written_at),
                 )
@@ -8249,7 +8481,7 @@ impl Store {
             (true, true) => sharedfolder::LEVEL,
             (true, false) => copies
                 .iter()
-                .find(|c| guard_path != Some(c.path.as_path()))
+                .find(|c| guard_path != Some(c.path.as_path()) && !siblings.contains(&c.path))
                 .map_or(sharedfolder::LEVEL, |c| c.header.level),
         };
         let replaced = temp.is_some();
@@ -8275,7 +8507,7 @@ impl Store {
             if nine_out {
                 crate::idents::set_origin(
                     tx,
-                    if promoted { "stamped" } else { "adopted" },
+                    if cut { "stamped" } else { "adopted" },
                     Some(lineage),
                     Some(&epoch),
                 )?;
@@ -8296,7 +8528,10 @@ impl Store {
             }
             crate::idmap::save_frame_journal(tx, &payload.journal)?;
             // Both branches: the copy adopted, or the first one published.
-            settle_mapping(tx, nine_out && updated.synced_level >= sharedfolder::LEVEL)
+            settle_mapping(
+                tx,
+                nine_out && updated.synced_level >= sharedfolder::PROOF_LEVEL,
+            )
         };
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = crate::idents::hooks::BEFORE_ADOPTION.with(|h| h.borrow_mut().take()) {
@@ -13120,6 +13355,17 @@ struct FolderPlan {
     /// The folder is at format 9 for this device: its files of format 9 are
     /// the copies, and what is written is format 9.
     nine: bool,
+    /// The folder's file is one this build only reads (an 8 with the
+    /// promotion on, a 9 below level 3): nothing but the rise is written.
+    frozen: bool,
+    /// The destination written (`-g<N>`).
+    destino: u32,
+    /// A rise from format 8: the identities are cut (stamped) here.
+    stamp: bool,
+    /// What the rise is made from (V3); `None` outside a rise.
+    subida: Option<Subida>,
+    /// The cloud's conflict copies of the destination (RF18): read only.
+    siblings: Vec<PathBuf>,
     /// This library takes its first 9 of the folder: every file of format 9
     /// of every configured path must be there before anything is adopted or
     /// an old name gets its stub.
@@ -13835,15 +14081,24 @@ fn send_rpc(cfg: &IntranetConfig, request: &RpcRequest) -> Result<RpcResponse> {
 }
 
 /// Se a mudança só pode ir a um principal de nível 3 (RF2): uma variante que
-/// um principal anterior nem lê. Nenhuma das de hoje; F4b e F6a acrescentam
-/// as delas aqui.
+/// um principal anterior nem lê. "É a mesma" (F5a); F4b e F6a acrescentam as
+/// delas aqui.
 fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(new) = crate::idents::hooks::NEW_VARIANT.with(|h| h.get()) {
         return new(mutation);
     }
-    let _ = mutation;
-    false
+    matches!(mutation, IntranetMutation::ConfirmSameMail { .. })
+}
+
+/// O nível que o retrato de um principal mostra: o esquema 23 só sai de um
+/// principal de nível 3 (um de nível 2 serve o 21).
+fn snapshot_level(snapshot: &CabinetSnapshot) -> u32 {
+    if snapshot.schema_version >= crate::storage::SCHEMA_VERSION {
+        crate::sharedfolder::LEVEL
+    } else {
+        crate::sharedfolder::PROOF_LEVEL
+    }
 }
 
 /// O que se diz quando uma variante nova espera.
@@ -14460,12 +14715,315 @@ fn handle_connection(mut stream: TcpStream, db_lock: &Mutex<PathBuf>) -> Result<
 
 /// The floor of a folder one of whose files of format 9 at `level` was read
 /// (or read back).
-fn nine_floor(level: u32) -> crate::formatfloor::Floor {
+fn nine_floor(level: u32, destino: u32) -> crate::formatfloor::Floor {
     crate::formatfloor::Floor {
         format: crate::sharedfolder::FORMAT_9,
         level,
-        destino: 0,
+        destino,
     }
+}
+
+/// A frase da réplica (§1.7): o que se diz junto de uma senha que não abre.
+const CLOUD_NOT_DONE: &str = "Também pode ser que a nuvem ainda não tenha terminado de sincronizar esta pasta: espere e tente de novo antes de mudar a senha.";
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Um espelho de um computador: a raiz dos nomes, os dois nomes antigos
+/// (`<raiz>.ponte` e `<raiz>-formato9.ponte`), o que a listagem achou e o
+/// destino desta troca.
+struct Mirror {
+    raiz: String,
+    olds: [PathBuf; 2],
+    listagem: crate::sharedfolder::Listagem,
+    lidos: crate::sharedfolder::Lidos,
+    destination: PathBuf,
+    state: MirrorState,
+}
+
+/// O que o destino de um espelho guarda.
+enum MirrorState {
+    /// Nada: a criar (só com todos os espelhos, RF19).
+    Absent,
+    /// Uma cópia autenticada deste destino: o que ela diz de onde nasceu e
+    /// a revisão dela.
+    Good(Option<Subida>, i64),
+    /// Uma cópia de outro destino no nome (m4): guardada à parte; o nome é
+    /// regravado a partir de outro espelho (a mensagem, sem outro).
+    Misplaced(String),
+    /// Algo que esta troca não usa nem sobrescreve (a mensagem, se houver).
+    Held(String),
+}
+
+/// V3: a rise resumed with a mirror out stubs only the mirrors whose
+/// destination was read and verified, and there only the old names that
+/// still hold the copy it came from (`subida`), a stub of this lineage, or
+/// nothing. Nothing is adopted: the exchange stops right after, so a stub
+/// that could not be written is simply tried again next time.
+#[allow(clippy::type_complexity)]
+fn stub_for_resume(
+    cfg: &IntranetConfig,
+    key: &str,
+    (lineage, destino): (&str, u32),
+    resume: &[([PathBuf; 2], String, Option<Subida>, i64)],
+    (copies, donors, stubs): (
+        &[crate::sharedfolder::Copy],
+        &[crate::sharedfolder::Copy],
+        &[(PathBuf, crate::sharedfolder::Header, String)],
+    ),
+    expected: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+) {
+    use crate::sharedfolder::LEVEL;
+    for (olds, name, subida, revision) in resume {
+        let request = crate::sharedfolder::WriteRequest {
+            lineage,
+            revision: *revision,
+            writer: &cfg.folder_writer,
+            writer_name: cfg.member_name.trim(),
+            schema_version: crate::storage::LIBRARY_SCHEMA,
+        };
+        for old in olds {
+            let held = copies.iter().chain(donors).find(|c| c.path == *old);
+            let stub = stubs.iter().find(|(p, _, _)| p == old);
+            let eligible = match (held, stub) {
+                (Some(copy), _) => subida.as_ref().is_some_and(|s| {
+                    s.revision == copy.header.revision && s.identity == copy.content_identity()
+                }),
+                (None, Some((_, h, to))) => {
+                    h.lineage == lineage
+                        && !(h.level >= LEVEL
+                            && h.destino == destino
+                            && to.eq_ignore_ascii_case(name))
+                }
+                (None, None) => !old.exists(),
+            };
+            if eligible {
+                let start = expected.get(old).cloned().unwrap_or(None);
+                let _ =
+                    crate::sharedfolder::install_stub(old, key, &request, (name, destino), &start);
+            }
+        }
+    }
+}
+
+/// Why the folder cannot rise to its destination in this exchange
+/// (conditions P2-P4 and P6 of design §3.4, RF19), in words for the person;
+/// `None` when nothing stands in the way. `copies`: the copies of format 8
+/// that must not diverge (empty for a rise from a 9).
+fn promotion_obstacle(
+    report: &FolderSyncReport,
+    blocked: &[String],
+    copies: &[crate::sharedfolder::Copy],
+    olds: &[PathBuf],
+) -> Option<String> {
+    if !report.unreachable.is_empty() {
+        return Some(format!(
+            "{} não {} acessível agora; conecte ou retire da lista",
+            report.unreachable.join(", "),
+            if report.unreachable.len() == 1 {
+                "está"
+            } else {
+                "estão"
+            }
+        ));
+    }
+    if let Some(blocked) = blocked.first() {
+        return Some(blocked.clone());
+    }
+    if let Some(best) = copies.first() {
+        // No divergence between the folders: every other copy holds the
+        // same content at the same revision, or is merely behind: older,
+        // with nothing the newest one never took. Nothing else can be
+        // evened out any more, since format 8 is not written again. The
+        // guard copy of this computer is no folder and no obstacle: its
+        // changes the newest copy lacks are replayed into the result, as
+        // in any exchange (a refused one is a card).
+        let identity = best.content_identity();
+        let taken: std::collections::BTreeSet<&String> = best.payload.applied.iter().collect();
+        if !copies.iter().skip(1).all(|c| {
+            if c.header.revision < best.header.revision {
+                c.payload.applied.iter().all(|uid| taken.contains(uid))
+            } else {
+                c.content_identity() == identity
+            }
+        }) {
+            return Some(
+                "as cópias das pastas têm alterações diferentes; retire da lista a que está diferente, sincronize e inclua-a de novo"
+                    .into(),
+            );
+        }
+    }
+    // P6: the same rule as the folder card (`folder_health`), for every
+    // name of the folder: the old ones and every destination.
+    for path in olds {
+        let found = crate::folder_health::conflict_copy_names(path);
+        if !found.is_empty() {
+            return Some(format!(
+                "a pasta tem cópias em conflito da nuvem ({}); junte o que for preciso e apague-as",
+                found.join(", ")
+            ));
+        }
+    }
+    None
+}
+
+/// O destino `destino` de cada espelho (RF16, RF18, m4): a cópia dele vai
+/// para `nines`, as cópias em conflito dele também (em `siblings`), uma cópia
+/// fora do lugar fica à parte; o resto vira aviso ou, antes do destino,
+/// obstáculo da subida (`blocked`).
+#[allow(clippy::too_many_arguments)]
+fn place_destinations(
+    mirrors: &mut [Mirror],
+    key: &str,
+    (lineage, destino, at_destination): (&str, u32, bool),
+    nines: &mut Vec<crate::sharedfolder::Copy>,
+    siblings: &mut Vec<PathBuf>,
+    expected: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+    report: &mut FolderSyncReport,
+    blocked: &mut Vec<String>,
+) -> Result<()> {
+    use crate::sharedfolder::{self, Found, Situacao};
+    // O destino que a cópia diz (o do formato, sem o campo).
+    let said = |pista: &Option<sharedfolder::Pista>| match pista {
+        Some(p) if p.destino > 0 => p.destino,
+        Some(p) if p.format >= sharedfolder::FORMAT_9 => 2,
+        _ => 1,
+    };
+    for mirror in mirrors.iter_mut() {
+        let name = crate::folder_health::destination_name(&mirror.raiz, destino);
+        let folder = mirror.olds[0]
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        mirror.destination = folder.join(&name);
+        expected.insert(
+            mirror.destination.clone(),
+            sharedfolder::header_line(&mirror.destination).unwrap_or(None),
+        );
+        let mut state = MirrorState::Absent;
+        for arquivo in &mirror.listagem.arquivos {
+            let shown = file_name(&arquivo.caminho);
+            let here = arquivo.destino == destino;
+            match &arquivo.situacao {
+                Situacao::MaisNovo if here => bail!(
+                    "O arquivo {} foi gravado por um Ponte mais novo; atualize o Ponte neste computador. Nada foi gravado na pasta.",
+                    arquivo.caminho.display()
+                ),
+                Situacao::MaisNovo => report.notes.push(format!(
+                    "{shown} foi gravado por um Ponte mais novo e não foi lido; atualize o Ponte neste computador."
+                )),
+                Situacao::ForaDoLugar => {
+                    let aside = sharedfolder::keep_aside(&arquivo.caminho).with_context(|| {
+                        format!("{} não pôde ser guardado à parte.", arquivo.caminho.display())
+                    })?;
+                    let line = format!(
+                        "O arquivo {shown} da pasta guarda uma cópia de outra etapa da pasta (destino {}), talvez copiada ou restaurada à mão. Ela foi guardada à parte em {} e não foi usada.",
+                        said(&arquivo.pista),
+                        aside.display()
+                    );
+                    if here && at_destination {
+                        state = MirrorState::Misplaced(format!(
+                            "{line} Se outra pasta desta lista estiver desligada, conecte-a e sincronize. Se não houver outra, a pasta precisa ser refeita a partir de um computador (Ajustes ▸ Equipe e sincronização)."
+                        ));
+                    } else if here {
+                        blocked.push(format!(
+                            "{shown} guarda uma cópia de outra etapa da pasta; retire-o para continuar a atualização"
+                        ));
+                    }
+                    report.notes.push(line);
+                }
+                Situacao::Copia(_) if here && at_destination => {
+                    match mirror.lidos.remove(&arquivo.caminho) {
+                        Some(Ok(Some(Found::Copy(copy)))) if copy.header.lineage == lineage => {
+                            // Checked before it is chosen or used.
+                            crate::idents::check(&copy.payload.snapshot, Some(&copy.header))
+                                .with_context(|| copy.path.display().to_string())?;
+                            state = MirrorState::Good(
+                                copy.payload.snapshot.subida.clone(),
+                                copy.header.revision,
+                            );
+                            nines.push(copy);
+                        }
+                        _ => {
+                            let why = format!(
+                                "{shown} não é uma cópia deste acervo que este computador possa usar; renomeie-o ou retire-o da pasta"
+                            );
+                            report.notes.push(why.clone());
+                            state = MirrorState::Held(why);
+                        }
+                    }
+                }
+                _ if here => {
+                    let why = match &arquivo.situacao {
+                        Situacao::NaoAbre => format!(
+                            "O arquivo {shown} não abre com a senha deste computador. Confira a senha em Ajustes ▸ Equipe e sincronização. {CLOUD_NOT_DONE}"
+                        ),
+                        _ => format!(
+                            "{shown} não é uma cópia deste acervo que este computador possa usar; renomeie-o ou retire-o da pasta"
+                        ),
+                    };
+                    if at_destination {
+                        report.notes.push(why.clone());
+                    } else {
+                        blocked.push(why.clone());
+                    }
+                    state = MirrorState::Held(why);
+                }
+                _ => {}
+            }
+        }
+        if matches!(state, MirrorState::Absent)
+            && mirror.listagem.ainda_nao_chegou() == Some(destino)
+        {
+            let why = format!(
+                "A pasta foi atualizada, mas {name} ainda não chegou a este computador. Espere a nuvem sincronizar e tente de novo."
+            );
+            report.notes.push(why.clone());
+            state = MirrorState::Held(why);
+        }
+        if at_destination {
+            // RF18: the cloud's conflict copies of the destination.
+            let names: Vec<String> = std::fs::read_dir(&folder)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for candidate in names {
+                if crate::folder_health::classify(&name, &candidate)
+                    != Some(crate::folder_health::Sibling::ConflictCopy)
+                {
+                    continue;
+                }
+                let path = folder.join(&candidate);
+                match sharedfolder::read_any(&path, key) {
+                    Ok(Some(Found::Copy(copy)))
+                        if copy.header.lineage == lineage
+                            && copy.header.level == sharedfolder::LEVEL
+                            && copy.header.destino == destino
+                            && crate::idents::check(&copy.payload.snapshot, Some(&copy.header))
+                                .is_ok() =>
+                    {
+                        report.notes.push(format!(
+                            "{candidate} é uma cópia em conflito que a nuvem fez de {name}: o que só ela tinha foi juntado ao acervo, e ela não foi apagada. Confira e apague-a quando quiser."
+                        ));
+                        siblings.push(path);
+                        nines.push(copy);
+                    }
+                    _ => report.notes.push(format!(
+                        "{candidate} parece uma cópia em conflito que a nuvem fez de {name}, mas não é deste acervo neste destino; ela não foi usada."
+                    )),
+                }
+            }
+        }
+        mirror.state = state;
+    }
+    Ok(())
 }
 
 /// Opens the library, checks the token and processes one request.
@@ -14604,8 +15162,9 @@ fn served_snapshot(store: &Store, v2: bool, epoch: &str) -> Result<CabinetSnapsh
     if !v2 || epoch.is_empty() {
         return store.export_snapshot();
     }
-    #[allow(unused_mut)]
     let mut snapshot = store.export_with_idents(epoch)?;
+    // Só um cliente de nível 3 chega aqui (V2 abaixo dele: 503).
+    snapshot.schema_version = crate::storage::SCHEMA_VERSION;
     Ok(snapshot)
 }
 
@@ -15724,7 +16283,7 @@ impl IntranetPanel {
                 widgets::section(ui, "Pastas");
                 crate::help_ui::help(ui, "Os computadores trocam o acervo por um arquivo protegido pela sua senha, guardado nas pastas que você escolher: Google Drive, OneDrive, pendrive, pasta da rede. Pode ser mais de uma pasta; o Ponte usa a cópia mais recente e grava em todas as que alcançar.");
             });
-            widgets::small_muted(ui, "O arquivo ponte-sync.ponte fica dentro de cada pasta (desde a 0.52, o acervo vai em ponte-sync-formato9.ponte, ao lado dele).");
+            widgets::small_muted(ui, "O arquivo ponte-sync.ponte fica dentro de cada pasta (desde a 0.54, o acervo vai em ponte-sync-g3.ponte, ao lado dele).");
             ui.add_space(theme::S2);
             let mut remove: Option<usize> = None;
             for (index, path) in self.draft.folder_files.clone().iter().enumerate() {

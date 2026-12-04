@@ -68,7 +68,7 @@ fn sigadoc(number: &str, text: &str) -> crate::model::Capture {
 
 /// The journal of the shared file at `path` (format 9).
 fn journal(path: &std::path::Path) -> Vec<crate::sharedfolder::JournalEntry> {
-    match crate::sharedfolder::read_any(&crate::sharedfolder::nine_path(path), "senha-de-teste-123")
+    match crate::sharedfolder::read_any(&crate::sharedfolder::g3_path(path), "senha-de-teste-123")
         .unwrap()
     {
         Some(crate::sharedfolder::Found::Copy(copy)) => copy.payload.journal,

@@ -58,7 +58,7 @@ fn nine_content(path: &Path) -> (Value, usize, String) {
             copy.header.schema_version,
             copy.header.level
         ),
-        (9, 22, sharedfolder::LEVEL)
+        (9, 23, sharedfolder::LEVEL)
     );
     let triples = copy.payload.snapshot.idents.len();
     let epoch = std::mem::take(&mut copy.payload.snapshot.ident_epoch);
@@ -66,6 +66,10 @@ fn nine_content(path: &Path) -> (Value, usize, String) {
     // The proofs of level 2 (F3) are no content of format 8 either.
     copy.payload.refs_since = None;
     copy.payload.snapshot.id_high.clear();
+    // Nor the marks of level 3 (N3b2): the schema that says the level and
+    // what the rise was made from.
+    copy.payload.snapshot.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
+    copy.payload.snapshot.subida = None;
     for e in copy.payload.journal.iter_mut() {
         e.idents.clear();
         e.refs = None;
@@ -112,7 +116,7 @@ fn f2b_a_0_51_file_promoted_here_is_refused_by_a_0_51_reader() {
     assert!(!sync(&mut store).promoted, "joining first");
     let report = sync(&mut store);
     assert!(report.promoted, "{:?}", report.promotion_wait);
-    let nine = sharedfolder::nine_path(&file);
+    let nine = sharedfolder::g3_path(&file);
     let (content, triples, epoch) = nine_content(&nine);
     assert_eq!(
         comparable(&content, &content),
@@ -185,13 +189,15 @@ fn cards_in_format_8() -> Vec<(String, String)> {
 /// content and the same identities.
 #[test]
 fn f2b_a_library_migrated_through_f2b_exchanges_every_variant_with_another() {
-    on();
+    // The file starts as an 8 (since N3b2 a new one is born at -g3).
+    crate::idents::hooks::PROMOTION.with(|c| c.set(false));
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("Drive").join("ponte-sync.ponte");
     let a = crate::f2a_parity::scripted_file(dir.path(), &file);
     let mut a = a;
+    on();
     assert!(sync(&mut a).promoted);
-    let nine = sharedfolder::nine_path(&file);
+    let nine = sharedfolder::g3_path(&file);
     let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
     b.save_intranet_config(&folder_config("Outro", vec![file.display().to_string()]))
         .unwrap();

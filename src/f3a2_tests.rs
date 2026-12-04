@@ -344,10 +344,13 @@ pub(crate) fn two() -> (tempfile::TempDir, PathBuf, Store, Store) {
     let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
     a.save_intranet_config(&config("Casa")).unwrap();
     a.import_capture(&crate::model::sample_capture()).unwrap();
+    // The folder starts as an 8 (since N3b2 a new one is born at -g3).
+    hooks::PROMOTION.with(|c| c.set(false));
     fsync(&mut a);
     let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
     b.save_intranet_config(&config("Trabalho")).unwrap();
     fsync(&mut b);
+    hooks::PROMOTION.with(|c| c.set(true));
     assert!(fsync(&mut a).promoted);
     fsync(&mut b);
     (dir, path, a, b)
@@ -368,7 +371,7 @@ fn guard_of(dir: &Path, who: &str) -> PathBuf {
 }
 
 fn nine(path: &Path) -> crate::sharedfolder::Copy {
-    match crate::sharedfolder::read_any(&crate::sharedfolder::nine_path(path), KEY).unwrap() {
+    match crate::sharedfolder::read_any(&crate::sharedfolder::g3_path(path), KEY).unwrap() {
         Some(crate::sharedfolder::Found::Copy(copy)) => copy,
         _ => panic!("no copy of format 9"),
     }

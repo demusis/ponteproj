@@ -6859,7 +6859,7 @@ mod tests {
             .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
             .unwrap();
         assert!(report.promoted, "{:?}", report.promotion_wait);
-        let nine = ponteproj::sharedfolder::nine_path(&drive);
+        let nine = ponteproj::sharedfolder::g3_path(&drive);
         assert!(nine.is_file());
         (computer, drive, phone, nine)
     }
@@ -6888,7 +6888,7 @@ mod tests {
             store.save_intranet_config(&cfg).unwrap();
         };
         assert!(exchange(&mut a, false).promoted);
-        let nine = ponteproj::sharedfolder::nine_path(&drive);
+        let nine = ponteproj::sharedfolder::g3_path(&drive);
         use_file(&mut a, &nine);
         let target = |id| ponteproj::trash::Target { kind: ponteproj::trash::Kind::Document, id };
         a.trash_item(target(id)).unwrap();
@@ -6901,7 +6901,7 @@ mod tests {
         sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         assert_eq!(phone.trash_entries().unwrap().len(), 1);
         // B works through its own copy (a pen drive), from the same file.
-        let pen = dir.0.join("pen").join("ponte-sync-formato9.ponte");
+        let pen = dir.0.join("pen").join("ponte-sync-g3.ponte");
         std::fs::create_dir_all(pen.parent().unwrap()).unwrap();
         std::fs::copy(&nine, &pen).unwrap();
         let mut b = open(&dir.0, "b.sqlite3", "Computador B");
@@ -6938,12 +6938,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo ponte-sync-formato9.ponte, na mesma pasta do Drive."),
+            error.contains("O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo ponte-sync-g3.ponte, na mesma pasta do Drive."),
             "{error}"
         );
         assert_eq!(phone_state(&phone), before, "nothing changed on the phone");
         assert_eq!(std::fs::read(&work).unwrap(), stub, "the stub is left alone");
-        assert_eq!(phone.floor(&lineage).unwrap().format, 9, "floor 9");
+        // N3b2: a marker of level 3 never raises the floor (only copies
+        // and stubs below level 3 do).
+        assert_eq!(phone.floor(&lineage).unwrap().format, 0, "no floor from a marker");
         assert!(leftovers(&dir.0).is_empty());
     }
 
@@ -6956,7 +6958,7 @@ mod tests {
         let stub_work = dir.0.join("work-stub.ponte");
         std::fs::copy(&drive, &stub_work).unwrap();
         assert!(sync_paths(&mut phone, &stub_work.display().to_string(), "", KEY).is_err());
-        // The person picks ponte-sync-formato9.ponte: the app copies it.
+        // The person picks ponte-sync-g3.ponte: the app copies it.
         let work = dir.0.join("work.ponte");
         std::fs::copy(&nine, &work).unwrap();
         let answer = sync_paths(&mut phone, &work.display().to_string(), "", KEY).unwrap();
@@ -7360,7 +7362,10 @@ dia 2026-12-26 Recesso do celular
         let _reset = ResetHolidays;
         let dir = Dir::new();
         let (mut computer, _drive, mut phone, nine) = promoted_with_phone(&dir.0);
-        assert_eq!(ponteproj::sharedfolder::read_header(&nine).unwrap().unwrap().level, 2);
+        assert_eq!(
+            ponteproj::sharedfolder::read_header(&nine).unwrap().unwrap().level,
+            ponteproj::sharedfolder::LEVEL
+        );
         let work = dir.0.join("work.ponte");
         let work_s = work.display().to_string();
         std::fs::copy(&nine, &work).unwrap();
@@ -7371,7 +7376,12 @@ dia 2026-12-26 Recesso do celular
         sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         let pending = dir.0.join("pendente.ponte");
         std::fs::copy(&work, &pending).unwrap();
-        ponteproj::sharedfolder::reseal_for_test(&pending, KEY, 1, |_, payload| {
+        // As an older Ponte writes it (N3b2: no destination, schemas 22/21).
+        ponteproj::sharedfolder::reseal_for_test(&pending, KEY, 1, |header, payload| {
+            header.destino = 0;
+            header.schema_version = 22;
+            payload.snapshot.schema_version = 21;
+            payload.snapshot.subida = None;
             payload.journal.clear();
         })
         .unwrap();
@@ -7464,7 +7474,8 @@ dia 2026-12-26 Recesso do celular
         let _reset = ResetHolidays;
         let dir = Dir::new();
         std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
-        promote_on();
+        // The folder starts as an 8 (a new one is born at -g3 since N3b2).
+        ponteproj::idents::hooks::PROMOTION.with(|c| c.set(false));
         let drive = dir.0.join("drive").join("ponte-sync.ponte");
         let pen = dir.0.join("pen").join("ponte-sync.ponte");
         std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
@@ -7475,12 +7486,13 @@ dia 2026-12-26 Recesso do celular
         sync_files(&mut a, &[&drive, &pen]);
         let mut b = open(&dir.0, "b.sqlite3", "Computador B");
         sync_files(&mut b, &[&drive]);
+        promote_on();
         let promoted = sync_files(&mut a, &[&drive, &pen]);
         assert!(promoted.promoted, "{:?}", promoted.promotion_wait);
         sync_files(&mut b, &[&drive]);
         sync_files(&mut a, &[&drive, &pen]);
         sync_files(&mut b, &[&drive]);
-        let pen9 = ponteproj::sharedfolder::nine_path(&pen);
+        let pen9 = ponteproj::sharedfolder::g3_path(&pen);
         assert!(pen9.is_file());
         // The app copies the pen drive's file, the core exchanges with the
         // copy, and the app uploads it back.
@@ -7586,7 +7598,8 @@ dia 2026-12-26 Recesso do celular
         let _reset = ResetHolidays;
         let dir = Dir::new();
         std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
-        promote_on();
+        // The folder starts as an 8 (a new one is born at -g3 since N3b2).
+        ponteproj::idents::hooks::PROMOTION.with(|c| c.set(false));
         let drive = dir.0.join("drive").join("ponte-sync.ponte");
         std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
         let mut a = open(&dir.0, "a.sqlite3", "Computador A");
@@ -7595,9 +7608,10 @@ dia 2026-12-26 Recesso do celular
         sync_files(&mut a, &[&drive]);
         let mut b = open(&dir.0, "b.sqlite3", "Computador B");
         sync_files(&mut b, &[&drive]);
+        promote_on();
         assert!(sync_files(&mut a, &[&drive]).promoted);
         sync_files(&mut b, &[&drive]);
-        let nine = ponteproj::sharedfolder::nine_path(&drive);
+        let nine = ponteproj::sharedfolder::g3_path(&drive);
         let work = dir.0.join("work.ponte");
         let work_s = work.display().to_string();
         let mut phone = open(&dir.0, "celular.sqlite3", "Celular");
@@ -7834,7 +7848,8 @@ dia 2026-12-26 Recesso do celular
         let _reset = ResetHolidays;
         let dir = Dir::new();
         std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
-        promote_on();
+        // The folder starts as an 8 (a new one is born at -g3 since N3b2).
+        ponteproj::idents::hooks::PROMOTION.with(|c| c.set(false));
         let drive = dir.0.join("drive").join("ponte-sync.ponte");
         std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
         let mut a = open(&dir.0, "a.sqlite3", "Computador A");
@@ -7843,9 +7858,10 @@ dia 2026-12-26 Recesso do celular
         sync_files(&mut a, &[&drive]);
         let mut b = open(&dir.0, "b.sqlite3", "Computador B");
         sync_files(&mut b, &[&drive]);
+        promote_on();
         assert!(sync_files(&mut a, &[&drive]).promoted);
         sync_files(&mut b, &[&drive]);
-        let nine = ponteproj::sharedfolder::nine_path(&drive);
+        let nine = ponteproj::sharedfolder::g3_path(&drive);
         let work = dir.0.join("work.ponte");
         let work_s = work.display().to_string();
         let mut phone = open(&dir.0, "celular.sqlite3", "Celular");
@@ -7939,7 +7955,8 @@ dia 2026-12-26 Recesso do celular
     impl Team {
         fn new(dir: &Dir) -> Team {
             std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
-            promote_on();
+            // The folder starts as an 8 (a new one is born at -g3 since N3b2).
+            ponteproj::idents::hooks::PROMOTION.with(|c| c.set(false));
             let drive = dir.0.join("drive").join("ponte-sync.ponte");
             std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
             let mut a = open(&dir.0, "a.sqlite3", "Computador A");
@@ -7947,9 +7964,10 @@ dia 2026-12-26 Recesso do celular
             sync_files(&mut a, &[&drive]);
             let mut b = open(&dir.0, "b.sqlite3", "Computador B");
             sync_files(&mut b, &[&drive]);
+            promote_on();
             assert!(sync_files(&mut a, &[&drive]).promoted);
             sync_files(&mut b, &[&drive]);
-            let nine = ponteproj::sharedfolder::nine_path(&drive);
+            let nine = ponteproj::sharedfolder::g3_path(&drive);
             let work = dir.0.join("work.ponte");
             let phone = open(&dir.0, "celular.sqlite3", "Celular");
             let mut team = Team { a, phone, drive, nine, work };

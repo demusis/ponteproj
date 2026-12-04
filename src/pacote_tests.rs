@@ -76,7 +76,10 @@ fn whatsapp_file_import_creates_with_identity_and_proofs_and_edits_land_on_it() 
     a.save_intranet_config(&folder_config("Casa", files.clone()))
         .unwrap();
     a.import_capture(&crate::model::sample_capture()).unwrap();
+    // The folder starts as an 8 (since N3b2 a new one is born at -g3).
+    crate::idents::hooks::PROMOTION.with(|c| c.set(false));
     sync(&mut a);
+    on();
     assert!(sync(&mut a).promoted, "the folder moves to format 9");
     let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
     b.save_intranet_config(&folder_config("Trabalho", files))
@@ -191,9 +194,11 @@ fn a_library_over_the_limit_is_refused_in_format_9_and_nothing_is_lost() {
         .import_capture(&crate::model::sample_capture())
         .unwrap()
         .document_id;
+    crate::idents::hooks::PROMOTION.with(|c| c.set(false));
     sync(&mut store);
+    on();
     assert!(sync(&mut store).promoted);
-    let nine = sharedfolder::nine_path(&drive);
+    let nine = sharedfolder::g3_path(&drive);
     let header = sharedfolder::read_header(&nine).unwrap().unwrap();
     assert_eq!(
         (header.format, header.level),
@@ -412,7 +417,7 @@ fn a_library_that_fits_in_format_8_but_not_in_9_stops_without_writing() {
     let lineage = a.load_intranet_config().unwrap().folder_lineage;
     let still_eight = |a: &Store| {
         assert!(
-            !sharedfolder::nine_path(&drive).exists(),
+            !sharedfolder::g3_path(&drive).exists(),
             "no file of format 9"
         );
         let header = sharedfolder::read_header(&drive).unwrap().unwrap();
@@ -470,7 +475,7 @@ fn the_promotion_waits_for_a_conflict_copy_the_folder_card_warns_about() {
         .unwrap();
     let error = try_sync(&mut a).map(|_| ()).unwrap_err().to_string();
     assert!(error.contains("ponte-sync-NOTEBOOK-01.ponte"), "{error}");
-    assert!(!crate::sharedfolder::nine_path(&drive).exists());
+    assert!(!crate::sharedfolder::g3_path(&drive).exists());
     std::fs::remove_file(&copy).unwrap();
     assert!(sync(&mut a).promoted);
 }

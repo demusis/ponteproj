@@ -776,11 +776,11 @@ fn n3a_portable_copy_23_refused_by_21_reader() {
     );
 }
 
-/// V4: the folder and the team keep saying what the 0.53 says, with the
-/// library at 23. A 9/2 file (schema 22) is accepted as a base, the first
-/// write of a folder is 9/2 with 22 in the header and 21 in the content, no
-/// file of a destination 3 appears, and the main computer serves the
-/// content at 21.
+/// V4, as N3b2 leaves it: the library at 23; the first write of a folder
+/// is born at the destination 3 (m8), 9/3 with 23 in the header and in the
+/// content, another computer takes it as its base, and the main computer
+/// serves a client of level 3 the content at 23. (Until N3b2 this said
+/// 9/2, 22 and 21, and no `-g3`.)
 #[test]
 fn n3a_folder_and_team_still_9_2_schema_22_21() {
     assert_eq!(crate::storage::SCHEMA_VERSION, 23);
@@ -804,41 +804,44 @@ fn n3a_folder_and_team_still_9_2_schema_22_21() {
         .unwrap();
     a.import_capture(&capture("SEFAZ-PRO-2026/00501", "Um."))
         .unwrap();
-    sync(&mut a);
-    assert!(sync(&mut a).promoted, "o segundo troca sobe para o 9");
-    let nine = drive.join("ponte-sync-formato9.ponte");
+    assert!(sync(&mut a).created, "a pasta nasce no destino 3");
+    let nine = drive.join("ponte-sync-g3.ponte");
     let header = crate::sharedfolder::read_header(&nine).unwrap().unwrap();
     assert_eq!(header.format, crate::sharedfolder::FORMAT_9);
-    assert_eq!(header.level, 2);
-    assert_eq!(header.schema_version, 22, "esquema 22 no cabeçalho");
+    assert_eq!((header.level, header.destino), (3, 3));
+    assert_eq!(header.schema_version, 23, "esquema 23 no cabeçalho");
     let Some(crate::sharedfolder::Found::Copy(copy)) =
         crate::sharedfolder::read_any(&nine, KEY).unwrap()
     else {
         panic!("a cópia do formato 9");
     };
     assert_eq!(
-        copy.payload.snapshot.schema_version, 21,
-        "esquema 21 no conteúdo"
+        copy.payload.snapshot.schema_version, 23,
+        "esquema 23 no conteúdo"
     );
-    // Another computer takes that 9/2 as its base.
+    // Another computer takes that 9/3 as its base.
     let mut b = Store::open(&db_in(&dir.path().join("b"))).unwrap();
     b.save_intranet_config(&folder_config("Trabalho", files))
         .unwrap();
     sync(&mut b);
     sync(&mut b);
     assert_eq!(b.list_documents("").unwrap().len(), 1);
-    // Nothing of destination 3 anywhere in the folder.
-    let names: Vec<String> = std::fs::read_dir(&drive)
+    // Only the destination 3 and the stubs of the two old names.
+    let mut names: Vec<String> = std::fs::read_dir(&drive)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(
-        names
-            .iter()
-            .all(|n| !n.contains("-g3") && !n.contains("-g4")),
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "ponte-sync-formato9.ponte",
+            "ponte-sync-g3.ponte",
+            "ponte-sync.ponte"
+        ],
         "{names:?}"
     );
-    // The main computer serves the team the content at 21.
+    // The main computer serves a client of level 3 the content at 23.
     let host_db = db_in(&dir.path().join("host"));
     let mut host = Store::open(&host_db).unwrap();
     host.import_capture(&capture("SEFAZ-PRO-2026/00507", "Principal."))
@@ -864,7 +867,7 @@ fn n3a_folder_and_team_still_9_2_schema_22_21() {
     let RpcResponse::Snapshot(snapshot) = answer else {
         panic!("o retrato do principal")
     };
-    assert_eq!(snapshot.schema_version, 21);
+    assert_eq!(snapshot.schema_version, 23);
     hooks::PROMOTION.with(|c| c.set(false));
 }
 

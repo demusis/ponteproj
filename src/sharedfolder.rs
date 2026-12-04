@@ -62,11 +62,14 @@ pub const FORMAT_9: u32 = 9;
 /// The newest format this build reads.
 pub const NEWEST_FORMAT: u32 = FORMAT_9;
 /// The level of the format 9 this build writes and reads (a reader refuses
-/// a higher one: "Atualize o Ponte"). Level 2 (F3 of Frente F): every change
-/// carries the proof of the items it names (`idrefs::Refs`); a Ponte of
-/// level 1 (F2b) refuses the file, and a main computer of this build refuses
-/// the requests of one.
-pub const LEVEL: u32 = 2;
+/// a higher one: "Atualize o Ponte"). Nível 3 (N3b2): a cópia mora só em
+/// `<raiz>-g<N>.ponte` ([`destinos`]), e os nomes antigos guardam marcadores
+/// de nível 3, que um Ponte de nível 2 recusa antes de gravar; um principal
+/// desta versão recusa os pedidos de um cliente de nível 2.
+pub const LEVEL: u32 = 3;
+/// Desde o nível 2 (F3 da Frente F) cada alteração leva a prova dos itens
+/// que nomeia (`idrefs::Refs`).
+pub const PROOF_LEVEL: u32 = 2;
 /// What the file of format 9 adds to the stem of the configured name.
 pub const NINE_SUFFIX: &str = "-formato9";
 /// How every transport file of a shared folder starts.
@@ -127,6 +130,20 @@ fn is_zero(value: &u32) -> bool {
 pub fn schema_readable(header: &Header) -> bool {
     contract(header.format, header.level)
         .is_some_and(|rule| header.schema_version <= rule.cabecalho)
+}
+
+/// Nos testes: o destino 3 (`<stem>-g3.ponte`) ao lado do nome configurado
+/// `path`, para onde a pasta sobe (N3b2).
+#[cfg(any(test, feature = "test-support"))]
+pub fn g3_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ponte-sync");
+    path.with_file_name(crate::folder_health::destination_name(
+        stem,
+        PRIMEIRO_DESTINO,
+    ))
 }
 
 /// Where the file of format 9 of the configured path `path` lives: beside
@@ -462,7 +479,7 @@ struct StubBody {
 
 /// Whether `name` is a bare file name of a transport file (what a stub may
 /// point to: beside it, never elsewhere).
-fn bare_ponte_name(name: &str) -> bool {
+pub(crate) fn bare_ponte_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(['/', '\\', ':'])
         && name != "."
@@ -615,7 +632,7 @@ pub(crate) fn write_stamped(
     blobs: &Blobs,
     written_at: &str,
 ) -> Result<Header> {
-    ensure_fits(request, FORMAT, payload, blobs)?;
+    ensure_fits(request, (FORMAT, 0), payload, blobs)?;
     write_shaped(
         path,
         password,
@@ -642,11 +659,19 @@ pub fn write_nine(
     blobs: &Blobs,
 ) -> Result<Header> {
     write_checked(
-        path, password, request, payload, blobs, FORMAT_9, None, None,
+        path,
+        password,
+        request,
+        payload,
+        blobs,
+        (FORMAT_9, PRIMEIRO_DESTINO),
+        None,
+        None,
     )
 }
 
-/// [`write`] in `format` (8 or 9) that first compares, right before the
+/// [`write`] in `format` (8, or 9 at [`LEVEL`] in the destination `destino`
+/// of `(format, destino)`) that first compares, right before the
 /// rename, the plain start of the file at `path` with `expected` (what was
 /// read at the start of the exchange: `Some(None)` for "no file"): any
 /// difference fails with [`ChangedMeanwhile`] and leaves the file as it is.
@@ -659,14 +684,14 @@ pub fn write_checked(
     request: &WriteRequest<'_>,
     payload: &Payload,
     blobs: &Blobs,
-    format: u32,
+    (format, destino): (u32, u32),
     expected: Option<&Option<Vec<u8>>>,
     written_at: Option<&str>,
 ) -> Result<Header> {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let written_at = written_at.unwrap_or(&now);
     let nine = format >= FORMAT_9;
-    ensure_fits(request, format, payload, blobs)?;
+    ensure_fits(request, (format, destino), payload, blobs)?;
     write_shaped(
         path,
         password,
@@ -676,7 +701,7 @@ pub fn write_checked(
             format: if nine { FORMAT_9 } else { FORMAT },
             level: if nine { LEVEL } else { 0 },
             points_to: "",
-            destino: 0,
+            destino: if nine { destino } else { 0 },
             em_preparo: "",
         },
         written_at,
@@ -699,12 +724,13 @@ fn stub_body(moved_to: &str) -> Result<Vec<u8>> {
 }
 
 /// Writes a stub at `path` that points to `moved_to` (a file name beside
-/// it), comparing the destination as [`write_checked`] does.
+/// it, the destination `destino`), comparing the destination as
+/// [`write_checked`] does.
 pub fn write_stub(
     path: &Path,
     password: &str,
     request: &WriteRequest<'_>,
-    moved_to: &str,
+    (moved_to, destino): (&str, u32),
     expected: Option<&Option<Vec<u8>>>,
 ) -> Result<Header> {
     ensure!(
@@ -722,7 +748,7 @@ pub fn write_stub(
             format: FORMAT_9,
             level: LEVEL,
             points_to: moved_to,
-            destino: 0,
+            destino,
             em_preparo: "",
         },
         &written_at,
@@ -753,7 +779,7 @@ pub fn install_stub(
     path: &Path,
     password: &str,
     request: &WriteRequest<'_>,
-    moved_to: &str,
+    target: (&str, u32),
     expected: &Option<Vec<u8>>,
 ) -> Result<Stubbed> {
     let aside = if expected.is_some() {
@@ -761,7 +787,7 @@ pub fn install_stub(
     } else {
         None
     };
-    match write_stub(path, password, request, moved_to, Some(expected)) {
+    match write_stub(path, password, request, target, Some(expected)) {
         Ok(_) => Ok(Stubbed::Installed(aside)),
         Err(error) if error.is::<ChangedMeanwhile>() => Ok(Stubbed::Changed),
         Err(error) => Err(error),
@@ -954,7 +980,7 @@ fn total_len(header_len: usize, payload: &Payload, blobs: &Blobs) -> Result<u64>
 /// same.
 pub fn exact_len(
     request: &WriteRequest<'_>,
-    format: u32,
+    (format, destino): (u32, u32),
     payload: &Payload,
     blobs: &Blobs,
 ) -> Result<u64> {
@@ -971,7 +997,7 @@ pub fn exact_len(
         nonce: STANDARD.encode([0_u8; NONCE_BYTES]),
         level: if nine { LEVEL } else { 0 },
         points_to: String::new(),
-        destino: 0,
+        destino: if nine { destino } else { 0 },
         em_preparo: String::new(),
     };
     total_len(serde_json::to_vec(&header)?.len(), payload, blobs)
@@ -981,11 +1007,11 @@ pub fn exact_len(
 /// held in memory twice and nothing is written.
 fn ensure_fits(
     request: &WriteRequest<'_>,
-    format: u32,
+    shape: (u32, u32),
     payload: &Payload,
     blobs: &Blobs,
 ) -> Result<()> {
-    let expected = exact_len(request, format, payload, blobs)?;
+    let expected = exact_len(request, shape, payload, blobs)?;
     ensure!(
         expected <= write_limit(),
         crate::folder_health::too_big_message(Some(expected))
@@ -1118,46 +1144,6 @@ pub fn reseal_for_test(
             format: FORMAT_9,
             level,
             points_to: "",
-            destino: header.destino,
-            em_preparo: &header.em_preparo,
-        },
-        &header.written_at,
-        None,
-    )?;
-    Ok(())
-}
-
-/// Writes the stub at `path` again at `level`, pointing where it points
-/// (tests of F3: the stub an F2b promotion left is at level 1).
-#[cfg(test)]
-pub(crate) fn reseal_stub_for_test(path: &Path, password: &str, level: u32) -> Result<()> {
-    let Some(Found::Moved { header, moved_to }) = read_any(path, password)? else {
-        anyhow::bail!("{} não é um aviso do formato novo.", path.display());
-    };
-    let json = serde_json::to_vec(&StubBody {
-        moved_to: moved_to.clone(),
-    })?;
-    let mut body = Vec::with_capacity(json.len() + 32);
-    body.push(CONTAINER_VERSION);
-    put_u64(&mut body, json.len() as u64);
-    body.extend_from_slice(&json);
-    put_u64(&mut body, 0);
-    put_u64(&mut body, 0);
-    write_shaped(
-        path,
-        password,
-        &WriteRequest {
-            lineage: &header.lineage,
-            revision: header.revision,
-            writer: &header.writer,
-            writer_name: &header.writer_name,
-            schema_version: header.schema_version,
-        },
-        body,
-        &Shape {
-            format: FORMAT_9,
-            level,
-            points_to: &moved_to,
             destino: header.destino,
             em_preparo: &header.em_preparo,
         },
@@ -1341,7 +1327,10 @@ mod tests {
             + packed_len(&payload, &blobs).unwrap()
             + 16;
         assert_eq!(size, expected);
-        assert_eq!(exact_len(&request, FORMAT, &payload, &blobs).unwrap(), size);
+        assert_eq!(
+            exact_len(&request, (FORMAT, 0), &payload, &blobs).unwrap(),
+            size
+        );
         std::fs::remove_file(&path).unwrap();
         // One byte under the size: refused with the advice, nothing written.
         set_write_limit_for_test(size - 1);
@@ -1369,10 +1358,10 @@ mod tests {
         write_nine(&nine, "senha-forte-123", &request, &payload, &blobs).unwrap();
         let size9 = std::fs::metadata(&nine).unwrap().len();
         assert_eq!(
-            exact_len(&request, FORMAT_9, &payload, &blobs).unwrap(),
+            exact_len(&request, (FORMAT_9, PRIMEIRO_DESTINO), &payload, &blobs).unwrap(),
             size9
         );
-        assert!(size9 > exact_len(&request, FORMAT, &payload, &blobs).unwrap());
+        assert!(size9 > exact_len(&request, (FORMAT, 0), &payload, &blobs).unwrap());
         std::fs::remove_file(&nine).unwrap();
         set_write_limit_for_test(size9 - 1);
         let error = write_nine(&nine, "senha-forte-123", &request, &payload, &blobs)
@@ -1496,7 +1485,7 @@ mod tests {
             &old,
             "senha-forte-123",
             &request,
-            "ponte-sync-formato9.ponte",
+            ("ponte-sync-formato9.ponte", 2),
             None,
         )
         .unwrap();
@@ -1519,7 +1508,7 @@ mod tests {
             assert!(error.contains("Atualize"), "{error}");
         }
         // The stub never points outside its folder.
-        assert!(write_stub(&old, "senha-forte-123", &request, "../x.ponte", None).is_err());
+        assert!(write_stub(&old, "senha-forte-123", &request, ("../x.ponte", 3), None).is_err());
         // A writer that finds the destination changed leaves it alone.
         let before = std::fs::read(&nine).unwrap();
         let error = write_checked(
@@ -1528,7 +1517,7 @@ mod tests {
             &request,
             &payload,
             &Blobs::default(),
-            FORMAT_9,
+            (FORMAT_9, PRIMEIRO_DESTINO),
             Some(&None),
             None,
         )

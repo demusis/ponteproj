@@ -64,7 +64,9 @@ struct Two {
 }
 
 fn two() -> Two {
-    on();
+    // The folder as 0.53 leaves it: an 8 (since N3b2 a new folder is born
+    // at its destination, m8).
+    hooks::PROMOTION.with(|c| c.set(false));
     let dir = tempfile::tempdir().unwrap();
     let drive = dir.path().join("Drive").join("ponte-sync.ponte");
     std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
@@ -78,6 +80,7 @@ fn two() -> Two {
     b.save_intranet_config(&folder_config("Trabalho", files))
         .unwrap();
     sync(&mut b);
+    on();
     Two { dir, drive, a, b }
 }
 
@@ -88,8 +91,9 @@ fn promoted() -> Two {
     t
 }
 
+/// The file the folder rises to (N3b2: its destination `-g3`).
 fn nine(t: &Two) -> PathBuf {
-    sharedfolder::nine_path(&t.drive)
+    sharedfolder::g3_path(&t.drive)
 }
 
 fn entry(
@@ -265,9 +269,12 @@ fn f2b_r2_02_a_resume_finishes_every_9_before_anything_else() {
     a.save_intranet_config(&folder_config("Casa", both))
         .unwrap();
     a.import_capture(&crate::model::sample_capture()).unwrap();
+    // The folders start as 8 (a new one is born at -g3 since N3b2).
+    hooks::PROMOTION.with(|c| c.set(false));
     sync(&mut a);
+    on();
     let on = std::rc::Rc::new(std::cell::Cell::new(true));
-    failing_renames(sharedfolder::nine_path(&pen), on.clone());
+    failing_renames(sharedfolder::g3_path(&pen), on.clone());
     assert!(try_sync(&mut a).is_err(), "the promotion stops");
     assert!(
         try_sync(&mut a).is_err(),
@@ -284,7 +291,7 @@ fn f2b_r2_02_a_resume_finishes_every_9_before_anything_else() {
     sync(&mut a);
     for path in [&drive, &pen] {
         assert!(is_stub(path), "{}", path.display());
-        assert_eq!(format_of(&sharedfolder::nine_path(path)), 9);
+        assert_eq!(format_of(&sharedfolder::g3_path(path)), 9);
     }
 }
 

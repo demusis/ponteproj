@@ -577,14 +577,28 @@ pub fn library_header(real: &Path) -> anyhow::Result<Option<crate::sharedfolder:
 
 /// The file that holds the library for the configured path `real`: since
 /// the format 9, the file `<nome>-formato9.ponte` beside it (the name itself
-/// then holds only a small stub that points to it); before it, `real`.
+/// then holds only a small stub that points to it), and since N3b2 the
+/// destination its stub points to (`<nome>-g3.ponte`); before it, `real`.
+/// Only for the card: the stubs are followed by their plain header.
 fn live_file(real: &Path) -> PathBuf {
     let nine = crate::sharedfolder::nine_path(real);
-    if std::fs::metadata(&nine).is_ok_and(|m| m.is_file()) {
+    let mut file = if std::fs::metadata(&nine).is_ok_and(|m| m.is_file()) {
         nine
     } else {
         real.to_path_buf()
+    };
+    for _ in 0..2 {
+        let next = crate::sharedfolder::read_header(&file)
+            .ok()
+            .flatten()
+            .filter(|h| crate::sharedfolder::bare_ponte_name(&h.points_to))
+            .map(|h| file.with_file_name(&h.points_to));
+        match next {
+            Some(next) if std::fs::metadata(&next).is_ok_and(|m| m.is_file()) => file = next,
+            _ => break,
+        }
     }
+    file
 }
 
 /// The checks that need nothing from the content: not a path this computer

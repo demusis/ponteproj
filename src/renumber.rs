@@ -3496,7 +3496,7 @@ Message-ID: <mesmo@exemplo.org>
         let report = sync(&mut p.b);
         assert!(!report.promoted && report.conflicts == 1, "{report:?}");
         assert_eq!(bytes_of(&drive), before, "nothing went to the folder");
-        assert!(!crate::sharedfolder::nine_path(&drive).exists());
+        assert!(!crate::sharedfolder::g3_path(&drive).exists());
         assert_eq!(p.b.list_offline_outbox().unwrap().len(), 1);
         let card = p.b.list_sync_conflicts().unwrap().remove(0);
         assert!(card.unresolved);
@@ -3534,7 +3534,7 @@ Message-ID: <mesmo@exemplo.org>
             "{error}"
         );
         assert_eq!(bytes_of(&drive), before);
-        assert!(!crate::sharedfolder::nine_path(&drive).exists());
+        assert!(!crate::sharedfolder::g3_path(&drive).exists());
         assert_eq!(p.b.list_offline_outbox().unwrap().len(), 1);
     }
 
