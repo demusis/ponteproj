@@ -293,7 +293,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
         let key = text(env, &passphrase)?;
         let previous = text(env, &previous_passphrase)?;
         anyhow::ensure!(!key.is_empty(), "Digite a frase-senha da sincronização.");
-        with_writing_store(|store| sync_paths_with(store, &path, &pending, &key, &previous))
+        with_writing_store(|store| sync_paths_with(store, &path, &pending, &key, &previous, false))
     })
 }
 
@@ -306,7 +306,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
 /// of the file now at `path`, so the app can check what it will upload.
 #[cfg(test)]
 fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result<Value> {
-    sync_paths_with(store, path, pending, key, "")
+    sync_paths_with(store, path, pending, key, "", false)
 }
 
 /// [`sync_paths`] with `previous`, the password of the folder this phone
@@ -320,7 +320,9 @@ fn sync_paths_with(
     pending: &str,
     key: &str,
     previous: &str,
+    without_previous: bool,
 ) -> Result<Value> {
+    let _ = without_previous;
     // Open only to be looked at: the transport file and the pending copies
     // are not read, nothing is written, nothing is sent.
     store.refuse_in_consult()?;
@@ -8326,7 +8328,7 @@ dia 2026-12-26 Recesso do celular
         std::fs::copy(&g3, &work).unwrap();
         let (before, marker, kept) =
             (phone_state(&phone), std::fs::read(&work).unwrap(), std::fs::read(&pending).unwrap());
-        let error = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), KEY, "")
+        let error = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), KEY, "", false)
             .unwrap_err();
         let answer = error_answer(&error);
         assert!(
@@ -8355,7 +8357,7 @@ dia 2026-12-26 Recesso do celular
         let work = dir.0.join("work-marcador.ponte");
         std::fs::copy(&g3, &work).unwrap();
         let (before, kept) = (phone_state(&phone), std::fs::read(&pending).unwrap());
-        let error = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), NEW, "")
+        let error = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), NEW, "", false)
             .unwrap_err();
         let answer = error_answer(&error);
         assert!(
@@ -8384,7 +8386,7 @@ dia 2026-12-26 Recesso do celular
         let (mut phone, _g3, g4, pending) = rotated_with_pending(&dir.0);
         let work = dir.0.join("work-g4.ponte");
         std::fs::copy(&g4, &work).unwrap();
-        let answer = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), NEW, KEY)
+        let answer = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), NEW, KEY, false)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(answer["written"], json!(true), "{answer}");
         assert_eq!(answer["pending_settled"], json!(true), "{answer}");
@@ -8396,28 +8398,34 @@ dia 2026-12-26 Recesso do celular
         assert!(cfg.folder_key.is_empty() && cfg.folder_key_previous.is_empty(), "nothing saved");
     }
 
-    /// A pending copy that opens with no password the phone has (the one it
-    /// last synchronized with was lost, or never given), or that is damaged,
-    /// short or empty, never stops the phone: it is kept aside, unread, and
-    /// the exchange goes on; the person is told.
+    /// A pending copy that is damaged, short or empty, or whose header line
+    /// is whole but not valid, never stops the phone: it is kept aside,
+    /// unread, and the exchange goes on; the person is told. One written by
+    /// a newer Ponte still stops the exchange (nothing is set aside).
     #[test]
-    fn p4q_pending_that_does_not_open_is_kept_aside_and_never_wedges() {
+    fn p4q_spoiled_pending_is_kept_aside_and_never_wedges() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _reset = ResetHolidays;
         let dir = Dir::new();
         let (mut phone, _g3, g4, pending) = rotated_with_pending(&dir.0);
+        let raw = std::fs::read(&pending).unwrap();
         let spoiled = dir.0.join("pendente-novo-1.ponte");
         std::fs::write(&spoiled, b"nada que se abra").unwrap();
         let short = dir.0.join("pendente-novo-2.ponte");
         std::fs::write(&short, b"PON").unwrap();
-        let empty = dir.0.join("pendente-novo-3.ponte");
+        let bad_header = dir.0.join("pendente-novo-3.ponte");
+        let mut bytes = raw.clone();
+        let brace = bytes.iter().position(|b| *b == b'{').unwrap();
+        bytes[brace] = b'(';
+        std::fs::write(&bad_header, &bytes).unwrap();
+        let empty = dir.0.join("pendente-novo-4.ponte");
         std::fs::write(&empty, b"").unwrap();
-        let all = [&pending, &spoiled, &short, &empty];
+        let all = [&spoiled, &short, &bad_header, &empty];
         let kept: Vec<Vec<u8>> = all.iter().map(|p| std::fs::read(p).unwrap()).collect();
         let listed = all.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
         let work = dir.0.join("work-g4.ponte");
         std::fs::copy(&g4, &work).unwrap();
-        let answer = sync_paths_with(&mut phone, &work.display().to_string(), &listed, NEW, "")
+        let answer = sync_paths_with(&mut phone, &work.display().to_string(), &listed, NEW, "", false)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(answer["pending_settled"], json!(true), "{answer}");
         for (path, bytes) in all.iter().zip(&kept).take(3) {
@@ -8425,10 +8433,93 @@ dia 2026-12-26 Recesso do celular
             assert_eq!(std::fs::read(&aside).ok().as_ref(), Some(bytes), "{answer}");
         }
         let notes = answer["notes"].to_string();
-        assert!(notes.contains("não abre com a senha atual nem com a anterior"), "{answer}");
-        // The next exchange, with the pending copies gone, goes on.
-        std::fs::copy(&work, &g4).unwrap();
-        sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, "").unwrap();
+        assert!(notes.contains("está danificada ou incompleta"), "{answer}");
+        assert!(!notes.contains("senha anterior"), "{answer}");
+        // A pending copy of a newer Ponte stops the exchange, untouched.
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert!(text.contains("\"format\":9,"));
+        let newer = dir.0.join("pendente-novo-5.ponte");
+        let line_end = raw.iter().position(|b| *b == b'\n').unwrap();
+        let head = String::from_utf8(raw[..line_end].to_vec()).unwrap().replace("\"format\":9,", "\"format\":99,");
+        std::fs::write(&newer, [head.as_bytes(), &raw[line_end..]].concat()).unwrap();
+        std::fs::copy(&g4, &work).unwrap();
+        let error = sync_paths_with(&mut phone, &work.display().to_string(), &newer.display().to_string(), NEW, "", false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("versão mais nova do Ponte"), "{error:#}");
+        assert!(!ponteproj::sharedfolder::aside_path(&newer).unwrap().exists());
+    }
+
+    /// V5 on the phone: a pending copy sealed with the password that left,
+    /// when the phone no longer has it (the app was closed), is never set
+    /// aside by itself. The exchange goes on, the copy stays unsettled and
+    /// the app is asked for the previous password; one that opens nothing
+    /// is asked again; the right one merges it. "Continuar sem ela" sets it
+    /// aside, unread.
+    #[test]
+    fn p4q_pending_with_unknown_previous_password_asks_for_it() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, g4, pending) = rotated_with_pending(&dir.0);
+        let raw = std::fs::read(&pending).unwrap();
+        let second = dir.0.join("pendente-novo-9.ponte");
+        let work = dir.0.join("work-g4.ponte");
+        let work_s = work.display().to_string();
+        let pending_s = pending.display().to_string();
+        for typed in ["", "senha-que-nao-abre"] {
+            std::fs::copy(&g4, &work).unwrap();
+            let answer = sync_paths_with(&mut phone, &work_s, &pending_s, NEW, typed, false)
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(answer["asks_previous"], json!(true), "{typed}: {answer}");
+            assert_eq!(answer["pending_settled"], json!(false), "{answer}");
+            assert!(answer["unsettled"].to_string().contains("pendente.ponte"), "{answer}");
+            assert_eq!(std::fs::read(&pending).unwrap(), raw);
+            assert!(!ponteproj::sharedfolder::aside_path(&pending).unwrap().exists());
+        }
+        std::fs::copy(&pending, &second).unwrap();
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work_s, &pending_s, NEW, KEY, false).unwrap();
+        assert_eq!(answer["asks_previous"], json!(false), "{answer}");
+        assert_eq!(answer["pending_settled"], json!(true), "{answer}");
+        assert!(titles_in(&work, NEW).contains(&"Tarefa só no pendente".to_owned()));
+        // "Continuar sem ela": kept aside unread, settled, told.
+        std::fs::copy(&g4, &work).unwrap();
+        let answer =
+            sync_paths_with(&mut phone, &work_s, &second.display().to_string(), NEW, "", true).unwrap();
+        assert_eq!(answer["asks_previous"], json!(false), "{answer}");
+        assert_eq!(answer["pending_settled"], json!(true), "{answer}");
+        let aside = ponteproj::sharedfolder::aside_path(&second).unwrap();
+        assert_eq!(std::fs::read(&aside).unwrap(), raw);
+        assert!(answer["notes"].to_string().contains("sem a senha anterior"), "{answer}");
+        // The choice was for that exchange only (the copy is still there,
+        // as the app keeps it until it deletes the settled ones).
+        std::fs::copy(&g4, &work).unwrap();
+        let answer =
+            sync_paths_with(&mut phone, &work_s, &second.display().to_string(), NEW, "", false).unwrap();
+        assert_eq!(answer["asks_previous"], json!(true), "{answer}");
+    }
+
+    /// A pending copy that opens with the previous password but is of
+    /// another library is kept aside and said to be so, never "does not
+    /// open".
+    #[test]
+    fn p4q_previous_password_pending_of_another_library_is_named() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, g4, pending) = rotated_with_pending(&dir.0);
+        ponteproj::sharedfolder::reseal_for_test(&pending, KEY, 3, |header, _| {
+            header.lineage = "outro-acervo-de-teste".into();
+        })
+        .unwrap();
+        let work = dir.0.join("work-g4.ponte");
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work.display().to_string(), &pending.display().to_string(), NEW, KEY, false)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        let notes = answer["notes"].to_string();
+        assert!(!notes.contains("nem com a anterior"), "{answer}");
+        assert!(notes.contains("não é deste acervo"), "{answer}");
+        assert!(ponteproj::sharedfolder::aside_path(&pending).unwrap().exists());
     }
 
     /// RF11: the password the phone last synchronized with never opens a
@@ -8442,7 +8533,7 @@ dia 2026-12-26 Recesso do celular
         let work = dir.0.join("work-antigo.ponte");
         std::fs::copy(&pending, &work).unwrap();
         let (before, bytes) = (phone_state(&phone), std::fs::read(&work).unwrap());
-        assert!(sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, KEY).is_err());
+        assert!(sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, KEY, false).is_err());
         assert_eq!(phone_state(&phone), before);
         assert_eq!(std::fs::read(&work).unwrap(), bytes);
     }
@@ -8471,7 +8562,7 @@ dia 2026-12-26 Recesso do celular
         let floor = phone.floor(&lineage).unwrap().destino;
         for key in [NEW, KEY] {
             let bytes = prepared(chrono::Utc::now());
-            let error = format!("{:#}", sync_paths_with(&mut phone, &work.display().to_string(), "", key, "").unwrap_err());
+            let error = format!("{:#}", sync_paths_with(&mut phone, &work.display().to_string(), "", key, "", false).unwrap_err());
             assert!(error.contains(IN_PROGRESS), "{key}: {error}");
             assert_eq!(std::fs::read(&work).unwrap(), bytes);
             assert_eq!(phone_state(&phone), before);
@@ -8479,7 +8570,7 @@ dia 2026-12-26 Recesso do celular
         }
         let at = chrono::Utc::now() - chrono::Duration::days(5);
         prepared(at);
-        let error = format!("{:#}", sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, "").unwrap_err());
+        let error = format!("{:#}", sync_paths_with(&mut phone, &work.display().to_string(), "", NEW, "", false).unwrap_err());
         let date = at.format("%d/%m/%Y").to_string();
         assert!(
             error.contains(&format!("Uma troca de senha começou em {date} em outro aparelho e não terminou. Se aquele aparelho não voltar, digite de novo a senha anterior"))

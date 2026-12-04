@@ -55,3 +55,66 @@ class TrocaDeSenhaTest {
         )
     }
 }
+
+/** Review of P4q: the previous password asked for, cleared on forget, the remembered one offered again. */
+class SenhaAnteriorTest {
+    private val old = "senha-antiga-de-teste"
+    private val new = "senha-nova-de-teste"
+
+    @Test fun forgetAndResetClearEverything() {
+        val s = FolderPasswordState()
+        s.lastSynced = old; s.typedPrevious = old; s.withoutPrevious = true
+        s.pickRequest = PickRequest("ponte-sync-g4.ponte", true, "x"); s.previousAsked = PreviousRequest(false)
+        s.forget()
+        assertEquals("", s.lastSynced); assertEquals("", s.typedPrevious); assertFalse(s.withoutPrevious)
+        assertNull(s.pickRequest); assertNull(s.previousAsked)
+    }
+
+    @Test fun aSyncStartingClearsOnlyTheQuestions() {
+        val s = FolderPasswordState()
+        s.lastSynced = old
+        s.pickRequest = PickRequest("ponte-sync-g4.ponte", true, "x"); s.previousAsked = PreviousRequest(true)
+        s.syncStarted()
+        assertNull(s.pickRequest); assertNull(s.previousAsked); assertEquals(old, s.lastSynced)
+    }
+
+    @Test fun theTypedPreviousPasswordGoesFirstAndIsAskedAgainWhenItOpensNothing() {
+        val s = FolderPasswordState()
+        s.lastSynced = new
+        assertEquals("", s.previousFor(new))
+        // The core asks: nothing typed yet.
+        s.synced(new, pendingSettled = false, asksPrevious = true)
+        assertEquals(PreviousRequest(retry = false), s.previousAsked)
+        s.typedPrevious = "senha-errada"
+        assertEquals("senha-errada", s.previousFor(new))
+        s.synced(new, pendingSettled = false, asksPrevious = true)
+        assertEquals(PreviousRequest(retry = true), s.previousAsked)
+        s.typedPrevious = old
+        s.withoutPrevious = false
+        s.synced(new, pendingSettled = true, asksPrevious = false)
+        assertNull(s.previousAsked)
+        assertEquals("", s.typedPrevious)
+    }
+
+    @Test fun continueWithoutItIsForOneSyncOnly() {
+        val s = FolderPasswordState()
+        s.withoutPrevious = true
+        s.synced(new, pendingSettled = true, asksPrevious = false)
+        assertFalse(s.withoutPrevious)
+    }
+
+    @Test fun aReleasedPasswordSeedsTheLastOne() {
+        val s = FolderPasswordState()
+        s.released(old)
+        assertEquals(old, s.previousFor(new))
+    }
+
+    @Test fun theQuestionSaysWhatToTypeAndTheWayOut() {
+        assertTrue(PreviousRequest(false).message.contains("Digite a senha anterior da pasta"))
+        assertTrue(PreviousRequest(true).message.contains("não abre"))
+        assertEquals("Continuar sem ela", FolderPassword.WITHOUT_PREVIOUS)
+        assertTrue(FolderPassword.offerRemember(remembered = true, typedNew = new))
+        assertFalse(FolderPassword.offerRemember(remembered = false, typedNew = new))
+        assertFalse(FolderPassword.offerRemember(remembered = true, typedNew = ""))
+    }
+}

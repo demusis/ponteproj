@@ -19,6 +19,10 @@ internal object FolderPassword {
     const val CODE = "pick_file"
     const val TITLE = "Arquivo da pasta"
     const val NEW_PASSWORD_LABEL = "Senha nova da pasta"
+    const val WITHOUT_PREVIOUS = ""
+
+    /** After the first sync with a new password typed here, while the fingerprint keeps the old one. */
+    fun offerRemember(remembered: Boolean, typedNew: String): Boolean = false
 
     /** What goes to the core as the previous password: the last one synchronized with, when it is another. */
     fun previous(lastSynced: String, current: String): String = if (lastSynced == current) "" else lastSynced
@@ -43,4 +47,36 @@ internal object FolderPassword {
     fun wrongPick(expected: String, picked: String): String? =
         if (picked.isEmpty() || picked.equals(expected, ignoreCase = true)) null
         else "O arquivo escolhido é $picked, não $expected. Escolha $expected, na mesma pasta do Drive."
+}
+
+/** The core asked for the password the folder had before (a pending copy of this phone needs it). */
+internal data class PreviousRequest(val retry: Boolean) {
+    val message: String get() = ""
+}
+
+/**
+ * What the phone holds about the folder's password between syncs, only in memory (never saved): the last
+ * password synchronized with, a previous password typed when the core asked, the one-time "Continuar sem ela",
+ * and what the last sync asked the person.
+ */
+internal class FolderPasswordState {
+    @Volatile var lastSynced = ""
+    @Volatile var typedPrevious = ""
+    @Volatile var withoutPrevious = false
+    @Volatile var pickRequest: PickRequest? = null
+    @Volatile var previousAsked: PreviousRequest? = null
+
+    /** "Esquecer a senha", "Recomeçar": nothing of the passwords stays. */
+    fun forget() {}
+
+    /** A sync starts: what the last one asked is no longer asked. */
+    fun syncStarted() {}
+
+    fun released(pass: String) {}
+
+    /** The previous password that goes to the core with [pass]. */
+    fun previousFor(pass: String): String = ""
+
+    /** After a sync that answered: the last password, the typed previous one and the question. */
+    fun synced(pass: String, pendingSettled: Boolean, asksPrevious: Boolean) {}
 }
