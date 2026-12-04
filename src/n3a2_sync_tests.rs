@@ -18,6 +18,7 @@ fn exchange(worker: &SyncWorker) -> Result<String, String> {
             folder_key: Some(KEY.into()),
             allow_replace: false,
             accept_bad_copy: false,
+            rotation: None,
         })
         .unwrap();
     let outcome = worker

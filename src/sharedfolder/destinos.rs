@@ -177,6 +177,9 @@ pub enum Descoberta {
 pub struct Selecao<'a> {
     pub linhagem: Option<&'a str>,
     pub piso: Floor,
+    /// O plano de troca de senha deste aparelho que finaliza agora: a cópia
+    /// em preparo dele é a dele (§7.2, passo 4).
+    pub plano: Option<&'a str>,
 }
 
 fn nomes_da_pasta(pasta: &Path) -> std::io::Result<Vec<String>> {
@@ -322,7 +325,7 @@ fn situacao_da_copia(
         Situacao::OutraLinhagem
     } else if header.destino != destino {
         Situacao::ForaDoLugar
-    } else if !header.em_preparo.is_empty() {
+    } else if !header.em_preparo.is_empty() && selecao.plano != Some(header.em_preparo.as_str()) {
         Situacao::EmPreparo
     } else if !no_contrato {
         Situacao::ForaDoContrato

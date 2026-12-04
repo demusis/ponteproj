@@ -85,6 +85,7 @@ fn look(folder: &Path, new_password: bool, piso: Floor) -> Listagem {
         &Selecao {
             linhagem: Some(LINEAGE),
             piso,
+            plano: None,
         },
     ) {
         Descoberta::Listada(listing) => listing,
@@ -101,6 +102,7 @@ fn found(folder: &Path, new_password: bool, piso: Floor) -> Descoberta {
         &Selecao {
             linhagem: Some(LINEAGE),
             piso,
+            plano: None,
         },
     )
 }
@@ -276,6 +278,7 @@ fn n3b_only_a_finished_copy_in_its_own_name_is_offered() {
         &Selecao {
             linhagem: None,
             piso: floor(3),
+            plano: None,
         },
     ) else {
         panic!("listada")

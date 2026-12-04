@@ -2455,7 +2455,7 @@ fn delete_sent_outboxes(conn: &Connection, sent: &[(i64, String)]) -> Result<()>
 }
 
 /// Stores the network settings (sealed), also inside a caller's transaction.
-fn write_intranet_config(conn: &Connection, config: &IntranetConfig) -> Result<()> {
+pub(crate) fn write_intranet_config(conn: &Connection, config: &IntranetConfig) -> Result<()> {
     config.validate()?;
     let payload = seal(&serde_json::to_vec(&config.for_storage())?)?;
     conn.execute(
@@ -2982,6 +2982,27 @@ impl Store {
         // first exchange that gave this library a revision.
         let never_exchanged = config.synced_revision == 0 && config.host_generation.is_empty();
         let previous = self.load_intranet_config().ok();
+        // P4p2: a password typed in place of the one this computer last
+        // synchronized with (it opens the guard) keeps that one as the
+        // "senha da última sincronização"; typing more never replaces it.
+        if let Some(stored) = previous.as_ref().filter(|p| {
+            !p.folder_key.is_empty()
+                && p.folder_key != config.folder_key
+                && p.folder_key_previous == config.folder_key_previous
+        }) {
+            let guard = self.guard_copy_path();
+            if guard.is_some_and(|g| {
+                matches!(
+                    crate::sharedfolder::read(&g, &stored.folder_key),
+                    Ok(Some(_))
+                )
+            }) {
+                config.folder_key_previous = stored.folder_key.clone();
+            }
+        }
+        if config.folder_key_previous == config.folder_key {
+            config.folder_key_previous.clear();
+        }
         let was_pending = previous.as_ref().is_some_and(|p| p.join_replaces_items);
         config.join_replaces_items = if !never_exchanged {
             false
@@ -5957,8 +5978,15 @@ impl Store {
         allow_replace: bool,
         reporter: &crate::ai::Reporter,
     ) -> Result<FolderSyncReport> {
-        // A troca de senha pela metade continua antes (§7.2).
+        // A troca de senha pela metade continua antes (§7.2); se ela passou
+        // do ponto sem volta agora, a troca segue com a senha nova.
+        let before = self.rotation.rotated_to.take();
         let notes = self.rotation_before_exchange(cfg, key, reporter)?;
+        let rotated = self.rotation.rotated_to.clone();
+        if rotated.is_none() {
+            self.rotation.rotated_to = before;
+        }
+        let key = rotated.as_deref().unwrap_or(key);
         let mut report = self.sync_with_folders_inner(cfg, key, allow_replace, reporter)?;
         report.notes.extend(notes);
         #[cfg(test)]
@@ -5966,7 +5994,7 @@ impl Store {
         Ok(report)
     }
 
-    fn sync_with_folders_inner(
+    pub(crate) fn sync_with_folders_inner(
         &mut self,
         cfg: &IntranetConfig,
         key: &str,
@@ -5992,6 +6020,13 @@ impl Store {
         let paths = cfg.folder_paths();
         let mut report = FolderSyncReport::default();
         reporter.step("Lendo as pastas…");
+        // A password change finishing now (§7.2, steps 4 and 5), and the
+        // password that left, for this computer's own files.
+        let finishing = self.rotation.finishing.clone();
+        let previous_key = (!phone)
+            .then(|| self.previous_folder_key(cfg, key))
+            .flatten();
+        let own_plan = (!phone).then(|| self.own_plan_id()).flatten();
         // What each file read starts with (magic and header, salt and nonce
         // included): a writer compares it, byte for byte, right before it
         // replaces the file (design F2b §3.2).
@@ -6085,6 +6120,7 @@ impl Store {
             let selecao = sharedfolder::Selecao {
                 linhagem: known.as_deref(),
                 piso: start_floor,
+                plano: finishing.as_ref().map(|f| f.plan.as_str()),
             };
             let listagem = match sharedfolder::descobrir(
                 folder,
@@ -6311,6 +6347,9 @@ impl Store {
         let mut stale_paths: Vec<PathBuf> = Vec::new();
         // The guard became a donor: kept aside before it is replaced.
         let mut guard_demoted = false;
+        // Copies at an earlier destination sealed with the password that
+        // left, after the plan's own stubs: kept aside, never merged (RF11).
+        let mut old_key_copies: Vec<PathBuf> = Vec::new();
         if !phone {
             place_destinations(
                 &mut mirrors,
@@ -6321,6 +6360,10 @@ impl Store {
                 &mut expected,
                 &mut report,
                 &mut blocked,
+                (
+                    &|| sharedfolder::senha_nova_desde_a_ultima_troca(guard_path.as_deref(), key),
+                    own_plan.as_deref(),
+                ),
             )?;
         }
         // Read by the listing and not taken: another destination, a copy out
@@ -6341,9 +6384,63 @@ impl Store {
         if !phone && at_destination {
             // Only the destination is written now.
             absent.clear();
-            if !mirrors
-                .iter()
-                .any(|m| matches!(m.state, MirrorState::Good(..)))
+            // An earlier destination `-g<k>`: a copy that opens with this
+            // password is a donor (3a); with the password that left, it is
+            // read and merged only by the plan's own finalization (step 5),
+            // and otherwise kept aside. Each gets the stub (`install_stub`).
+            for mirror in &mut mirrors {
+                let name = file_name(&mirror.destination);
+                for arquivo in mirror
+                    .listagem
+                    .arquivos
+                    .iter()
+                    .filter(|a| a.destino < destino)
+                {
+                    let path = &arquivo.caminho;
+                    let Ok(observed) = sharedfolder::observe(path) else {
+                        continue;
+                    };
+                    let ours = |h: &sharedfolder::Header| {
+                        h.lineage == lineage && h.destino == arquivo.destino
+                    };
+                    let read = match (&arquivo.situacao, &previous_key) {
+                        (Situacao::Anterior, _) => mirror.lidos.remove(path).and_then(|r| r.ok()),
+                        (Situacao::NaoAbre, Some(old)) => sharedfolder::read_any(path, old).ok(),
+                        _ => None,
+                    };
+                    match read.flatten() {
+                        Some(Found::Copy(copy))
+                            if ours(&copy.header) && copy.header.em_preparo.is_empty() =>
+                        {
+                            if matches!(arquivo.situacao, Situacao::Anterior) {
+                                donors.push(copy);
+                            } else if finishing.is_some() {
+                                if crate::idents::check(&copy.payload.snapshot, Some(&copy.header))
+                                    .is_err()
+                                {
+                                    continue;
+                                }
+                                siblings.push(path.clone());
+                                nines.push(copy);
+                            } else {
+                                old_key_copies.push(path.clone());
+                            }
+                        }
+                        Some(Found::Moved { header, .. })
+                            if finishing.is_some() && header.lineage == lineage => {}
+                        _ => continue,
+                    }
+                    expected.insert(path.clone(), observed);
+                    stub_targets.push((path.clone(), name.clone()));
+                }
+            }
+            // The plan's finalization writes its destination again where it
+            // is gone (V6), from the earlier one read with the old password.
+            let rewrite = finishing.is_some() && !siblings.is_empty();
+            if !rewrite
+                && !mirrors
+                    .iter()
+                    .any(|m| matches!(m.state, MirrorState::Good(..)))
             {
                 // No copy of the destination in its own name to build on (a
                 // cloud's conflict copy is never the base alone, §1.7, RF18):
@@ -6372,7 +6469,14 @@ impl Store {
                             mirrors.first().map_or(String::new(), |m| file_name(&m.destination))
                         )
                     });
-                bail!("{name}");
+                // With the cards of the destinations that are no base (V1).
+                let cards: String = report
+                    .notes
+                    .iter()
+                    .filter(|n| n.contains(crate::rotation::V1_CARD))
+                    .map(|n| format!(" {n}"))
+                    .collect();
+                bail!("{name}{cards}");
             }
             // A destination missing from a mirror is created only with every
             // mirror at hand and no conflict copy in any (RF19, V10).
@@ -6584,6 +6688,22 @@ impl Store {
             }
             copies.append(&mut nines);
         }
+        // P4p2: the guard sealed with the password that left (this computer
+        // took a new one since) is read with it and is a donor (Q6); it is
+        // written again with this one.
+        let mut guard_from_previous = false;
+        if let (Some(path), Some(old), Some(h)) = (&guard_path, &previous_key, &guard_header) {
+            if h.lineage == lineage
+                && h.format >= sharedfolder::FORMAT_9
+                && sharedfolder::read(path, key).is_err()
+            {
+                if let Ok(Some(copy)) = sharedfolder::read(path, old) {
+                    donors.push(copy);
+                    guard_header = None;
+                    guard_from_previous = true;
+                }
+            }
+        }
         // The folder's file is one this build no longer writes (an 8 with
         // the promotion on, a 9 below level 3): it only rises (F4a, N3b2).
         let frozen = !at_destination && (nine_mode || promotion_on());
@@ -6673,7 +6793,8 @@ impl Store {
                 best.header.revision >= cfg.synced_revision
                     || overwritten
                     || first_nine
-                    || level_up,
+                    || level_up
+                    || guard_from_previous,
                 "A pasta ainda não recebeu a versão mais recente (revisão {} na pasta, {} neste computador). Espere a nuvem terminar de sincronizar e tente de novo.",
                 best.header.revision,
                 cfg.synced_revision
@@ -6929,6 +7050,7 @@ impl Store {
             promote,
             expected,
             left_out,
+            old_key_copies,
         };
         let result = self.reconcile_with_folders(
             cfg,
@@ -6990,6 +7112,7 @@ impl Store {
             promote,
             expected,
             left_out,
+            old_key_copies,
         } = plan;
         // Before any number is given: what every copy read gave (RF3).
         let marks = crate::renumber::pass_marks(copies, &foreign, &donors, &left_out);
@@ -8182,6 +8305,8 @@ impl Store {
                 // A 9 below the level of this build, even with the very
                 // same content: it counts as updated only once read back.
                 || (nine_out && copy.header.level < sharedfolder::LEVEL)
+                // The plan's own copy in preparation is finalized (§7.2, 4).
+                || !copy.header.em_preparo.is_empty()
             {
                 targets.push(copy.path.clone());
             }
@@ -8500,6 +8625,10 @@ impl Store {
         //    format 9 (when that one is there), the file it holds moved
         //    aside first and kept; a file another writer put there meanwhile
         //    is put back (or kept aside) and taken in next time.
+        #[cfg(test)]
+        if self.rotation.finishing.is_some() {
+            crate::rotation::hooks::hit("antes-dos-marcadores")?;
+        }
         let mut stubbed_all = true;
         for (path, name) in &stub_plan {
             let nine = path.with_file_name(name);
@@ -8525,7 +8654,13 @@ impl Store {
                         report.written_to.push(path.display().to_string());
                     }
                     if let Some(aside) = aside {
-                        report.notes.push(if strangers.contains(path) {
+                        report.notes.push(if old_key_copies.contains(path) {
+                            format!(
+                                "{} A cópia foi guardada à parte em {} e não foi usada.",
+                                crate::rotation::OLD_COPY,
+                                aside.display()
+                            )
+                        } else if strangers.contains(path) {
                             format!(
                                 "{} tinha um arquivo de OUTRO acervo, gravado por uma versão anterior do Ponte (ela começa um acervo novo quando não encontra o arquivo). Ele foi guardado em {} e o aviso do formato novo voltou ao lugar; atualize o Ponte nesse aparelho.",
                                 path.display(),
@@ -8542,6 +8677,7 @@ impl Store {
                 }
                 Ok(sharedfolder::Stubbed::Changed) => {
                     stubbed_all = false;
+                    report.stub_changed = true;
                     report.notes.push(format!(
                         "{} mudou durante a sincronização e ficou como está; a próxima sincronização o recebe e põe de volta o aviso do formato novo.",
                         path.display()
@@ -9050,7 +9186,7 @@ impl Store {
     /// Where this library keeps its own last written transport copy: beside
     /// the library file, so every library (and every test) has its own.
     /// `None` for a library without a file (in memory).
-    fn guard_copy_path(&self) -> Option<PathBuf> {
+    pub(crate) fn guard_copy_path(&self) -> Option<PathBuf> {
         let db = self.conn.path().filter(|p| !p.is_empty())?;
         Some(PathBuf::from(format!("{db}-guarda.ponte")))
     }
@@ -13470,6 +13606,8 @@ pub struct FolderSyncReport {
     pub promotion_wait: Option<String>,
     /// This exchange moved the folder to the shared file of format 9.
     pub promoted: bool,
+    /// An old name changed between its reading and its stub (§7.2, step 5).
+    pub stub_changed: bool,
 }
 
 /// What separates the reason of a card of an old copy from what the change
@@ -13563,6 +13701,8 @@ struct FolderPlan {
     expected: BTreeMap<PathBuf, Option<Vec<u8>>>,
     /// The numbers given in copies read and not used otherwise (RF3).
     left_out: crate::renumber::Marks,
+    /// Copies sealed with the password that left, kept aside (RF11).
+    old_key_copies: Vec<PathBuf>,
 }
 
 /// Whether a folder exchange may promote the folder to the shared file of
@@ -15075,6 +15215,7 @@ fn place_destinations(
     expected: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
     report: &mut FolderSyncReport,
     blocked: &mut Vec<String>,
+    (senha_nova, own_plan): (&dyn Fn() -> bool, Option<&str>),
 ) -> Result<()> {
     use crate::sharedfolder::{self, Found, Situacao};
     // O destino que a cópia diz (o do formato, sem o campo).
@@ -15095,6 +15236,8 @@ fn place_destinations(
             sharedfolder::header_line(&mirror.destination).unwrap_or(None),
         );
         let mut state = MirrorState::Absent;
+        // The name of the destination is there and does not open (§7.2).
+        let mut unopened_here = false;
         for arquivo in &mirror.listagem.arquivos {
             let shown = file_name(&arquivo.caminho);
             let here = arquivo.destino == destino;
@@ -15160,9 +15303,13 @@ fn place_destinations(
                 }
                 _ if here => {
                     let why = match &arquivo.situacao {
-                        Situacao::NaoAbre => format!(
-                            "O arquivo {shown} não abre com a senha deste computador. Confira a senha em Ajustes ▸ Equipe e sincronização. {CLOUD_NOT_DONE}"
-                        ),
+                        Situacao::NaoAbre => {
+                            unopened_here = true;
+                            crate::rotation::unopened(&mirror.listagem, arquivo, senha_nova)
+                                .unwrap_or_else(|| format!(
+                                    "O arquivo {shown} não abre com a senha deste computador. Confira a senha em Ajustes ▸ Equipe e sincronização. {CLOUD_NOT_DONE}"
+                                ))
+                        }
                         _ => format!(
                             "{shown} não é uma cópia deste acervo que este computador possa usar; renomeie-o ou retire-o da pasta"
                         ),
@@ -15174,7 +15321,7 @@ fn place_destinations(
                     }
                     state = MirrorState::Held(why);
                 }
-                _ => {}
+                _ => report.notes.extend(crate::rotation::card(arquivo, own_plan)),
             }
         }
         if matches!(state, MirrorState::Absent)
@@ -15211,6 +15358,14 @@ fn place_destinations(
                             && crate::idents::check(&copy.payload.snapshot, Some(&copy.header))
                                 .is_ok() =>
                     {
+                        if unopened_here && copy.header.em_preparo.is_empty() {
+                            // Two password changes finished unseen (V2): the
+                            // name holds the other one's.
+                            let why = crate::rotation::TWO_ROTATIONS.to_owned();
+                            report.notes.push(why.clone());
+                            state = MirrorState::Held(why);
+                            continue;
+                        }
                         report.notes.push(format!(
                             "O conteúdo de {candidate} foi lido nesta sincronização (é uma cópia em conflito que a nuvem fez de {name}); o que não pôde entrar no acervo ficou nos cartões de conflito. O arquivo pode ser apagado; enquanto existir, a troca de senha espera."
                         ));
@@ -15865,6 +16020,19 @@ struct SyncRequest {
     /// And then "Substituir mesmo assim": although its safety copy is not a
     /// good one.
     accept_bad_copy: bool,
+    /// A change of the folder's password asked in the window (§7.2).
+    rotation: Option<RotationAsk>,
+}
+
+#[cfg(feature = "desktop")]
+/// What the window asks of the folder's password change.
+enum RotationAsk {
+    /// Change it to this one.
+    Rotate(String),
+    /// The new one, typed again for a change left half-way.
+    Resume(String),
+    /// "Desistir da troca".
+    GiveUp,
 }
 
 #[cfg(feature = "desktop")]
@@ -15954,6 +16122,9 @@ pub struct SyncDone {
     /// What the person must know although the exchange worked (a safety copy
     /// that is not a good copy).
     pub notes: Vec<String>,
+    /// The folder's new password, when a change of it passed the point of
+    /// no return in this run: the window takes it as its own.
+    pub folder_key: Option<String>,
 }
 
 #[cfg(feature = "desktop")]
@@ -15983,14 +16154,49 @@ fn run_sync_inner(
                     cfg.folder_key = key.clone();
                 }
             }
-            let key = cfg.folder_key.clone();
+            let mut key = cfg.folder_key.clone();
+            let mut notes = Vec::new();
+            if let Some(ask) = &request.rotation {
+                let outcome = match ask {
+                    RotationAsk::Rotate(nova) => {
+                        Some(store.rotate_folder_password(cfg, &key, nova, reporter)?)
+                    }
+                    RotationAsk::Resume(typed) => {
+                        store.resume_folder_rotation(cfg, &key, Some(typed), reporter)?
+                    }
+                    RotationAsk::GiveUp => {
+                        store.give_up_folder_rotation()?;
+                        None
+                    }
+                };
+                match outcome {
+                    Some(crate::rotation::RotationOutcome::Desfeita { message }) => {
+                        notes.push(message)
+                    }
+                    Some(crate::rotation::RotationOutcome::Concluida { notes: more, .. }) => {
+                        notes.extend(more)
+                    }
+                    _ => {}
+                }
+                let session = std::mem::take(&mut cfg.folder_key);
+                *cfg = store.load_intranet_config()?;
+                if cfg.folder_key.is_empty() {
+                    cfg.folder_key = session;
+                }
+                key = store
+                    .rotation
+                    .rotated_to
+                    .clone()
+                    .unwrap_or(cfg.folder_key.clone());
+            }
             let report = store.sync_with_folders(cfg, &key, request.allow_replace, reporter);
-            let notes = store.take_replacement_notes();
+            notes.extend(store.take_replacement_notes());
             let report = report?;
             Ok(SyncDone {
                 changed: report.changed,
                 summary: report.summary(),
                 notes,
+                folder_key: store.rotation.rotated_to.take(),
             })
         }
         _ => {
@@ -16003,6 +16209,7 @@ fn run_sync_inner(
                 changed,
                 summary,
                 notes,
+                folder_key: None,
             })
         }
     }
@@ -16041,6 +16248,12 @@ pub struct IntranetPanel {
     sticky_warning: Option<String>,
     show_folder_key: bool,
     folder_key_confirm: String,
+    /// Changing the folder's password: the new one and its repeat, what the
+    /// next exchange asks, and whether a change left half-way asks for it.
+    rotation_new: String,
+    rotation_confirm: String,
+    rotation_next: Option<RotationAsk>,
+    rotation_asks: bool,
     force_next_sync: bool,
     manual_sync: bool,
     pending_resolution: Option<(i64, ConflictResolution)>,
@@ -16216,6 +16429,7 @@ impl IntranetPanel {
             self.draft.host_generation = stored.host_generation;
             self.draft.folder_identity = stored.folder_identity;
             self.draft.synced_level = stored.synced_level;
+            self.draft.folder_key_previous = stored.folder_key_previous;
             if self.draft.folder_writer.trim().is_empty() {
                 self.draft.folder_writer = stored.folder_writer;
             }
@@ -16232,6 +16446,7 @@ impl IntranetPanel {
             self.draft.host_generation = stored.host_generation;
             self.draft.folder_identity = stored.folder_identity;
             self.draft.synced_level = stored.synced_level;
+            self.draft.folder_key_previous = stored.folder_key_previous;
         }
     }
 
@@ -16625,6 +16840,9 @@ impl IntranetPanel {
             ui.add_space(theme::S2);
             ui.checkbox(&mut self.draft.remember_folder_key, "Guardar a senha neste computador")
                 .on_hover_text("Fica guardada neste computador, protegida pela sua conta do Windows. Desmarcada, vale só até fechar o Ponte.");
+            if !first_time {
+                self.rotation_block(ui, width);
+            }
         });
         ui.add_space(theme::S3);
 
@@ -16692,6 +16910,77 @@ impl IntranetPanel {
             .show(ui, |ui| {
                 widgets::small_muted(ui, "Espere a nuvem terminar de sincronizar antes de abrir o Ponte no outro computador. Sem a senha o arquivo não abre em lugar nenhum, nem para os autores do Ponte.");
                 widgets::small_muted(ui, "O que você importa ou edita fica salvo neste computador e vai para as pastas ao sincronizar: ao abrir o Ponte, a cada 5 minutos, e em “Sincronizar agora”. Ao fechar, o Ponte avisa se algo ainda não foi enviado.");
+            });
+    }
+
+    /// "Trocar a senha da pasta" (§7.2), and the new password asked again
+    /// for a change left half-way.
+    fn rotation_block(&mut self, ui: &mut egui::Ui, width: f32) {
+        use crate::widgets;
+        ui.add_space(crate::theme::S2);
+        egui::CollapsingHeader::new("Trocar a senha da pasta")
+            .id_salt("folder-rotate")
+            .default_open(self.rotation_asks)
+            .show(ui, |ui| {
+                for line in crate::rotation::SCREEN_TEXT {
+                    widgets::small_muted(ui, *line);
+                }
+                widgets::field_label(ui, "Senha nova");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rotation_new)
+                        .password(!self.show_folder_key)
+                        .desired_width(width),
+                );
+                if !self.rotation_asks {
+                    widgets::field_label(ui, "Repita a senha nova");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rotation_confirm)
+                            .password(!self.show_folder_key)
+                            .desired_width(width),
+                    );
+                }
+                let idle = !self.sync_in_flight;
+                ui.horizontal_wrapped(|ui| {
+                    let mut ask = None;
+                    if self.rotation_asks {
+                        if ui
+                            .add_enabled(idle, widgets::primary("Continuar a troca"))
+                            .clicked()
+                        {
+                            ask = Some(RotationAsk::Resume(self.rotation_new.clone()));
+                        }
+                        if ui
+                            .add_enabled(idle, widgets::secondary("Desistir da troca"))
+                            .clicked()
+                        {
+                            ask = Some(RotationAsk::GiveUp);
+                        }
+                    } else if ui
+                        .add_enabled(idle, widgets::primary("Trocar a senha"))
+                        .clicked()
+                    {
+                        let problem = if self.rotation_new != self.rotation_confirm {
+                            Some("As duas senhas não coincidem.".to_owned())
+                        } else {
+                            crate::sharedfolder::validate_password(&self.rotation_new)
+                                .err()
+                                .map(|e| e.to_string())
+                        };
+                        match problem {
+                            Some(text) => {
+                                self.error = true;
+                                self.message = text;
+                            }
+                            None => ask = Some(RotationAsk::Rotate(self.rotation_new.clone())),
+                        }
+                    }
+                    if ask.is_some() {
+                        self.rotation_next = ask;
+                        self.error = false;
+                        self.message = "Trocando a senha da pasta…".into();
+                        self.request_full_sync();
+                    }
+                });
             });
     }
 
@@ -17036,6 +17325,7 @@ impl IntranetPanel {
                     folder_key: Some(self.draft.folder_key.clone()).filter(|k| !k.is_empty()),
                     allow_replace: std::mem::take(&mut self.allow_replace_next),
                     accept_bad_copy: std::mem::take(&mut self.accept_bad_copy_next),
+                    rotation: self.rotation_next.take(),
                 };
                 if worker.requests.send(request).is_ok() {
                     self.sync_in_flight = true;
@@ -17067,6 +17357,13 @@ impl IntranetPanel {
                 Ok(done) => {
                     self.offline = false;
                     self.replace_confirmation = None;
+                    self.rotation_asks = false;
+                    if let Some(key) = &done.folder_key {
+                        // The folder's password changed: the window's too.
+                        self.draft.folder_key = key.clone();
+                        self.rotation_new.clear();
+                        self.rotation_confirm.clear();
+                    }
                     self.last_sync_finished = Some((Instant::now(), done.changed));
                     self.last_summary = done.summary.clone();
                     let when = store
@@ -17086,6 +17383,7 @@ impl IntranetPanel {
                 Err(error) => {
                     self.offline = true;
                     self.last_sync_finished = Some((Instant::now(), false));
+                    self.rotation_asks = error.contains(crate::rotation::ASK_NEW);
                     if let Some(rest) = error.strip_prefix(CONFIRM_BAD_COPY) {
                         self.replace_confirmation = Some(rest.trim().to_owned());
                         self.replace_bad_copy = true;
@@ -17128,6 +17426,7 @@ impl IntranetPanel {
                 changed,
                 summary,
                 notes,
+                ..
             }) => {
                 if !notes.is_empty() {
                     self.sticky_warning = Some(notes.join(" "));
@@ -24749,6 +25048,7 @@ mod tied_mirror_tests {
                     changed: true,
                     summary: sentence.into(),
                     notes: Vec::new(),
+                    folder_key: None,
                 }),
                 manual: true,
             },
@@ -24771,6 +25071,7 @@ mod tied_mirror_tests {
                     changed: true,
                     summary: String::new(),
                     notes: Vec::new(),
+                    folder_key: None,
                 }),
                 manual: true,
             },

@@ -1,5 +1,5 @@
-//! A troca de senha da pasta compartilhada, no computador, até o ponto sem
-//! volta (etapa P4p1 do desenho do fechamento, §7.2; RF11, RF17, RF18).
+//! A troca de senha da pasta compartilhada, no computador (etapas P4p1 e
+//! P4p2 do desenho do fechamento, §7.2; RF11, RF16, RF17, RF18).
 //!
 //! A senha nova grava um destino novo `<raiz>-g<M>.ponte`, nunca por cima do
 //! destino atual N: um escritor com a senha antiga grava no nome que conhece
@@ -9,9 +9,17 @@
 //! 2. em cada espelho, o `-g<M>` em preparo (`em_preparo` = o plano),
 //!    selado com a senha nova, num nome livre, relido autenticado.
 //!
-//! Antes do ponto sem volta (P4p2), um `-g<k>` com k ≥ M que não é do plano,
-//! uma cópia em conflito de um deles ou um piso que subiu desfazem o plano.
-//! O desfazer é retomável e só apaga cópias que provam ser do plano.
+//! Antes do ponto sem volta, um `-g<k>` com k ≥ M que não é do plano, uma
+//! cópia em conflito de um deles ou um piso que subiu desfazem o plano. O
+//! desfazer é retomável e só apaga cópias que provam ser do plano.
+//! 3. o ponto sem volta (a fase, fora do selo): o piso sobe para M, a guarda
+//!    e a configuração passam à senha nova, e a que sai fica como "senha da
+//!    última sincronização";
+//! 4. e 5. uma troca pela pasta com a senha nova refaz o `-g<M>` do acervo e
+//!    dos nomes anteriores lidos com a senha que sai, finalizado, e põe os
+//!    marcadores selados com a senha nova; um nome que mudou no intervalo é
+//!    lido e juntado, e o marcador tenta de novo;
+//! 6. o plano sai.
 //!
 //! Com "Guardar a senha neste computador" desligado, nenhuma senha vai para
 //! o plano: a senha nova vive na sessão, e a retomada a pede de novo.
@@ -26,7 +34,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// A tabela do plano: uma linha só, selada como o resto do acervo.
-pub(crate) const ROTATION_PLAN_SQL: &str = "CREATE TABLE IF NOT EXISTS rotation_plan(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);";
+/// A fase fica fora do selo: um plano que passou do ponto sem volta nunca é
+/// descartado por não se ler agora.
+pub(crate) const ROTATION_PLAN_SQL: &str = "CREATE TABLE IF NOT EXISTS rotation_plan(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL, phase TEXT NOT NULL DEFAULT '');";
+/// A fase de um plano que passou do ponto sem volta.
+const COMMITTED: &str = "sem-volta";
 
 const SAME: &str = "A senha nova é igual à atual. Escolha uma senha que esta pasta nunca usou.";
 const MIRRORS: &str = "Conecte todos os espelhos da pasta para trocar a senha.";
@@ -34,8 +46,25 @@ const UNDONE: &str = "Outro aparelho começou a trocar a senha da pasta ao mesmo
 const MOVED: &str = "As pastas configuradas mudaram depois que a troca de senha começou. A troca foi desfeita e a senha continua a anterior; peça a troca de novo se ainda quiser.";
 const DAMAGED: &str = "O plano da troca de senha da pasta não pôde ser lido e foi descartado; a senha continua a anterior. Uma cópia em preparo que ele tenha gravado fica na pasta e não é usada.";
 const RETRY: &str = "não pôde ser lido agora; a próxima sincronização tenta de novo.";
-const ASK_NEW: &str =
+pub(crate) const ASK_NEW: &str =
     "Uma troca de senha da pasta ficou pela metade. Digite a senha nova escolhida para ela.";
+const KEPT: &str = "O plano da troca de senha da pasta não pôde ser lido agora. A troca já passou do ponto sem volta e continua quando ele puder ser lido; nada foi descartado.";
+const NOT_DONE: &str = "A troca de senha da pasta ainda não terminou: um arquivo da pasta mudou durante ela. A próxima sincronização continua de onde parou.";
+const CLOUD: &str = "Também pode ser que a nuvem ainda não tenha terminado de sincronizar esta pasta: espere e tente de novo antes de mudar a senha.";
+/// O aviso de um `-g<k>` recusado pela regra do V1 (§1.2).
+pub(crate) const V1_CARD: &str = "abre com a senha que este computador já usava, mas diz ser de uma troca de senha que este computador não recebeu, e não foi usado. Se a senha da pasta foi trocada em outro aparelho, digite a nova em Ajustes ▸ Equipe e sincronização. Se a senha da pasta voltou a uma senha usada antes, troque-a de novo, por uma que a pasta nunca usou.";
+pub(crate) const TWO_ROTATIONS: &str = "Duas trocas de senha foram feitas ao mesmo tempo, em aparelhos que não se viam, e a pasta ficou com a senha definida no outro aparelho. Digite neste computador a senha definida lá; o trabalho deste computador entra a partir da cópia de segurança dele.";
+pub(crate) const OLD_COPY: &str = "Um aparelho gravou na pasta com a senha antiga depois da troca.";
+
+/// O texto da tela de troca de senha (§7.2): o que a troca faz e o que não.
+pub const SCREEN_TEXT: &[&str] = &[
+    "Use uma senha que esta pasta nunca usou.",
+    "Trocar a senha impede que um aparelho com a senha antiga leia o que for gravado daqui em diante. Para impedir que ele altere ou apague os arquivos da pasta, retire o acesso dele à pasta no Google Drive.",
+    "Todos os espelhos da pasta precisam estar conectados. Depois, digite a senha nova em cada aparelho.",
+];
+
+/// Uma cópia em preparo há mais que isto: a troca de outro aparelho parou.
+const FORGOTTEN_DAYS: i64 = 3;
 
 /// Acima do destino do piso mais isto, um `-g<k>` fica fora da conta e do
 /// abandono, abrindo ou não (V7): um arquivo plantado não leva o número.
@@ -54,8 +83,27 @@ pub enum RotationOutcome {
     Concluida { destino: u32, notes: Vec<String> },
 }
 
-/// O texto da tela de troca de senha (P4p2): ainda não feito.
-pub const SCREEN_TEXT: &[&str] = &[];
+/// O que a troca de senha guarda só nesta sessão, nunca gravado.
+#[derive(Default)]
+pub(crate) struct Session {
+    /// A senha nova de um plano em curso (com "Guardar a senha" desligado,
+    /// o plano não a guarda).
+    pub(crate) new_key: Option<String>,
+    /// A senha que saiu, com "Guardar a senha" desligado (V5).
+    pub(crate) previous_key: Option<String>,
+    /// A finalização em curso (passos 4 e 5): a troca pela pasta adota a
+    /// cópia em preparo deste plano e lê os nomes anteriores com `old_key`.
+    pub(crate) finishing: Option<Finishing>,
+    /// A senha nova de uma troca que passou do ponto sem volta nesta
+    /// sessão, para a janela.
+    pub(crate) rotated_to: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Finishing {
+    pub(crate) plan: String,
+    pub(crate) old_key: Option<String>,
+}
 
 /// A retomada precisa da senha nova, que não está guardada nem na sessão.
 #[derive(Debug)]
@@ -95,6 +143,9 @@ pub(crate) struct Plan {
     revision: i64,
     mirrors: Vec<PlanMirror>,
     undoing: bool,
+    /// Passou do ponto sem volta: guardado na fase, fora do selo.
+    #[serde(skip)]
+    committed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -126,7 +177,8 @@ impl Plan {
     fn own(&self, path: &Path, new_key: &str) -> Own {
         match sharedfolder::read_any(path, new_key) {
             Ok(Some(Found::Copy(copy)))
-                if copy.header.em_preparo == self.id
+                if (copy.header.em_preparo == self.id
+                    || (self.committed && copy.header.em_preparo.is_empty()))
                     && copy.header.destino == self.to
                     && copy.header.lineage == self.lineage =>
             {
@@ -165,10 +217,18 @@ impl Plan {
 }
 
 #[cfg(test)]
-use hooks::hit;
+use hooks::{clock_days, held as hooks_held, hit};
 #[cfg(not(test))]
 fn hit(_: &str) -> Result<()> {
     Ok(())
+}
+#[cfg(not(test))]
+fn hooks_held() -> bool {
+    false
+}
+#[cfg(not(test))]
+fn clock_days() -> i64 {
+    0
 }
 
 impl Store {
@@ -188,6 +248,13 @@ impl Store {
             Some(RotationOutcome::Preparada { destino, .. }) => {
                 Ok(RotationOutcome::Preparada { destino, notes })
             }
+            Some(RotationOutcome::Concluida {
+                destino,
+                notes: more,
+            }) => Ok(RotationOutcome::Concluida {
+                destino,
+                notes: [notes, more].concat(),
+            }),
             Some(undone) => Ok(undone),
             None => bail!("A troca de senha da pasta foi interrompida; peça de novo."),
         }
@@ -289,9 +356,10 @@ impl Store {
             revision: cfg.synced_revision,
             mirrors,
             undoing: false,
+            committed: false,
         };
         self.write_plan(&plan)?;
-        self.rotation_key = Some(nova.to_owned());
+        self.rotation.new_key = Some(nova.to_owned());
         hit("plano")?;
         Ok((to, notes))
     }
@@ -311,7 +379,7 @@ impl Store {
         let mut plan = match self.read_plan() {
             Ok(Some(plan)) => plan,
             Ok(None) => return Ok(None),
-            Err(error) if error.is::<DamagedPlan>() => {
+            Err(error) if error.is::<DamagedPlan>() && !self.plan_committed()? => {
                 self.drop_plan()?;
                 return Ok(Some(RotationOutcome::Desfeita {
                     message: DAMAGED.to_owned(),
@@ -322,7 +390,7 @@ impl Store {
         // "Guardar a senha" desligado no meio: as senhas saem do plano (V5).
         if !cfg.remember_folder_key && (plan.new_key.is_some() || plan.old_key.is_some()) {
             if let Some(new_key) = plan.new_key.take() {
-                self.rotation_key.get_or_insert(new_key);
+                self.rotation.new_key.get_or_insert(new_key);
             }
             plan.old_key = None;
             self.write_plan(&plan)?;
@@ -332,7 +400,12 @@ impl Store {
                 .mirrors
                 .iter()
                 .map(|m| plan.target(m))
-                .filter(|p| sharedfolder::read_hint(p).is_some_and(|h| h.em_preparo == plan.id))
+                .filter(|p| {
+                    sharedfolder::read_hint(p).is_some_and(|h| {
+                        h.em_preparo == plan.id
+                            || (plan.committed && h.em_preparo.is_empty() && h.destino == plan.to)
+                    })
+                })
                 .collect();
             let owns: Vec<Own> = marked.iter().map(|p| plan.own(p, typed)).collect();
             if let Some(at) = owns.iter().position(|o| *o == Own::Unreadable) {
@@ -342,9 +415,24 @@ impl Store {
                 owns.iter().all(|o| *o == Own::Ours),
                 "A senha digitada não abre as cópias que esta troca de senha já gravou na pasta. Digite a senha nova escolhida para ela, ou desista da troca."
             );
-            self.rotation_key = Some(typed.to_owned());
+            self.rotation.new_key = Some(typed.to_owned());
         }
-        let new_key = plan.new_key.clone().or_else(|| self.rotation_key.clone());
+        let mut new_key = plan
+            .new_key
+            .clone()
+            .or_else(|| self.rotation.new_key.clone());
+        if plan.committed {
+            // Depois do ponto sem volta a senha da sessão pode já ser a nova.
+            let opens = plan
+                .mirrors
+                .iter()
+                .any(|m| plan.own(&plan.target(m), key) == Own::Ours);
+            if new_key.is_none() && opens {
+                new_key = Some(key.to_owned());
+            }
+            let new_key = new_key.ok_or(AsksNewPassword)?;
+            return self.complete(&mut plan, key, &new_key, reporter).map(Some);
+        }
         let moved =
             self.load_intranet_config()?.folder_lineage != plan.lineage || !plan.same_folders(cfg);
         if plan.undoing || moved {
@@ -391,17 +479,130 @@ impl Store {
         if self.foreign_in(&plan, &owned)? {
             return self.undo(&mut plan, Some(&new_key)).map(Some);
         }
-        Ok(Some(RotationOutcome::Preparada {
+        if hooks_held() {
+            return Ok(Some(RotationOutcome::Preparada {
+                destino: plan.to,
+                notes: Vec::new(),
+            }));
+        }
+        self.complete(&mut plan, key, &new_key, reporter).map(Some)
+    }
+
+    /// Do ponto sem volta em diante (passos 3 a 6), também na retomada: o
+    /// passo 3 é refeito sem efeito quando já feito, e a finalização é uma
+    /// troca pela pasta com a senha nova. Depois do passo 3 o plano nunca é
+    /// desfeito.
+    fn complete(
+        &mut self,
+        plan: &mut Plan,
+        key: &str,
+        new_key: &str,
+        reporter: &Reporter,
+    ) -> Result<RotationOutcome> {
+        let old_key = plan
+            .old_key
+            .clone()
+            .or_else(|| self.rotation.previous_key.clone())
+            .or_else(|| (key != new_key).then(|| key.to_owned()));
+        if !plan.committed {
+            plan.committed = true;
+            self.write_plan(plan)?;
+        }
+        // 3. O piso, a guarda e a configuração.
+        self.raise_floor(
+            &plan.lineage,
+            crate::formatfloor::Floor {
+                format: sharedfolder::FORMAT_9,
+                level: sharedfolder::LEVEL,
+                destino: plan.to,
+            },
+        )?;
+        if let (Some(path), Some(old)) = (self.guard_copy_path(), old_key.as_deref()) {
+            if let Ok(Some(copy)) = sharedfolder::read(&path, old) {
+                let h = &copy.header;
+                let request = sharedfolder::WriteRequest {
+                    lineage: &h.lineage,
+                    revision: h.revision,
+                    writer: &h.writer,
+                    writer_name: &h.writer_name,
+                    schema_version: h.schema_version,
+                };
+                sharedfolder::write_checked(
+                    &path,
+                    new_key,
+                    &request,
+                    &copy.payload,
+                    &copy.blobs,
+                    (h.format, h.destino),
+                    None,
+                    Some(&h.written_at),
+                )?;
+            }
+        }
+        let mut cfg = self.load_intranet_config()?;
+        if let Some(old) = old_key.as_deref().filter(|o| *o != new_key) {
+            if !cfg.remember_folder_key {
+                self.rotation.previous_key = Some(old.to_owned());
+            } else if cfg.folder_key != new_key {
+                cfg.folder_key_previous = old.to_owned();
+                cfg.folder_key = new_key.to_owned();
+                crate::intranet::write_intranet_config(&self.conn, &cfg)?;
+            }
+        }
+        self.rotation.rotated_to = Some(new_key.to_owned());
+        hit("sem-volta")?;
+        // 4. e 5. A finalização e os marcadores; de novo se um nome anterior
+        // mudou entre a leitura e o marcador.
+        reporter.step("Terminando a troca de senha da pasta…");
+        let mut notes = Vec::new();
+        for _ in 0..3 {
+            self.rotation.finishing = Some(Finishing {
+                plan: plan.id.clone(),
+                old_key: old_key.clone(),
+            });
+            let cfg = self.load_intranet_config()?;
+            let report = self.sync_with_folders_inner(&cfg, new_key, false, reporter);
+            self.rotation.finishing = None;
+            match report {
+                Ok(report) => {
+                    let again = report.stub_changed;
+                    notes.extend(report.notes);
+                    if !again && report.unwritten.is_empty() {
+                        break;
+                    }
+                }
+                Err(error) if error.is::<sharedfolder::ChangedMeanwhile>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // 6. Feita quando cada espelho tem o `-g<M>` finalizado.
+        let done = plan.mirrors.iter().all(|m| {
+            sharedfolder::read_hint(&plan.target(m)).is_some_and(|h| {
+                h.em_preparo.is_empty() && h.destino == plan.to && h.lineage == plan.lineage
+            })
+        });
+        ensure!(done, NOT_DONE);
+        self.drop_plan()?;
+        Ok(RotationOutcome::Concluida {
             destino: plan.to,
-            notes: Vec::new(),
-        }))
+            notes,
+        })
     }
 
     /// "Desistir da troca": o plano sai sem a senha nova, e as cópias em
     /// preparo que restarem ficam para o cartão (nunca adotadas).
     pub fn give_up_folder_rotation(&mut self) -> Result<()> {
         self.refuse_in_consult()?;
+        ensure!(
+            !self.plan_committed()?,
+            "A troca de senha da pasta já passou do ponto sem volta e não pode mais ser desfeita; ela termina na próxima sincronização."
+        );
         self.drop_plan()
+    }
+
+    /// O identificador do plano em curso, se houver e se ler.
+    pub(crate) fn own_plan_id(&self) -> Option<String> {
+        self.read_plan().ok().flatten().map(|plan| plan.id)
     }
 
     /// Antes de uma troca pela pasta: retoma o plano, se houver. Só a falta
@@ -422,6 +623,7 @@ impl Store {
         }
         match self.resume_folder_rotation(cfg, key, None, reporter) {
             Ok(Some(RotationOutcome::Desfeita { message })) => Ok(vec![message]),
+            Ok(Some(RotationOutcome::Concluida { notes, .. })) => Ok(notes),
             Ok(_) => Ok(Vec::new()),
             Err(error) if error.is::<AsksNewPassword>() => Err(error),
             Err(error) => Ok(vec![format!(
@@ -583,28 +785,52 @@ impl Store {
         if !self.plan_table()? {
             return Ok(None);
         }
-        let sealed: Option<Vec<u8>> = self
+        let row: Option<(Vec<u8>, String)> = self
             .conn
-            .query_row("SELECT payload FROM rotation_plan WHERE id=1", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT payload, phase FROM rotation_plan WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        sealed
-            .map(|bytes| {
-                crate::protection::unseal(&bytes)
-                    .ok()
-                    .and_then(|plain| serde_json::from_slice(&plain).ok())
-                    .ok_or_else(|| anyhow::Error::new(DamagedPlan))
-            })
-            .transpose()
+        let Some((bytes, phase)) = row else {
+            return Ok(None);
+        };
+        let committed = phase == COMMITTED;
+        match crate::protection::unseal(&bytes)
+            .ok()
+            .and_then(|plain| serde_json::from_slice::<Plan>(&plain).ok())
+        {
+            Some(plan) => Ok(Some(Plan { committed, ..plan })),
+            // Depois do ponto sem volta, nunca descartado (pode ser o selo
+            // que falhou agora).
+            None if committed => bail!(KEPT),
+            None => Err(anyhow::Error::new(DamagedPlan)),
+        }
+    }
+
+    /// Se o plano gravado passou do ponto sem volta, legível ou não.
+    fn plan_committed(&self) -> Result<bool> {
+        if !self.plan_table()? {
+            return Ok(false);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM rotation_plan WHERE phase=?1",
+                [COMMITTED],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     fn write_plan(&self, plan: &Plan) -> Result<()> {
         let sealed = crate::protection::seal(&serde_json::to_vec(plan)?)?;
         self.conn.execute_batch(ROTATION_PLAN_SQL)?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO rotation_plan(id,payload) VALUES(1,?1)",
-            [sealed],
+            "INSERT OR REPLACE INTO rotation_plan(id,payload,phase) VALUES(1,?1,?2)",
+            rusqlite::params![sealed, if plan.committed { COMMITTED } else { "" }],
         )?;
         Ok(())
     }
@@ -614,9 +840,89 @@ impl Store {
         if self.plan_table()? {
             self.conn.execute("DELETE FROM rotation_plan", [])?;
         }
-        self.rotation_key = None;
+        self.rotation.new_key = None;
         Ok(())
     }
+
+    /// A senha que saiu, para os arquivos deste aparelho (e, na finalização,
+    /// para os nomes anteriores da pasta); `None` quando é a mesma.
+    pub(crate) fn previous_folder_key(&self, cfg: &IntranetConfig, key: &str) -> Option<String> {
+        let finishing = self.rotation.finishing.as_ref();
+        finishing
+            .and_then(|f| f.old_key.clone())
+            .or_else(|| self.rotation.previous_key.clone())
+            .or_else(|| {
+                (!cfg.folder_key_previous.is_empty()).then(|| cfg.folder_key_previous.clone())
+            })
+            .filter(|previous| previous != key)
+    }
+}
+
+/// A mensagem para o nome do destino do piso que não abre, escolhida pela
+/// pista (RF16, §7.2): troca em preparo noutro aparelho (e a saída depois de
+/// 3 dias), senha que mudou, senha intermediária; `None`: a de sempre.
+pub(crate) fn unopened(
+    listagem: &sharedfolder::Listagem,
+    here: &sharedfolder::Arquivo,
+    senha_nova: &dyn Fn() -> bool,
+) -> Option<String> {
+    use sharedfolder::Situacao;
+    if let Some(pending) = listagem
+        .arquivos
+        .iter()
+        .find(|a| a.destino > here.destino && a.situacao == Situacao::EmPreparo)
+    {
+        let since = pending.pista.as_ref().map_or("", |p| p.written_at.as_str());
+        return Some(match forgotten_since(since) {
+            Some(date) => format!("Uma troca de senha começou em {date} em outro aparelho e não terminou. Se aquele aparelho não voltar, digite de novo a senha anterior em Ajustes ▸ Equipe e sincronização: a pasta continua com ela."),
+            None => "Uma troca de senha está em andamento em outro aparelho; tente de novo em instantes.".to_owned(),
+        });
+    }
+    let pointed = here
+        .pista
+        .as_ref()
+        .map(|p| p.points_to.clone())
+        .filter(|to| !to.is_empty());
+    let above = listagem
+        .arquivos
+        .iter()
+        .rev()
+        .find(|a| a.destino > here.destino && a.situacao == Situacao::NaoAbre)
+        .and_then(|a| a.caminho.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let newest = pointed.or(above)?;
+    Some(if senha_nova() {
+        format!("A senha digitada não abre o arquivo atual da pasta ({newest}). Digite a senha mais recente. {CLOUD}")
+    } else {
+        format!("A senha da pasta mudou em outro aparelho. Digite a senha nova em Ajustes ▸ Equipe e sincronização; nada foi gravado. {CLOUD}")
+    })
+}
+
+/// O aviso de um `-g<k>` que não é base (§1.2), fora do destino do piso: o
+/// recusado pela regra do V1 e a cópia em preparo esquecida de outro plano.
+pub(crate) fn card(arquivo: &sharedfolder::Arquivo, own_plan: Option<&str>) -> Option<String> {
+    use sharedfolder::Situacao;
+    let name = arquivo.caminho.file_name()?.to_string_lossy();
+    let pista = arquivo.pista.as_ref();
+    match &arquivo.situacao {
+        Situacao::SemSenhaNova => Some(format!("O arquivo {name} {V1_CARD}")),
+        Situacao::EmPreparo | Situacao::NaoAbre => {
+            let pista = pista
+                .filter(|p| !p.em_preparo.is_empty() && Some(p.em_preparo.as_str()) != own_plan)?;
+            let date = forgotten_since(&pista.written_at)?;
+            Some(format!("O arquivo {name} é de uma troca de senha que começou em {date} e não terminou. Nenhum aparelho o usa; ele pode ser apagado."))
+        }
+        _ => None,
+    }
+}
+
+/// A data (dd/mm/aaaa) de `written_at`, se faz mais de 3 dias. A data vem do
+/// cabeçalho em claro e só muda mensagens.
+fn forgotten_since(written_at: &str) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(written_at).ok()?;
+    let now = chrono::Utc::now() + chrono::Duration::days(clock_days());
+    (now.signed_duration_since(at) > chrono::Duration::days(FORGOTTEN_DAYS))
+        .then(|| at.format("%d/%m/%Y").to_string())
 }
 
 /// Os nomes de uma pasta; uma que não se lista é espelho fora (V8).
@@ -637,6 +943,8 @@ pub(crate) mod hooks {
     type Hook = Box<dyn FnOnce() -> anyhow::Result<()>>;
     thread_local! {
         static AT: RefCell<Vec<(&'static str, Hook)>> = RefCell::new(Vec::new());
+        static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DAYS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     }
 
     /// Roda `hook` uma vez, na próxima passagem por `label`.
@@ -644,13 +952,25 @@ pub(crate) mod hooks {
         AT.with(|a| a.borrow_mut().push((label, Box::new(hook))));
     }
 
-    /// Os testes da P4p1 param no destino em preparo (ainda não feito).
-    pub(crate) fn hold_before_commit() {}
+    /// Os testes da P4p1 param no destino em preparo.
+    pub(crate) fn hold_before_commit() {
+        HOLD.with(|h| h.set(true));
+    }
 
-    /// O relógio da troca adiantado em `days` dias (ainda não feito).
-    pub(crate) fn days_ahead(_days: i64) {}
+    pub(super) fn held() -> bool {
+        HOLD.with(|h| h.get())
+    }
 
-    pub(super) fn hit(label: &str) -> anyhow::Result<()> {
+    /// O relógio das mensagens da troca adiantado em `days` dias.
+    pub(crate) fn days_ahead(days: i64) {
+        DAYS.with(|d| d.set(days));
+    }
+
+    pub(super) fn clock_days() -> i64 {
+        DAYS.with(|d| d.get())
+    }
+
+    pub(crate) fn hit(label: &str) -> anyhow::Result<()> {
         let hook = AT.with(|a| {
             let mut a = a.borrow_mut();
             let at = a.iter().position(|(l, _)| *l == label)?;

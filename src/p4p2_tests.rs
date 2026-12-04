@@ -334,9 +334,15 @@ fn p4_markers_still_followed_after_previous_password_discarded() {
     sync_with(&mut w.b, NEW_A).unwrap();
     assert!(has_task(&w.b, "Tarefa depois do descarte"));
     let raiz = f.join("ponte-sync.ponte");
-    assert_eq!(marker_to(&raiz, NEW_A).as_deref(), Some("ponte-sync-g4.ponte"));
+    assert_eq!(
+        marker_to(&raiz, NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
     let hint = sharedfolder::read_hint(&raiz).unwrap();
-    assert!(hint.level > sharedfolder::PROOF_LEVEL, "um leitor antigo recusa pelo nível");
+    assert!(
+        hint.level > sharedfolder::PROOF_LEVEL,
+        "um leitor antigo recusa pelo nível"
+    );
     assert!(sharedfolder::read_any(&raiz, KEY).is_err());
 }
 
@@ -380,7 +386,10 @@ fn p4_previous_password_marker_never_raises_floor() {
     sync_with(&mut w.b, NEW_A).unwrap();
     assert!(has_task(&w.b, "Tarefa depois do marcador alheio"));
     assert_eq!((floor(&w.a), floor(&w.b)), (4, 4));
-    assert_eq!(marker_to(&raiz, NEW_A).as_deref(), Some("ponte-sync-g4.ponte"));
+    assert_eq!(
+        marker_to(&raiz, NEW_A).as_deref(),
+        Some("ponte-sync-g4.ponte")
+    );
     assert!(!g(&f, 9).exists());
 }
 
@@ -493,7 +502,9 @@ fn p4_pending_destination_never_adopted_by_others() {
     let before = folder_bytes(&f);
     let error = error_of(sync_with(&mut w.b, NEW_A));
     assert!(
-        error.contains("Uma troca de senha está em andamento em outro aparelho; tente de novo em instantes."),
+        error.contains(
+            "Uma troca de senha está em andamento em outro aparelho; tente de novo em instantes."
+        ),
         "{error}"
     );
     assert_eq!(folder_bytes(&f), before);
@@ -532,9 +543,9 @@ fn p4_forgotten_preparation_message_card_and_rewrite() {
     add_task(&mut w.b, "Tarefa de C enquanto A sumiu");
     let report = sync_with(&mut w.b, KEY).unwrap();
     assert!(
-        report.notes.iter().any(|n| n.contains(
-            "ponte-sync-g4.ponte é de uma troca de senha que começou em"
-        ) && n.contains("Nenhum aparelho o usa; ele pode ser apagado.")),
+        report.notes.iter().any(|n| n
+            .contains("ponte-sync-g4.ponte é de uma troca de senha que começou em")
+            && n.contains("Nenhum aparelho o usa; ele pode ser apagado.")),
         "{:?}",
         report.notes
     );
