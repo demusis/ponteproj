@@ -3652,6 +3652,42 @@ pub(crate) fn number_series(number: &str) -> Option<(String, u32)> {
     Some((series.to_owned(), sequence.parse().ok()?))
 }
 
+/// O maior número de uma série: oito algarismos
+/// ([`crate::model::valid_manual_number`]).
+const LAST_SEQUENCE: u32 = 99_999_999;
+
+/// Quanto um número pedido pode passar de tudo o que se conhece da série.
+/// Folga muito acima do que um aparelho cria longe dos outros; sem ela, um
+/// pedido qualquer levaria a série ao fim.
+const CLAIM_AHEAD: u32 = 100_000;
+
+/// Se a marca é de uma série que o Ponte numera e cabe num número dele.
+pub(crate) fn valid_mark(series: &str, high: u32) -> bool {
+    high <= LAST_SEQUENCE
+        && number_series(&format!("{series}/1")).is_some_and(|(of, _)| of == series)
+}
+
+/// Sobe a marca ao número que uma criação pediu, tenha ou não ficado com
+/// ele: a cópia dela o publicou. `reserve`, o que as cópias já deram.
+pub(crate) fn raise_asked_number(
+    conn: &Connection,
+    number: &str,
+    reserve: &BTreeMap<String, u32>,
+) -> Result<()> {
+    let Some((series, asked)) = number_series(number) else {
+        return Ok(());
+    };
+    let known = manual_high(conn)?
+        .get(&series)
+        .max(reserve.get(&series))
+        .copied()
+        .unwrap_or(0);
+    if asked <= known.saturating_add(CLAIM_AHEAD) {
+        raise_manual_high(conn, &BTreeMap::from([(series, asked)]))?;
+    }
+    Ok(())
+}
+
 /// A marca d'água de cada série: o maior número já dado (F4b).
 pub(crate) fn manual_high(conn: &Connection) -> Result<BTreeMap<String, u32>> {
     if !has_manual_high(conn)? {
@@ -3676,7 +3712,7 @@ pub(crate) fn raise_manual_high(conn: &Connection, marks: &BTreeMap<String, u32>
     if marks.is_empty() || !has_manual_high(conn)? {
         return Ok(());
     }
-    for (series, high) in marks {
+    for (series, high) in marks.iter().filter(|(s, h)| valid_mark(s, **h)) {
         conn.execute(
             "INSERT INTO manual_number_high(series,high) VALUES(?1,?2)
              ON CONFLICT(series) DO UPDATE SET high=max(high,excluded.high)",
@@ -3695,8 +3731,9 @@ fn raise_manual_number(conn: &Connection, number: &str) -> Result<()> {
 
 /// O próximo número, num ano dado (o corrente em `None`). O pedido
 /// (`claim`) fica se for da mesma série e ano e estiver acima da marca e de
-/// todo número existente: ali nada foi dado nem apagado. Senão, um acima de
-/// tudo, inclusive do que `reserve` diz que outra cópia já deu.
+/// todo número existente: ali nada foi dado nem apagado (e não mais de
+/// [`CLAIM_AHEAD`] além do que se conhece). Senão, um acima de tudo,
+/// inclusive do que `reserve` diz que outra cópia já deu.
 fn next_manual_number_in(
     tx: &Connection,
     kind_prefix: &str,
@@ -3722,18 +3759,25 @@ fn next_manual_number_in(
             .strip_prefix(&prefix)
         {
             if let Ok(sequence) = rest.parse::<u32>() {
-                highest = highest.max(sequence);
+                if sequence <= LAST_SEQUENCE {
+                    highest = highest.max(sequence);
+                }
             }
         }
     }
-    if let Some((_, asked)) = claim
-        .and_then(number_series)
-        .filter(|(of, asked)| *of == series && *asked > highest)
-    {
+    let known = highest.max(reserve.get(&series).copied().unwrap_or(0));
+    if let Some((_, asked)) = claim.and_then(number_series).filter(|(of, asked)| {
+        *of == series && *asked > highest && *asked <= known.saturating_add(CLAIM_AHEAD)
+    }) {
         return Ok(format!("{prefix}{asked:04}"));
     }
-    highest = highest.max(reserve.get(&series).copied().unwrap_or(0));
-    Ok(format!("{prefix}{:04}", highest + 1))
+    let next = known
+        .checked_add(1)
+        .filter(|next| *next <= LAST_SEQUENCE)
+        .with_context(|| {
+            format!("A numeração {series} chegou ao limite ({LAST_SEQUENCE}); não há mais número a dar neste ano.")
+        })?;
+    Ok(format!("{prefix}{next:04}"))
 }
 #[cfg(any(feature = "desktop", test))]
 /// E-mails imported before they had a numbering of their own (0.22–0.23)

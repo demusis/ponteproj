@@ -5440,7 +5440,7 @@ impl Store {
                     &cfg,
                     &RpcRequest::Mutate {
                         actor: sent.actor.clone(),
-                        mutation: sent.mutation.clone(),
+                        mutation: self.as_sent(&cfg, &sent.mutation),
                         client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                         expected_generation: cfg.host_generation.clone(),
                         mutation_uid: sent.uid.clone(),
@@ -6300,9 +6300,6 @@ impl Store {
                 }
             }
         }
-        if let Some(copy) = &read_guard {
-            note_marks(copy);
-        }
         let conflict_names: Vec<String> = mirrors
             .iter()
             .flat_map(|m| crate::folder_health::conflict_copy_names(&m.olds[0]))
@@ -6737,6 +6734,16 @@ impl Store {
         if let Some(copy) = guard {
             copies.push(copy);
             sharedfolder::sort_newest_first(&mut copies);
+        }
+        // A guarda lida para o piso, quando não entrou entre as cópias: as
+        // criações de uma que entrou pedem os próprios números.
+        if let Some(read) = &read_guard {
+            if !copies.iter().any(|c| c.path == read.path) {
+                crate::renumber::merge_marks(
+                    &mut left_out,
+                    &crate::renumber::snapshot_marks(&read.payload.snapshot, &[]),
+                );
+            }
         }
         // Changes other copies carry that the newest one never received.
         let best_applied: std::collections::BTreeSet<String> = copies
@@ -7262,9 +7269,23 @@ impl Store {
             }
             crate::storage::raise_manual_high(&store.conn, &marks.floor)?;
             store.number_reserve = marks.all.clone();
+            // O número pedido pela criação tratada por último.
+            let mut asked_last: Option<String> = None;
             // Files that went into the card of a refused confirmation.
             let mut held = std::collections::BTreeSet::new();
             for (mut entry, index) in foreign {
+                // Fique ele com a criação ou não (juntada, retida, em
+                // cartão, recusada), foi publicado pela cópia dela: nenhuma
+                // criação seguinte o toma.
+                if let Some(number) = asked_last.take() {
+                    crate::storage::raise_asked_number(&store.conn, &number, &marks.all)?;
+                }
+                let asked = crate::renumber::shown_number(
+                    &entry.mutation,
+                    &entry.created,
+                    &copies[index].payload.snapshot,
+                );
+                asked_last.clone_from(&asked);
                 if held.contains(&entry.uid) {
                     // Not incorporated, as the confirmation: its author
                     // replays both.
@@ -7286,11 +7307,6 @@ impl Store {
                 }
                 let source = &copies[index];
                 // A creation of that copy asks for the number it shows there.
-                let asked = crate::renumber::shown_number(
-                    &entry.mutation,
-                    &entry.created,
-                    &source.payload.snapshot,
-                );
                 crate::renumber::set_claim(&mut entry.mutation, asked);
                 let from = if guard_path == Some(source.path.as_path()) {
                     "deste computador".to_owned()
@@ -9238,7 +9254,7 @@ impl Store {
                 cfg,
                 &RpcRequest::Mutate {
                     actor: actor.clone(),
-                    mutation: mutation.clone(),
+                    mutation: self.as_sent(cfg, &mutation),
                     client_schema: crate::storage::FOLDER_CONTENT_SCHEMA,
                     expected_generation: cfg.host_generation.clone(),
                     mutation_uid: uid.clone(),
@@ -14195,9 +14211,9 @@ fn send_rpc(cfg: &IntranetConfig, request: &RpcRequest) -> Result<RpcResponse> {
 
 /// Se a mudança só pode ir a um principal de nível 3 (RF2): uma variante que
 /// um principal anterior nem lê. "É a mesma" (F5a); F6a acrescenta as delas
-/// aqui. O número pedido de uma criação (F4b) não segura nada: um principal
-/// anterior ignora o campo e numera como sempre fez, com o aviso de sempre,
-/// e segurar a criação pararia a fila inteira.
+/// aqui. O número pedido de uma criação (F4b) não segura nada: para um
+/// principal anterior ela sai sem ele ([`Store::as_sent`]), que numera como
+/// sempre fez, com o aviso de sempre; segurá-la pararia a fila inteira.
 fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(new) = crate::idents::hooks::NEW_VARIANT.with(|h| h.get()) {
@@ -14229,9 +14245,22 @@ impl Store {
     /// Se a mudança tem de esperar na fila: é uma variante nova, e nenhum
     /// `Sync` desta sessão mostrou um principal de nível 3 neste endereço.
     fn waits_for_host_level(&self, cfg: &IntranetConfig, mutation: &IntranetMutation) -> bool {
-        needs_host_level_3(mutation)
-            && !matches!(&self.host_level, Some((url, level))
-                if *url == cfg.host_url && *level >= crate::sharedfolder::NIVEL_DESTINO)
+        needs_host_level_3(mutation) && !self.host_is_level_3(cfg)
+    }
+
+    fn host_is_level_3(&self, cfg: &IntranetConfig) -> bool {
+        matches!(&self.host_level, Some((url, level))
+            if *url == cfg.host_url && *level >= crate::sharedfolder::NIVEL_DESTINO)
+    }
+
+    /// A mudança como sai para o principal: o número pedido (F4b) só vai a
+    /// um de nível 3. A criação não espera por isso, e a fila o guarda.
+    fn as_sent(&self, cfg: &IntranetConfig, mutation: &IntranetMutation) -> IntranetMutation {
+        let mut sent = mutation.clone();
+        if !self.host_is_level_3(cfg) {
+            crate::renumber::set_claim(&mut sent, None);
+        }
+        sent
     }
 }
 

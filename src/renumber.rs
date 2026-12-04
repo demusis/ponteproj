@@ -699,7 +699,13 @@ pub(crate) fn snapshot_marks(copy: &CabinetSnapshot, own: &[(Option<i64>, String
             raise(&mut marks, series, high);
         }
     }
-    for (series, high) in &copy.manual_high {
+    // O que um Ponte não publica (outra chave, número além do limite) não
+    // entra.
+    for (series, high) in copy
+        .manual_high
+        .iter()
+        .filter(|(s, h)| crate::storage::valid_mark(s, **h))
+    {
         if top.get(series).is_none_or(|own| high > own) {
             raise(&mut marks, series.clone(), *high);
         }
