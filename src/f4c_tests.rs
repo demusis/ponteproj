@@ -226,6 +226,7 @@ fn forged(kind: &str, key: &str, at: chrono::DateTime<chrono::Utc>) -> PurgeMark
         purged_version: 1,
         purged_at: at.to_rfc3339(),
         purged_by: "Servidor A".into(),
+        seen: None,
     }
 }
 

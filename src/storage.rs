@@ -1065,7 +1065,7 @@ fn lixeira_step(tx: &Connection) -> Result<()> {
          DROP TABLE IF EXISTS manual_number_high;
          CREATE TABLE manual_number_high(series TEXT PRIMARY KEY,high INTEGER NOT NULL);
          DROP TABLE IF EXISTS purge_marks;
-         CREATE TABLE purge_marks(kind TEXT NOT NULL,key TEXT NOT NULL,number TEXT,purged_version INTEGER NOT NULL,purged_at TEXT,purged_by TEXT,PRIMARY KEY(kind,key));"
+         CREATE TABLE purge_marks(kind TEXT NOT NULL,key TEXT NOT NULL,number TEXT,purged_version INTEGER NOT NULL,purged_at TEXT,purged_by TEXT,seen TEXT,PRIMARY KEY(kind,key));"
     ))?;
     seed_manual_high(tx)?;
     lazy_tables_step(tx)

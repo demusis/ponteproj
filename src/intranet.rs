@@ -595,6 +595,23 @@ pub struct PurgeMark {
     pub purged_at: String,
     #[serde(default)]
     pub purged_by: String,
+    /// O que a exclusão viu do registro; sem isso, a marca só explica uma
+    /// versão anterior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<PurgeSeen>,
+}
+
+/// O estado do item apagado, no instante da exclusão: quando e por quem a
+/// versão apagada foi feita, e um resumo de cada parte do registro (linhas
+/// filhas e as versões delas), em ordem.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeSeen {
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub updated_by: String,
+    #[serde(default)]
+    pub children: Vec<String>,
 }
 
 /// A cópia de que nasceu o `-g3` de uma subida (V3): a revisão do cabeçalho
@@ -2815,7 +2832,7 @@ impl Store {
     }
 }
 
-fn read_version_tx(tx: &Connection, kind: &str, item_id: i64) -> Result<VersionMeta> {
+pub(crate) fn read_version_tx(tx: &Connection, kind: &str, item_id: i64) -> Result<VersionMeta> {
     let row: Option<(i64, Vec<u8>)> = tx
         .query_row(
             "SELECT version,payload FROM item_versions WHERE kind=?1 AND item_id=?2",
@@ -8004,6 +8021,15 @@ impl Store {
             // Só um destino de nível 3 leva as marcas de exclusão (§1.1).
             final_snapshot.purged.clear();
         }
+        // Uma exclusão reaplicada aqui não cobre mais do que viu quem apagou:
+        // cada marca fica no que as daqui e as das cópias lidas também dizem.
+        let here = crate::purge_marks::export(&self.conn)?;
+        crate::purge_marks::restrain(
+            &mut final_snapshot.purged,
+            std::iter::once(&here)
+                .chain(copies.iter().map(|c| &c.payload.snapshot.purged))
+                .flatten(),
+        );
         crate::renumber::merge_marks(&mut final_snapshot.manual_high, &marks.all);
         // What the PDFs and attachments alone take is known from the
         // snapshot: a library already over the limit is refused here, without

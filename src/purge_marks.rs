@@ -4,10 +4,12 @@
 //! Uma marca nunca impede uma criação nem prova sozinha uma perda: uma linha
 //! presente, ativa ou na Lixeira, sempre prevalece, e a marca sai.
 
-use crate::intranet::{CabinetSnapshot, PurgeMark};
+use crate::intranet::{read_version_tx, CabinetSnapshot, PurgeMark, PurgeSeen, VersionMeta};
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Retenção, aplicada quando se grava (a cada exclusão; o limite de contagem
 /// também na adoção): cortar uma marca só enfraquece mensagens (a marca
@@ -22,6 +24,20 @@ const BY_UID: &[&str] = &["project", "category", "resource_use"];
 /// O que se aceita de um uid e do nome de quem apagou.
 const MAX_UID: usize = 64;
 const MAX_NAME: usize = 120;
+
+/// Nenhum item chega a esta versão (uma por alteração): uma marca acima
+/// disso não é do Ponte.
+const MAX_VERSION: i64 = 1_000_000_000;
+
+/// O que uma marca guarda do que viu: as partes de um registro (acima disso
+/// ela não cobre nenhuma) e, somadas todas as marcas, os bytes (as mais
+/// antigas ficam sem o que viram).
+const MAX_PARTS: usize = 1024;
+const MAX_AUTHOR_BYTES: usize = 256;
+const SEEN_BYTES: i64 = 4 * 1024 * 1024;
+
+/// Quantas marcas a busca olha.
+const SEARCHED: usize = 50;
 
 /// A linha da marca está presente aqui (ativa ou na Lixeira).
 const PRESENT: &str = "(kind IN ('document','capture','task','attachment','saiop')
@@ -45,17 +61,293 @@ fn moment(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+// -------------------------------------------------- the state of a record --
+
+/// O estado de um item num acervo ou numa cópia: a versão dele e um resumo
+/// de cada parte do registro.
+#[derive(Default)]
+pub(crate) struct Held {
+    meta: VersionMeta,
+    parts: BTreeSet<String>,
+}
+
+/// Uma linha filha: o tipo, a linha, a identidade (ou o uid).
+type Part = (String, i64, String);
+
+/// As versões que cada tipo de linha filha tem, pelo número da linha.
+fn versions_of(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "capture" => &["capture"],
+        "draft" => &["draft"],
+        "analysis" => &["analysis"],
+        "file" => &["page_text"],
+        "link" => &["document_link"],
+        "attachment" => &["attachment", "attachment_text"],
+        _ => &[],
+    }
+}
+
+fn digest(parts: &[&str]) -> String {
+    let hash = Sha256::digest(parts.join("\0").as_bytes());
+    hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// O mesmo resumo, seja de onde se leia: só identidades, versões, datas e
+/// autores, nunca os números das linhas.
+fn gather(
+    kind: &str,
+    row: i64,
+    uid: &str,
+    rows: &[Part],
+    mut meta: impl FnMut(&str, i64) -> Result<Option<VersionMeta>>,
+) -> Result<Held> {
+    let own = if BY_UID.contains(&kind) {
+        crate::work_templates::version_key(uid)
+    } else {
+        row
+    };
+    let mut held = Held {
+        meta: meta(kind, own)?.unwrap_or_default(),
+        parts: BTreeSet::new(),
+    };
+    let mut versions: Vec<(&str, i64, &str)> = Vec::new();
+    if kind == "document" {
+        versions.extend([("note", row, ""), ("work_context", row, "")]);
+    }
+    for (part, id, ident) in rows {
+        held.parts.insert(digest(&[part, ident]));
+        versions.extend(versions_of(part).iter().map(|v| (*v, *id, ident.as_str())));
+    }
+    for (version, id, ident) in versions {
+        if let Some(m) = meta(version, id)? {
+            held.parts.insert(digest(&[
+                version,
+                ident,
+                &m.version.to_string(),
+                &m.updated_at,
+                &m.updated_by,
+            ]));
+        }
+    }
+    Ok(held)
+}
+
+/// O estado do item `row` (ou `uid`) neste acervo.
+pub(crate) fn held_here(conn: &Connection, kind: &str, row: i64, uid: &str) -> Result<Held> {
+    let rows = match kind {
+        "document" => {
+            "SELECT 'capture' AS kind,id FROM captures WHERE document_id=?1
+             UNION ALL SELECT 'note',id FROM notes WHERE document_id=?1
+             UNION ALL SELECT 'draft',id FROM drafts WHERE document_id=?1
+             UNION ALL SELECT 'analysis',id FROM analyses WHERE document_id=?1
+             UNION ALL SELECT 'file',f.id FROM files f JOIN captures c ON c.id=f.capture_id WHERE c.document_id=?1
+             UNION ALL SELECT 'link',id FROM document_links WHERE source_id=?1 OR target_id=?1
+             UNION ALL SELECT 'attachment',id FROM attachments WHERE owner_kind='document' AND owner_id=?1"
+        }
+        "task" => "SELECT 'attachment' AS kind,id FROM attachments WHERE owner_kind='task' AND owner_id=?1",
+        "saiop" => "SELECT 'attachment' AS kind,id FROM attachments WHERE owner_kind='saiop' AND owner_id=?1",
+        _ => "SELECT '' AS kind,0 AS id WHERE ?1 IS NULL",
+    };
+    let mut parts: Vec<Part> = conn
+        .prepare(&format!(
+            "SELECT k.kind,k.id,coalesce(i.ident,'') FROM ({rows}) k
+             LEFT JOIN item_ident i ON i.kind=k.kind AND i.row_id=k.id"
+        ))?
+        .query_map([row], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if kind == "document" {
+        let generations: Vec<Part> = conn
+            .prepare("SELECT uid FROM draft_generations WHERE document_id=?1")?
+            .query_map([row], |r| Ok(("generation".to_owned(), 0, r.get(0)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        parts.extend(generations);
+    }
+    gather(kind, row, uid, &parts, |kind, id| {
+        let meta = read_version_tx(conn, kind, id)?;
+        Ok((meta.version != 0).then_some(meta))
+    })
+}
+
+/// O estado de cada item (tipo, linha, uid) numa cópia.
+pub(crate) fn held_in_snapshot(
+    s: &CabinetSnapshot,
+    items: &[(&str, i64, &str)],
+) -> Result<Vec<Held>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let idents: BTreeMap<(&str, i64), &str> = s
+        .idents
+        .iter()
+        .map(|crate::idents::IdentRow(k, row, i)| ((k.as_str(), *row), i.as_str()))
+        .collect();
+    let mut rows: BTreeMap<(&str, i64), Vec<Part>> = BTreeMap::new();
+    let mut add = |owner: &'static str, of: i64, kind: &str, id: i64| {
+        let ident = idents.get(&(kind, id)).copied().unwrap_or_default();
+        rows.entry((owner, of))
+            .or_default()
+            .push((kind.to_owned(), id, ident.to_owned()));
+    };
+    let mut document_of = BTreeMap::new();
+    for c in &s.captures {
+        document_of.insert(c.id, c.document_id);
+        add("document", c.document_id, "capture", c.id);
+    }
+    for n in &s.notes {
+        add("document", n.document_id, "note", n.id);
+    }
+    for d in &s.drafts {
+        add("document", d.document_id, "draft", d.id);
+    }
+    for a in &s.analyses {
+        add("document", a.document_id, "analysis", a.id);
+    }
+    for f in &s.files_meta {
+        if let Some(document) = document_of.get(&f.capture_id) {
+            add("document", *document, "file", f.id);
+        }
+    }
+    for l in &s.document_links {
+        add("document", l.source_id, "link", l.id);
+        add("document", l.target_id, "link", l.id);
+    }
+    for a in &s.attachments {
+        for owner in ["document", "task", "saiop"] {
+            if a.owner_kind == owner {
+                add(owner, a.owner_id, "attachment", a.id);
+            }
+        }
+    }
+    for g in &s.templates.generations {
+        rows.entry(("document", g.document_id)).or_default().push((
+            "generation".to_owned(),
+            0,
+            g.uid.clone(),
+        ));
+    }
+    let versions: BTreeMap<(&str, i64), &VersionMeta> = s
+        .item_versions
+        .iter()
+        .map(|(kind, id, meta)| ((kind.as_str(), *id), meta))
+        .collect();
+    let none = Vec::new();
+    items
+        .iter()
+        .map(|(kind, row, uid)| {
+            let parts = rows.get(&(*kind, *row)).unwrap_or(&none);
+            gather(kind, *row, uid, parts, |kind, id| {
+                Ok(versions.get(&(kind, id)).map(|m| (*m).clone()))
+            })
+        })
+        .collect()
+}
+
+/// Se `a` é uma data posterior a `b` (na dúvida, é).
+fn newer(a: &str, b: &str) -> bool {
+    if a.is_empty() {
+        return false;
+    }
+    match (
+        DateTime::parse_from_rfc3339(a),
+        DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => true,
+    }
+}
+
+/// Se a marca explica a ausência do item neste estado: uma versão anterior à
+/// apagada, ou a mesma, feita no mesmo momento pela mesma pessoa; e nada no
+/// registro mais novo que o que a exclusão viu, nem desconhecido dela. Uma
+/// marca sem o que viu só explica uma versão anterior de um item sem partes.
+pub(crate) fn covers(mark: &PurgeMark, held: &Held) -> bool {
+    let version = held.meta.version;
+    let Some(seen) = &mark.seen else {
+        return version < mark.purged_version && held.parts.is_empty();
+    };
+    (version < mark.purged_version
+        || (version == mark.purged_version
+            && held.meta.updated_at == seen.updated_at
+            && held.meta.updated_by == seen.updated_by))
+        && !newer(&held.meta.updated_at, &seen.updated_at)
+        && held
+            .parts
+            .iter()
+            .all(|part| seen.children.binary_search(part).is_ok())
+}
+
+/// Reduz `mark` ao que `other`, do mesmo item, também cobre.
+fn narrow(mark: &mut PurgeMark, other: &PurgeMark) {
+    let (Some(mine), Some(theirs)) = (&mut mark.seen, &other.seen) else {
+        mark.seen = None;
+        mark.purged_version = mark.purged_version.min(other.purged_version);
+        return;
+    };
+    let same = mine.updated_at == theirs.updated_at && mine.updated_by == theirs.updated_by;
+    if other.purged_version < mark.purged_version {
+        mine.updated_by = theirs.updated_by.clone();
+    } else if other.purged_version == mark.purged_version && !same {
+        // Duas versões de mesmo número: nenhuma é "a mesma".
+        mine.updated_by.clear();
+    }
+    if newer(&mine.updated_at, &theirs.updated_at) || theirs.updated_at.is_empty() {
+        mine.updated_at = theirs.updated_at.clone();
+    }
+    mine.children
+        .retain(|part| theirs.children.binary_search(part).is_ok());
+    mark.purged_version = mark.purged_version.min(other.purged_version);
+}
+
+/// Cada marca do resultado fica no que as outras do mesmo item (as daqui e
+/// as das cópias lidas) também cobrem: uma exclusão reaplicada sobre o que
+/// quem apagou nunca viu não passa a cobri-lo.
+pub(crate) fn restrain<'a>(result: &mut [PurgeMark], others: impl Iterator<Item = &'a PurgeMark>) {
+    let at: BTreeMap<(String, String), usize> = result
+        .iter()
+        .enumerate()
+        .map(|(i, m)| ((m.kind.clone(), m.key.clone()), i))
+        .collect();
+    let now = Utc::now();
+    for other in others.filter_map(|m| checked(m, now)) {
+        if let Some(i) = at.get(&(other.kind.clone(), other.key.clone())) {
+            narrow(&mut result[*i], &other);
+        }
+    }
+}
+
+/// O que se aceita do que uma marca diz ter visto; as partes em ordem.
+fn checked_seen(seen: &PurgeSeen) -> Option<PurgeSeen> {
+    let at = &seen.updated_at;
+    let fits = at.len() <= 64
+        && (at.is_empty() || DateTime::parse_from_rfc3339(at).is_ok())
+        && seen.updated_by.len() <= MAX_AUTHOR_BYTES
+        && seen.children.len() <= MAX_PARTS
+        && seen.children.iter().all(|part| {
+            part.len() == 16 && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    fits.then(|| {
+        let mut seen = seen.clone();
+        seen.children.sort();
+        seen.children.dedup();
+        seen
+    })
+}
+
+// ------------------------------------------------------------- the marks --
+
 fn insert(conn: &Connection, mark: &PurgeMark) -> Result<()> {
+    let seen = mark.seen.as_ref().map(serde_json::to_string).transpose()?;
     conn.execute(
-        "INSERT OR REPLACE INTO purge_marks(kind,key,number,purged_version,purged_at,purged_by)
-         VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT OR REPLACE INTO purge_marks(kind,key,number,purged_version,purged_at,purged_by,seen)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
             mark.kind,
             mark.key,
             mark.number,
             mark.purged_version,
             mark.purged_at,
-            mark.purged_by
+            mark.purged_by,
+            seen
         ],
     )?;
     Ok(())
@@ -71,7 +363,8 @@ fn expire(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Nunca mais que [`KEPT`], cortando as mais antigas.
+/// Nunca mais que [`KEPT`], cortando as mais antigas, nem mais que
+/// [`SEEN_BYTES`] do que viram.
 fn trim(conn: &Connection) -> Result<()> {
     conn.execute(
         &format!(
@@ -79,6 +372,13 @@ fn trim(conn: &Connection) -> Result<()> {
              (SELECT rowid FROM purge_marks ORDER BY purged_at DESC,kind,key LIMIT -1 OFFSET {KEPT})"
         ),
         [],
+    )?;
+    conn.execute(
+        "UPDATE purge_marks SET seen=NULL WHERE rowid IN
+         (SELECT rowid FROM
+            (SELECT rowid,sum(length(seen)) OVER (ORDER BY purged_at DESC,kind,key) AS total FROM purge_marks)
+          WHERE total>?1)",
+        [SEEN_BYTES],
     )?;
     Ok(())
 }
@@ -103,13 +403,16 @@ pub(crate) fn record(tx: &Connection, actor: &str, kind: &str, id: i64) -> Resul
         let Some(key) = crate::idents::ident_of(tx, kind, id)? else {
             continue;
         };
-        let version: Option<i64> = tx
-            .query_row(
-                "SELECT version FROM item_versions WHERE kind=?1 AND item_id=?2",
-                params![kind, id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        // O que há do registro agora, antes de sair.
+        let held = held_here(tx, kind, id, "")?;
+        let mut seen = PurgeSeen {
+            updated_at: held.meta.updated_at,
+            updated_by: held.meta.updated_by,
+            children: held.parts.into_iter().collect(),
+        };
+        if seen.children.len() > MAX_PARTS {
+            seen.children.clear();
+        }
         // Só o registro manual guarda o número (decisão 7).
         let number = match kind {
             "document" => crate::storage::manual_number_of(tx, id)?
@@ -125,9 +428,10 @@ pub(crate) fn record(tx: &Connection, actor: &str, kind: &str, id: i64) -> Resul
                 kind: kind.into(),
                 key,
                 number: number.map(|n| n.trim().to_uppercase()),
-                purged_version: version.unwrap_or(0),
+                purged_version: held.meta.version,
                 purged_at: at.clone(),
                 purged_by: name(actor),
+                seen: checked_seen(&seen),
             },
         )?;
     }
@@ -161,7 +465,7 @@ fn checked(mark: &PurgeMark, now: DateTime<Utc>) -> Option<PurgeMark> {
             && mark.key.len() <= MAX_UID
             && mark.key.chars().all(|c| c.is_ascii_graphic())
     };
-    if !key_fits || mark.purged_version < 0 {
+    if !key_fits || !(0..=MAX_VERSION).contains(&mark.purged_version) {
         return None;
     }
     let at = DateTime::parse_from_rfc3339(&mark.purged_at).ok()?;
@@ -180,6 +484,7 @@ fn checked(mark: &PurgeMark, now: DateTime<Utc>) -> Option<PurgeMark> {
             at => at,
         }),
         purged_by: name(&mark.purged_by),
+        seen: mark.seen.as_ref().and_then(checked_seen),
     })
 }
 
@@ -189,7 +494,7 @@ pub(crate) fn export(conn: &Connection) -> Result<Vec<PurgeMark>> {
         return Ok(Vec::new());
     }
     let mut statement = conn.prepare(&format!(
-        "SELECT kind,key,number,purged_version,coalesce(purged_at,''),coalesce(purged_by,'')
+        "SELECT kind,key,number,purged_version,coalesce(purged_at,''),coalesce(purged_by,''),seen
          FROM purge_marks WHERE NOT ({PRESENT}) ORDER BY kind,key"
     ))?;
     let rows = statement.query_map([], |r| {
@@ -200,6 +505,9 @@ pub(crate) fn export(conn: &Connection) -> Result<Vec<PurgeMark>> {
             purged_version: r.get(3)?,
             purged_at: r.get(4)?,
             purged_by: r.get(5)?,
+            seen: r
+                .get::<_, Option<String>>(6)?
+                .and_then(|text| serde_json::from_str(&text).ok()),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -304,7 +612,7 @@ pub(crate) fn numbers(conn: &Connection, query: &str) -> Result<Vec<String>> {
         .prepare(&format!(
             "SELECT number,coalesce(purged_at,'') FROM purge_marks
              WHERE number IS NOT NULL AND instr(number,?1)>0 AND NOT ({PRESENT})
-             ORDER BY purged_at DESC,number"
+             ORDER BY purged_at DESC,number LIMIT {SEARCHED}"
         ))?
         .query_map([&query], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;

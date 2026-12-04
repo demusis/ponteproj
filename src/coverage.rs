@@ -30,15 +30,18 @@
 //!   (a task with a uid is found by its uid or by the replay's `triage`
 //!   slot, never by this key: one document may have two triage tasks).
 //!
-//! A mark of permanent deletion in the result (F4c) explains the very item
-//! up to the version that was deleted, however long ago it left the journal.
+//! A mark of permanent deletion in the result (F4c) explains the very item,
+//! however long ago it left the journal, in the state that was deleted or an
+//! older one: nothing of the record may be newer than, or unknown to, what
+//! the deletion saw (see `purge_marks::covers`).
 //!
 //! A false alarm only keeps one more copy aside; a false match would lose an
 //! item, so a match needs one of the proofs above.
 
 use crate::idmap::{CreatedId, IdKind};
 use crate::idrefs::Proof;
-use crate::intranet::{CabinetSnapshot, IntranetMutation};
+use crate::intranet::{CabinetSnapshot, IntranetMutation, PurgeMark};
+use crate::purge_marks::Held;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -70,8 +73,6 @@ pub(crate) struct Item {
     ident: Option<String>,
     parent_ident: Option<String>,
     here: bool,
-    /// The version of the item in the holder (0: none recorded).
-    version: i64,
     label: String,
     /// The keys and label still to be read (a library reads them only for
     /// the items the cheap keys did not find).
@@ -90,7 +91,6 @@ impl Item {
             ident: None,
             parent_ident: None,
             here: false,
-            version: 0,
             label: String::new(),
             complete: true,
         }
@@ -121,22 +121,6 @@ fn with_idents(items: &mut [Item], here: bool, ident_of: impl Fn(&str, i64) -> O
     }
 }
 
-/// Gives `items` their versions, from the version rows of their holder
-/// (by kind and key: the row, or the key of the uid).
-fn with_versions(items: &mut [Item], versions: &HashMap<(String, i64), i64>) {
-    for item in items {
-        let key = if item.uid.is_empty() || item.id > 0 {
-            item.id
-        } else {
-            crate::work_templates::version_key(&item.uid)
-        };
-        item.version = versions
-            .get(&(item.kind.to_owned(), key))
-            .copied()
-            .unwrap_or(0);
-    }
-}
-
 /// Something whose items are checked: a copy's snapshot or this library.
 pub(crate) trait Holder {
     /// Every item with its cheap keys.
@@ -144,6 +128,9 @@ pub(crate) trait Holder {
     /// Adds what an item's cheap keys left out (the rest of its keys, its
     /// label); nothing for a snapshot, where everything is at hand.
     fn complete(&self, item: &mut Item) -> Result<()>;
+    /// The state of each item here (kind, row, uid), to set against a mark
+    /// of permanent deletion.
+    fn held(&self, items: &[(&str, i64, &str)]) -> Result<Vec<Held>>;
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -343,17 +330,15 @@ impl Holder for SnapshotHolder<'_> {
         with_idents(&mut out, false, |k, row| {
             idents.get(&(k, row)).map(|i| i.to_string())
         });
-        let versions = s
-            .item_versions
-            .iter()
-            .map(|(kind, id, meta)| ((kind.clone(), *id), meta.version))
-            .collect();
-        with_versions(&mut out, &versions);
         Ok(out)
     }
 
     fn complete(&self, _item: &mut Item) -> Result<()> {
         Ok(())
+    }
+
+    fn held(&self, items: &[(&str, i64, &str)]) -> Result<Vec<Held>> {
+        crate::purge_marks::held_in_snapshot(self.0, items)
     }
 }
 
@@ -525,13 +510,14 @@ impl Holder for LibraryHolder<'_> {
         with_idents(&mut out, self.mapped, |k, row| {
             idents.get(&(k.to_owned(), row)).cloned()
         });
-        let versions = self
-            .conn
-            .prepare("SELECT kind,item_id,version FROM item_versions")?
-            .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        with_versions(&mut out, &versions);
         Ok(out)
+    }
+
+    fn held(&self, items: &[(&str, i64, &str)]) -> Result<Vec<Held>> {
+        items
+            .iter()
+            .map(|(kind, row, uid)| crate::purge_marks::held_here(self.conn, kind, *row, uid))
+            .collect()
     }
 
     fn complete(&self, item: &mut Item) -> Result<()> {
@@ -697,9 +683,9 @@ pub(crate) struct Removed {
     /// the holder they are checked against (this library's own queue, or
     /// one copy's journal): never a legacy number, whatever the kind.
     carded: BTreeSet<(&'static str, i64)>,
-    /// The marks of permanent deletion of the result (F4c): by kind and
-    /// identity (or uid), the version that was deleted.
-    purged: BTreeMap<(String, String), i64>,
+    /// The marks of permanent deletion of the result (F4c), by kind and
+    /// identity (or uid).
+    purged: BTreeMap<(String, String), PurgeMark>,
 }
 
 impl Removed {
@@ -785,27 +771,23 @@ impl Removed {
     }
 
     /// As marcas de exclusão definitiva do resultado (F4c).
-    pub(crate) fn purged(&mut self, marks: &[crate::intranet::PurgeMark]) {
+    pub(crate) fn purged(&mut self, marks: &[PurgeMark]) {
         self.purged.extend(
             marks
                 .iter()
-                .map(|m| ((m.kind.clone(), m.key.clone()), m.purged_version)),
+                .map(|m| ((m.kind.clone(), m.key.clone()), m.clone())),
         );
     }
 
-    /// A mark explains the absence of the very item only up to the version
-    /// deleted: one changed elsewhere after it is not explained (RF4).
-    fn marked(&self, item: &Item) -> bool {
+    /// The mark of the very item, if any: it explains the absence only of
+    /// the state that was deleted, or an older one (RF4).
+    fn mark_of(&self, item: &Item) -> Option<&PurgeMark> {
         let key = match item.kind {
             "document" | "task" | "saiop" => item.ident.as_deref(),
             "project" | "category" | "resource_use" => Some(item.uid.as_str()),
             _ => None,
-        };
-        key.is_some_and(|key| {
-            self.purged
-                .get(&(item.kind.to_owned(), key.to_owned()))
-                .is_some_and(|deleted| item.version <= *deleted)
-        })
+        }?;
+        self.purged.get(&(item.kind.to_owned(), key.to_owned()))
     }
 
     /// The same removals without those recorded by number: for a holder
@@ -834,8 +816,7 @@ impl Removed {
                 self.ids.contains(&(kind, id))
             }
         };
-        self.marked(item)
-            || (item.id > 0 && removed(item.kind, item.id, &item.ident))
+        (item.id > 0 && removed(item.kind, item.id, &item.ident))
             || (!item.uid.is_empty() && self.uids.contains(&item.uid))
             || match &item.parent {
                 Some(Parent::Document(doc)) => removed("document", *doc, &item.parent_ident),
@@ -873,17 +854,44 @@ pub(crate) fn dropped(holder: &dyn Holder, check: &Check) -> Result<Vec<String>>
                 .is_some_and(|there| check.result.present.contains(&(item.kind, *there)))
             || check.explained.iter().any(|r| r.explains(item))
     };
-    let mut out = Vec::new();
+    let mut missing = Vec::new();
     for mut item in holder.items()? {
         if found(&item) {
             continue;
         }
         holder.complete(&mut item)?;
         if !found(&item) {
-            out.push(item.label);
+            missing.push(item);
         }
     }
-    Ok(out)
+    // What only a mark may explain is read whole, and only then.
+    let marked: Vec<(usize, &PurgeMark)> = missing
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| Some((at, check.explained.iter().find_map(|r| r.mark_of(item))?)))
+        .collect();
+    let asked: Vec<(&str, i64, &str)> = marked
+        .iter()
+        .map(|(at, _)| {
+            (
+                missing[*at].kind,
+                missing[*at].id,
+                missing[*at].uid.as_str(),
+            )
+        })
+        .collect();
+    let explained: BTreeSet<usize> = marked
+        .iter()
+        .zip(holder.held(&asked)?)
+        .filter(|((_, mark), held)| crate::purge_marks::covers(mark, held))
+        .map(|((at, _), _)| *at)
+        .collect();
+    Ok(missing
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| !explained.contains(at))
+        .map(|(_, item)| item.label)
+        .collect())
 }
 
 /// "a, b, c e mais 4": at most six names.
