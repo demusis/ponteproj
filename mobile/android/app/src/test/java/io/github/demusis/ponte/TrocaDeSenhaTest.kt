@@ -78,7 +78,7 @@ class SenhaAnteriorTest {
         assertNull(s.pickRequest); assertNull(s.previousAsked); assertEquals(old, s.lastSynced)
     }
 
-    @Test fun theTypedPreviousPasswordGoesFirstAndIsAskedAgainWhenItOpensNothing() {
+    @Test fun theTypedPreviousPasswordGoesBesideTheLastOneAndIsAskedAgainWhenItOpensNothing() {
         val s = FolderPasswordState()
         s.lastSynced = new
         assertEquals("", s.previousFor(new))
@@ -86,7 +86,8 @@ class SenhaAnteriorTest {
         s.synced(new, pendingSettled = false, asksPrevious = true)
         assertEquals(PreviousRequest(retry = false), s.previousAsked)
         s.typedPrevious = "senha-errada"
-        assertEquals("senha-errada", s.previousFor(new))
+        // The typed one goes on its own: it never displaces the last one.
+        assertEquals("", s.previousFor(new))
         s.synced(new, pendingSettled = false, asksPrevious = true)
         assertEquals(PreviousRequest(retry = true), s.previousAsked)
         s.typedPrevious = old
@@ -116,5 +117,27 @@ class SenhaAnteriorTest {
         assertTrue(FolderPassword.offerRemember(remembered = true, typedNew = new))
         assertFalse(FolderPassword.offerRemember(remembered = false, typedNew = new))
         assertFalse(FolderPassword.offerRemember(remembered = true, typedNew = ""))
+    }
+
+    @Test fun aTypedPasswordNeverDisplacesTheLastOne() {
+        val s = FolderPasswordState()
+        s.lastSynced = old
+        s.typedPrevious = "senha-errada"
+        assertEquals(old, s.previousFor(new))
+    }
+
+    @Test fun whileSomethingStillNeedsThePreviousPasswordTheLastOneIsKept() {
+        val s = FolderPasswordState()
+        s.lastSynced = old
+        s.synced(new, pendingSettled = true, asksPrevious = true)
+        assertEquals(old, s.previousFor(new))
+    }
+
+    @Test fun continueWithoutItIsTakenByTheCallThatUsesIt() {
+        val s = FolderPasswordState()
+        s.withoutPrevious = true
+        assertTrue(s.takeWithoutPrevious())
+        assertFalse(s.withoutPrevious)
+        assertFalse(s.takeWithoutPrevious())
     }
 }

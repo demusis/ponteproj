@@ -92,6 +92,9 @@ internal class FolderPasswordState {
     }
 
     /** The previous password that goes to the core with [pass]. */
+    /** "Continuar sem ela", taken by the sync that sends it (a sync that fails does not leave it for a later one). */
+    fun takeWithoutPrevious(): Boolean = false
+
     fun previousFor(pass: String): String = typedPrevious.ifEmpty { FolderPassword.previous(lastSynced, pass) }
 
     /** After a sync that answered: the last password, the typed previous one and the question. */
