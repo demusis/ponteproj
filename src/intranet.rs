@@ -6368,6 +6368,9 @@ impl Store {
         // Copies at an earlier destination sealed with the password that
         // left, after the plan's own stubs: kept aside, never merged (RF11).
         let mut old_key_copies: Vec<PathBuf> = Vec::new();
+        // Earlier names the plan's step 5 could not read for good (spoiled,
+        // or opened by neither password): kept aside unread, then marked.
+        let mut unread: Vec<PathBuf> = Vec::new();
         if !phone {
             place_destinations(
                 &mut mirrors,
@@ -6442,7 +6445,11 @@ impl Store {
                             }
                             Ok(Some(_)) => {}
                             Ok(None) => continue,
-                            Err(error) if !sharedfolder::seal_refused(&error) => continue,
+                            // A read that failed now is tried again next time.
+                            Err(error) if crate::rotation::transient(&error) => continue,
+                            Err(error) if !sharedfolder::seal_refused(&error) => {
+                                unread.push(path.clone())
+                            }
                             Err(_) => match previous_key
                                 .as_deref()
                                 .map(|old| sharedfolder::read_any(path, old))
@@ -6459,12 +6466,12 @@ impl Store {
                                     siblings.push(path.clone());
                                     nines.push(copy);
                                 }
-                                Some(Ok(Some(Found::Moved { .. }))) => {}
+                                Some(Ok(Some(_))) => {}
                                 Some(Ok(None)) => continue,
-                                Some(Err(error)) if !sharedfolder::seal_refused(&error) => continue,
+                                Some(Err(error)) if crate::rotation::transient(&error) => continue,
                                 // The password that left does not open it
-                                // either: not its work; kept aside.
-                                Some(_) => {}
+                                // either (or it is spoiled): not its work.
+                                Some(Err(_)) => unread.push(path.clone()),
                                 None if finishing.without_old => old_key_copies.push(path.clone()),
                                 None => {
                                     return Err(anyhow::Error::new(
@@ -6500,7 +6507,12 @@ impl Store {
             }
             // The plan's finalization writes its destination again where it
             // is gone (V6), from the earlier one read with the old password.
-            let rewrite = finishing.is_some();
+            // Not where every mirror's destination is held (a newer Ponte
+            // wrote there, it could not be read): nothing would be written.
+            let rewrite = finishing.is_some()
+                && mirrors
+                    .iter()
+                    .any(|m| !matches!(m.state, MirrorState::Held(_)));
             if !rewrite
                 && !mirrors
                     .iter()
@@ -6755,17 +6767,40 @@ impl Store {
         // P4p2: the guard sealed with the password that left (this computer
         // took a new one since) is read with it and is a donor (Q6); it is
         // written again with this one.
+        // Without that password (not typed in this session), the guard is
+        // kept aside, unread, before anything else: its work is never lost,
+        // and this computer does not wait for a write that went to an
+        // earlier destination. Only a guard of an earlier destination is
+        // opened to see it.
         let mut guard_from_previous = false;
-        if let (Some(path), Some(old), Some(h)) = (&guard_path, &previous_key, &guard_header) {
-            if h.lineage == lineage
+        let mut guard_set_aside = false;
+        if let (Some(path), Some(h)) = (&guard_path, &guard_header) {
+            let sealed_before = h.lineage == lineage
                 && h.format >= sharedfolder::FORMAT_9
-                && sharedfolder::read(path, key).is_err()
-            {
-                if let Ok(Some(copy)) = sharedfolder::read(path, old) {
-                    donors.push(copy);
-                    guard_header = None;
-                    guard_from_previous = true;
+                && (previous_key.is_some() || (at_destination && h.destino < destino))
+                && sharedfolder::read(path, key)
+                    .is_err_and(|error| sharedfolder::seal_refused(&error));
+            if sealed_before {
+                match previous_key
+                    .as_deref()
+                    .and_then(|old| sharedfolder::read(path, old).ok().flatten())
+                {
+                    Some(copy) => {
+                        donors.push(copy);
+                        guard_from_previous = true;
+                    }
+                    None => {
+                        let aside = sharedfolder::keep_aside(path).with_context(|| {
+                            "A cópia de segurança deste computador, gravada com outra senha da pasta, não pôde ser guardada à parte; nada foi substituído.".to_owned()
+                        })?;
+                        report.notes.push(format!(
+                            "A cópia de segurança deste computador foi gravada com a senha anterior da pasta e não abre com a atual; ela foi guardada em {} sem ser lida. O que só ela tinha não entrou: guarde a senha anterior.",
+                            aside.display()
+                        ));
+                        guard_set_aside = true;
+                    }
                 }
+                guard_header = None;
             }
         }
         // The folder's file is one this build no longer writes (an 8 with
@@ -6858,7 +6893,8 @@ impl Store {
                     || overwritten
                     || first_nine
                     || level_up
-                    || guard_from_previous,
+                    || guard_from_previous
+                    || guard_set_aside,
                 "A pasta ainda não recebeu a versão mais recente (revisão {} na pasta, {} neste computador). Espere a nuvem terminar de sincronizar e tente de novo.",
                 best.header.revision,
                 cfg.synced_revision
@@ -7115,6 +7151,7 @@ impl Store {
             expected,
             left_out,
             old_key_copies,
+            unread,
         };
         let result = self.reconcile_with_folders(
             cfg,
@@ -7177,6 +7214,7 @@ impl Store {
             expected,
             left_out,
             old_key_copies,
+            unread,
         } = plan;
         // Before any number is given: what every copy read gave (RF3).
         let marks = crate::renumber::pass_marks(copies, &foreign, &donors, &left_out);
@@ -8725,6 +8763,12 @@ impl Store {
                                 crate::rotation::OLD_COPY,
                                 aside.display()
                             )
+                        } else if unread.contains(path) {
+                            format!(
+                                "{} não abre com a senha nova nem com a anterior, ou está danificado; foi guardado à parte em {}, sem ser lido nem juntado ao acervo, e no lugar dele ficou o aviso de {name}.",
+                                path.display(),
+                                aside.display()
+                            )
                         } else if strangers.contains(path) {
                             format!(
                                 "{} tinha um arquivo de OUTRO acervo, gravado por uma versão anterior do Ponte (ela começa um acervo novo quando não encontra o arquivo). Ele foi guardado em {} e o aviso do formato novo voltou ao lugar; atualize o Ponte nesse aparelho.",
@@ -8798,20 +8842,6 @@ impl Store {
                 })?;
                 report.notes.push(format!(
                     "A cópia de segurança deste computador ainda era do formato anterior do Ponte; ela foi guardada em {} e agora é gravada no formato novo.",
-                    aside.display()
-                ));
-            }
-            // Sealed with another password (the one that left, not typed in
-            // this session): kept aside before it is written with this one.
-            let other_password = path.exists()
-                && !(nine_out && old)
-                && sharedfolder::senha_nova_desde_a_ultima_troca(Some(path), key);
-            if other_password {
-                let aside = sharedfolder::keep_aside(path).with_context(|| {
-                    "A cópia de segurança deste computador, gravada com outra senha da pasta, não pôde ser guardada à parte; ela não foi substituída.".to_owned()
-                })?;
-                report.notes.push(format!(
-                    "A cópia de segurança deste computador foi gravada com outra senha da pasta e não abre com a atual; ela foi guardada em {} e agora é gravada com a senha atual.",
                     aside.display()
                 ));
             }
@@ -13786,6 +13816,8 @@ struct FolderPlan {
     left_out: crate::renumber::Marks,
     /// Copies sealed with the password that left, kept aside (RF11).
     old_key_copies: Vec<PathBuf>,
+    /// Earlier names the plan could not read, kept aside unread (§7.2).
+    unread: Vec<PathBuf>,
 }
 
 /// Whether a folder exchange may promote the folder to the shared file of

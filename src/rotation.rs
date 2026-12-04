@@ -266,14 +266,7 @@ impl Plan {
             Ok(Some(_)) => Own::Other,
             // Abrir, travar ou ler que falhou não prova nada; um arquivo curto
             // demais para ter cabeçalho é outro arquivo.
-            Err(error)
-                if error.chain().any(|c| {
-                    c.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() != std::io::ErrorKind::UnexpectedEof)
-                }) =>
-            {
-                Own::Unreadable
-            }
+            Err(error) if transient(&error) => Own::Unreadable,
             Err(_) => Own::Other,
         }
     }
@@ -695,7 +688,25 @@ impl Store {
         reporter: &Reporter,
     ) -> Result<Option<RotationOutcome>> {
         match old {
-            Some(old) => self.rotation.typed_old = Some(old.to_owned()),
+            Some(old) => {
+                // Só vale a senha que abre um nome anterior desta linhagem
+                // ou a guarda deste computador.
+                let plan = self
+                    .read_plan()?
+                    .context("Não há troca de senha em curso.")?;
+                let opens = |path: &Path| matches!(sharedfolder::read_any(path, old), Ok(Some(_)));
+                let names = plan
+                    .mirrors
+                    .iter()
+                    .map(|m| earlier_names(&plan, m))
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(
+                    names.iter().flatten().any(|p| opens(p))
+                        || self.guard_copy_path().is_some_and(|p| opens(&p)),
+                    "A senha digitada não abre os arquivos anteriores da pasta nem a cópia de segurança deste computador. {ASK_OLD}"
+                );
+                self.rotation.typed_old = Some(old.to_owned());
+            }
             None => self.rotation.without_old = self.own_plan_id(),
         }
         self.resume_folder_rotation(cfg, key, None, reporter)
@@ -1051,6 +1062,16 @@ fn forgotten_since(written_at: &str) -> Option<String> {
         .then(|| at.format("%d/%m/%Y").to_string())
 }
 
+/// Se a leitura falhou agora (abrir, travar, ler), e não pelo que o arquivo
+/// guarda: tenta-se de novo depois. Um arquivo curto demais para ter
+/// cabeçalho não é isso.
+pub(crate) fn transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() != std::io::ErrorKind::UnexpectedEof)
+    })
+}
+
 /// Se o nome anterior em `path` precisa do marcador da troca: diz ser desta
 /// linhagem (pela pista, que só escolhe), não é uma cópia em preparo e não
 /// é de um Ponte mais novo. Um arquivo curto ou vazio não tem pista e nunca
@@ -1068,21 +1089,12 @@ pub(crate) fn must_mark(path: &Path, lineage: &str) -> bool {
 /// senha nova, para o destino M.
 fn marked(plan: &Plan, new_key: &str) -> bool {
     plan.mirrors.iter().all(|m| {
-        let Ok(names) = names_in(&m.folder) else {
+        let Ok(names) = earlier_names(plan, m) else {
             return false;
         };
-        let olds = [
-            format!("{}.ponte", m.raiz),
-            format!("{}{}.ponte", m.raiz, sharedfolder::NINE_SUFFIX),
-        ];
         let to = destination_name(&m.raiz, plan.to);
         names
-            .iter()
-            .filter(|name| {
-                olds.iter().any(|o| o.eq_ignore_ascii_case(name))
-                    || matches!(destination_of(&m.raiz, name), NomeDeDestino::Destino(k) if k < plan.to)
-            })
-            .map(|name| m.folder.join(name))
+            .into_iter()
             .filter(|path| must_mark(path, &plan.lineage))
             .all(|path| {
                 matches!(sharedfolder::read_any(&path, new_key),
@@ -1093,6 +1105,22 @@ fn marked(plan: &Plan, new_key: &str) -> bool {
                             && moved_to.eq_ignore_ascii_case(&to))
             })
     })
+}
+
+/// Os nomes anteriores de um espelho: os antigos e cada `-g<k>` com k < M.
+fn earlier_names(plan: &Plan, m: &PlanMirror) -> Result<Vec<PathBuf>> {
+    let olds = [
+        format!("{}.ponte", m.raiz),
+        format!("{}{}.ponte", m.raiz, sharedfolder::NINE_SUFFIX),
+    ];
+    Ok(names_in(&m.folder)?
+        .into_iter()
+        .filter(|name| {
+            olds.iter().any(|o| o.eq_ignore_ascii_case(name))
+                || matches!(destination_of(&m.raiz, name), NomeDeDestino::Destino(k) if k < plan.to)
+        })
+        .map(|name| m.folder.join(name))
+        .collect())
 }
 
 /// Os nomes de uma pasta; uma que não se lista é espelho fora (V8).
