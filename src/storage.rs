@@ -381,6 +381,8 @@ pub struct Store {
     /// What the last adoption did with the list of recent arrivals (P6a):
     /// read once by the exchange that asked for it.
     pub(crate) arrivals_outcome: Option<crate::recent::Outcome>,
+    /// What the next adoption owes to this computer (see [`crate::recent::Own`]).
+    pub(crate) arrivals_own: Option<crate::recent::Own>,
     /// Human-readable results of the last cascade, drained by the UI.
     pub(crate) cascade_notes: Vec<String>,
     /// Results of expensive reads (every row is unsealed with DPAPI), kept
@@ -1244,6 +1246,7 @@ impl Store {
             host_level: None,
             cascade_suppressed: false,
             arrivals_outcome: None,
+            arrivals_own: None,
             cascade_notes: Vec::new(),
             read_cache: Default::default(),
             transport_off: true,
@@ -1406,6 +1409,7 @@ impl Store {
             host_level: None,
             cascade_suppressed: false,
             arrivals_outcome: None,
+            arrivals_own: None,
             cascade_notes: Vec::new(),
             read_cache: Default::default(),
             transport_off: false,

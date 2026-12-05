@@ -4004,6 +4004,7 @@ impl Store {
         // follows, before anything is removed (P6a). Only the library the
         // person works in keeps the list.
         let listing = (notices && !lazy).then(|| crate::recent::before(&tx, snapshot, same_epoch));
+        let own = self.arrivals_own.take();
         // The id floor of each table, before anything is removed (adendo §4).
         let floor = crate::idents::id_floor(&tx)?;
         // What the space of numbers and a proof of deletion compare with.
@@ -4452,7 +4453,7 @@ impl Store {
         finish(&tx)?;
         // As marcas, com as linhas e as identidades já no lugar.
         crate::purge_marks::adopt(&tx, snapshot, same_epoch)?;
-        let arrivals = crate::recent::finish(&tx, listing, snapshot);
+        let arrivals = crate::recent::finish(&tx, listing, snapshot, own.as_ref());
         if let Some(before) = before {
             crate::phoneops::after_adoption(&tx, before, &snapshot.ident_epoch)?;
         }
@@ -5803,6 +5804,15 @@ impl Store {
                     } else {
                         snapshot
                     };
+                // What this computer made and had not sent is not an arrival
+                // either, whatever the copy does with it.
+                if !replaced_queue.is_empty() {
+                    self.arrivals_own = Some(crate::recent::Own {
+                        by: cfg.member_name.clone(),
+                        since: String::new(),
+                        queued: true,
+                    });
+                }
                 let moved: Vec<(i64, String)> = replaced_queue
                     .iter()
                     .map(|entry| (entry.id, entry.uid.clone()))
@@ -9907,7 +9917,15 @@ impl Store {
                 }
                 let cfg_clone = cfg.clone();
                 let epoch = snapshot.ident_epoch.clone();
-                match self.apply_snapshot_and(
+                // What comes back of this very change is not an arrival; the
+                // five minutes also cover the clock of the main computer.
+                self.arrivals_own = Some(crate::recent::Own {
+                    by: actor.clone(),
+                    since: (Utc::now() - chrono::Duration::minutes(5))
+                        .to_rfc3339_opts(SecondsFormat::Millis, true),
+                    queued: false,
+                });
+                let applied = self.apply_snapshot_and(
                     &snapshot,
                     |file_id, capture_id| fetch_remote_pdf(&cfg_clone, file_id, capture_id),
                     |id| fetch_remote_attachment(&cfg_clone, id),
@@ -9916,7 +9934,9 @@ impl Store {
                         adopted_from_host(tx, &epoch)?;
                         settle_mapping(tx, !epoch.is_empty())
                     },
-                ) {
+                );
+                self.arrivals_own = None;
+                match applied {
                     // The change is on the main computer; this copy catches up
                     // with the next synchronization, after the queued change.
                     // A number the main computer gave does not exist in this
@@ -14011,9 +14031,9 @@ pub struct FolderSyncReport {
     /// This exchange moved the folder to the shared file of format 9.
     pub promoted: bool,
     /// An old name changed between its reading and its stub (§7.2, step 5).
+    pub stub_changed: bool,
     /// How many changes of other devices arrived in this exchange (P6a).
     pub arrivals: usize,
-    pub stub_changed: bool,
 }
 
 /// What separates the reason of a card of an old copy from what the change
@@ -16741,6 +16761,8 @@ pub struct IntranetPanel {
     /// "Alterações recentes" (P6a): all the rows, not only the last 50, and the
     /// record a row asked to open (the app takes it, `take_open_record`).
     recent_all: bool,
+    /// The "(ver)" of the summary asked to bring the card into view.
+    scroll_recent: bool,
     open_record: Option<(String, i64)>,
     /// Development only: the way of working to word the cards for, and
     /// whether the page shows only the conflicts.
@@ -17386,7 +17408,14 @@ impl IntranetPanel {
             }
         });
         if !self.last_summary.is_empty() {
-            widgets::small_muted(ui, format!("Última sincronização: {}.", self.last_summary));
+            ui.horizontal_wrapped(|ui| {
+                widgets::small_muted(ui, format!("Última sincronização: {}.", self.last_summary));
+                if self.last_summary.contains("de outros aparelhos")
+                    && ui.add(widgets::quiet("(ver)")).clicked()
+                {
+                    self.scroll_recent = true;
+                }
+            });
         }
         ui.add_space(theme::S2);
         egui::CollapsingHeader::new("Como funciona")
@@ -18751,17 +18780,29 @@ impl IntranetPanel {
             .unwrap_or_default()
     }
 
-    /// The card "Edições em conflito": one block per item, with what it is,
-    /// where it came from and only the choices that can work.
     /// "Alterações recentes": what the last exchanges brought from other
     /// devices, the last 50 or all of them (P6a).
     fn recent_card(&mut self, ui: &mut egui::Ui, store: &Store) {
         use crate::theme;
         use crate::widgets::{self, Tone};
         let limit = if self.recent_all { 1000 } else { 50 };
+        // Each row with the record it opens, found once per change of the
+        // library (never per frame).
         let rows = store
             .cached(&format!("recent_arrivals:{limit}"), || {
-                store.recent_arrivals(limit)
+                Ok(store
+                    .recent_arrivals(limit)?
+                    .into_iter()
+                    .map(|row| {
+                        let open = matches!(
+                            row.event,
+                            crate::recent::Event::New | crate::recent::Event::Changed
+                        )
+                        .then(|| store.recent_arrival_row(&row))
+                        .flatten();
+                        (row, open)
+                    })
+                    .collect::<Vec<_>>())
             })
             .unwrap_or_default();
         if rows.is_empty() {
@@ -18769,22 +18810,20 @@ impl IntranetPanel {
         }
         ui.add_space(theme::S3);
         widgets::card(ui, |ui| {
-            ui.horizontal(|ui| {
+            let head = ui.horizontal(|ui| {
                 widgets::section(ui, "Alterações recentes");
                 widgets::pill(ui, rows.len().to_string(), Tone::Info);
             });
+            if std::mem::take(&mut self.scroll_recent) {
+                head.response.scroll_to_me(Some(egui::Align::TOP));
+            }
             ui.add_space(theme::S1);
-            for row in &rows {
+            for (row, open) in &rows {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(row.words());
-                    if matches!(
-                        row.event,
-                        crate::recent::Event::New | crate::recent::Event::Changed
-                    ) {
-                        if let Some(id) = store.recent_arrival_row(row) {
-                            if ui.add(widgets::quiet("Abrir")).clicked() {
-                                self.open_record = Some((row.kind.clone(), id));
-                            }
+                    if let Some(id) = open {
+                        if ui.add(widgets::quiet("Abrir")).clicked() {
+                            self.open_record = Some((row.kind.clone(), *id));
                         }
                     }
                 });
@@ -18799,6 +18838,8 @@ impl IntranetPanel {
         });
     }
 
+    /// The card "Edições em conflito": one block per item, with what it is,
+    /// where it came from and only the choices that can work.
     fn conflicts_card(
         &mut self,
         ui: &mut egui::Ui,

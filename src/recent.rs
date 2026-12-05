@@ -29,8 +29,10 @@ pub(crate) const FAILED: &str =
 pub(crate) const KEPT_ROWS: i64 = 1000;
 const KEPT_DAYS: i64 = 30;
 
-/// O que a lista acompanha: os registros e as tarefas, por identidade.
-const TRACKED: &[(&str, &str)] = &[("document", "documents"), ("task", "tasks")];
+/// O que a lista acompanha: os registros e as tarefas, por identidade, e os
+/// projetos e as categorias, por uid.
+const BY_IDENT: &[(&str, &str)] = &[("document", "documents"), ("task", "tasks")];
+const BY_UID: &[(&str, &str)] = &[("project", "projects"), ("category", "categories")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -148,120 +150,167 @@ impl Outcome {
 
 struct Seen {
     row: i64,
-    version: VersionMeta,
+    /// A chave do item em `item_versions`.
+    vid: i64,
+    version: i64,
     trashed: bool,
 }
 
 type Key = (String, String);
 type State = BTreeMap<Key, Seen>;
 
-/// Cada item acompanhado, com a versão dele e se está na Lixeira. Só números e
-/// metadados de versão: o rótulo se lê depois, só do que vai para a lista.
+/// Cada item acompanhado, com a versão dele e se está na Lixeira. Só números:
+/// os metadados e o rótulo se leem depois, só do que vai para a lista.
 fn read_state(conn: &Connection) -> Result<State> {
     let mut out = State::new();
     if !crate::idents::has_idents(conn)? {
         return Ok(out);
     }
-    for (kind, table) in TRACKED {
+    let mut versions =
+        conn.prepare("SELECT version FROM item_versions WHERE kind=?1 AND item_id=?2")?;
+    let mut version = |kind: &str, vid: i64| -> Result<i64> {
+        Ok(versions
+            .query_row(params![kind, vid], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    };
+    for (kind, table) in BY_IDENT {
         let mut statement = conn.prepare(&format!(
-            "SELECT t.id,i.ident,v.version,v.payload,
-                    EXISTS(SELECT 1 FROM trash r WHERE r.kind=?1 AND r.item_id=t.id)
-             FROM {table} t
-             JOIN item_ident i ON i.kind=?1 AND i.row_id=t.id
-             LEFT JOIN item_versions v ON v.kind=?1 AND v.item_id=t.id"
+            "SELECT t.id,i.ident,EXISTS(SELECT 1 FROM trash r WHERE r.kind=?1 AND r.item_id=t.id)
+             FROM {table} t JOIN item_ident i ON i.kind=?1 AND i.row_id=t.id"
         ))?;
-        let rows = statement.query_map([kind], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, bool>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (row, ident, version, payload, trashed) = row?;
-            // Uma linha ilegível é pulada.
-            let mut meta = match payload.as_deref().map(unseal) {
-                Some(Ok(plain)) => match serde_json::from_slice::<VersionMeta>(&plain) {
-                    Ok(meta) => meta,
-                    Err(_) => continue,
-                },
-                Some(Err(_)) => continue,
-                None => VersionMeta::default(),
+        let rows = statement
+            .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String, bool)>>>()?;
+        for (row, ident, trashed) in rows {
+            let seen = Seen {
+                row,
+                vid: row,
+                version: version(kind, row)?,
+                trashed,
             };
-            meta.version = version.unwrap_or(0);
-            out.insert(
-                ((*kind).to_owned(), ident),
-                Seen {
-                    row,
-                    version: meta,
-                    trashed,
-                },
-            );
+            out.insert(((*kind).to_owned(), ident), seen);
+        }
+    }
+    for (kind, table) in BY_UID {
+        let mut statement = conn.prepare(&format!(
+            "SELECT t.id,t.uid,EXISTS(SELECT 1 FROM trash r WHERE r.kind=?1 AND r.uid=t.uid) FROM {table} t"
+        ))?;
+        let rows = statement
+            .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String, bool)>>>()?;
+        for (row, uid, trashed) in rows {
+            let vid = crate::work_templates::version_key(&uid);
+            let seen = Seen {
+                row,
+                vid,
+                version: version(kind, vid)?,
+                trashed,
+            };
+            out.insert(((*kind).to_owned(), uid), seen);
         }
     }
     Ok(out)
 }
 
+/// Quem e quando da versão de um item, lido só para o que vai à lista; uma
+/// linha ilegível não tem linha na lista.
+fn meta(conn: &Connection, kind: &str, vid: i64) -> Option<VersionMeta> {
+    crate::intranet::read_version_tx(conn, kind, vid).ok()
+}
+
+fn named<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    sql: &str,
+    row: i64,
+    name: impl Fn(T) -> String,
+) -> Option<String> {
+    let blob: Vec<u8> = conn.query_row(sql, [row], |r| r.get(0)).ok()?;
+    Some(name(serde_json::from_slice(&unseal(&blob).ok()?).ok()?))
+}
+
 /// O rótulo do item daqui: o número e o título que este acervo mostra,
 /// nunca o número da linha.
 fn label(conn: &Connection, kind: &str, row: i64) -> Option<String> {
-    if kind == "task" {
-        let blob: Vec<u8> = conn
-            .query_row("SELECT payload FROM tasks WHERE id=?1", [row], |r| r.get(0))
-            .ok()?;
-        let task: crate::tasks::Task = serde_json::from_slice(&unseal(&blob).ok()?).ok()?;
-        return Some(format!("Tarefa “{}”", task.title.trim()));
-    }
-    let blob: Vec<u8> = conn
-        .query_row(
+    match kind {
+        "task" => named(
+            conn,
+            "SELECT payload FROM tasks WHERE id=?1",
+            row,
+            |t: crate::tasks::Task| format!("Tarefa “{}”", t.title.trim()),
+        ),
+        "project" => named(
+            conn,
+            "SELECT payload FROM projects WHERE id=?1",
+            row,
+            |p: crate::projects::Project| format!("Projeto “{}”", p.name.trim()),
+        ),
+        "category" => named(
+            conn,
+            "SELECT payload FROM categories WHERE id=?1",
+            row,
+            |c: crate::categories::Category| format!("Categoria “{}”", c.name.trim()),
+        ),
+        _ => named(
+            conn,
             "SELECT c.payload FROM documents d JOIN captures c ON c.id=d.latest_capture_id WHERE d.id=?1",
-            [row],
-            |r| r.get(0),
-        )
-        .ok()?;
-    let capture: crate::model::Capture = serde_json::from_slice(&unseal(&blob).ok()?).ok()?;
-    let what = if capture.is_manual() {
-        "Registro manual"
-    } else {
-        "Documento"
-    };
-    let title = capture.title.trim();
-    Some(if title.is_empty() {
-        format!("{what} {}", capture.document_number)
-    } else {
-        format!("{what} {} — “{title}”", capture.document_number)
-    })
+            row,
+            |c: crate::model::Capture| {
+                let what = if c.is_manual() {
+                    "Registro manual"
+                } else {
+                    "Documento"
+                };
+                let title = c.title.trim();
+                if title.is_empty() {
+                    format!("{what} {}", c.document_number)
+                } else {
+                    format!("{what} {} — “{title}”", c.document_number)
+                }
+            },
+        ),
+    }
 }
 
 // ------------------------------------------------------------ adoption --
 
+/// O que esta adoção deve a este computador: o que a alteração que ele acabou
+/// de enviar ao principal fez voltar no retrato (`since`: de antes do envio),
+/// ou o que a fila dele deixou aqui sem ter chegado (`queued`). Não é chegada.
+#[derive(Clone, Debug)]
+pub(crate) struct Own {
+    pub by: String,
+    pub since: String,
+    pub queued: bool,
+}
+
+impl Own {
+    /// Esta versão é do que este computador enviou agora (o autor pode ser
+    /// vazio: as tarefas que o Ponte cria sozinho).
+    fn made(&self, by: &str, at: &str) -> bool {
+        if self.since.is_empty() {
+            return false;
+        }
+        // The tasks the Ponte makes by itself carry no author and no date.
+        if by.trim().is_empty() {
+            return at.is_empty() || at >= self.since.as_str();
+        }
+        at >= self.since.as_str() && by.trim().eq_ignore_ascii_case(self.by.trim())
+    }
+}
+
 /// O que este acervo tinha antes da adoção.
 pub(crate) struct Before {
     state: State,
-    /// Os rótulos dos itens que a cópia não tem (lidos antes de saírem).
-    leaving: BTreeMap<Key, String>,
+    /// Os itens que a cópia não tem, lidos antes de saírem: rótulo e versão.
+    leaving: BTreeMap<Key, (String, VersionMeta)>,
     epoch_changed: bool,
 }
 
-/// Whether this computer never adopted a copy (its configuration says no
-/// revision was ever taken).
-fn never_synced(conn: &Connection) -> bool {
-    conn.query_row("SELECT payload FROM intranet_config WHERE id=1", [], |r| {
-        r.get::<_, Vec<u8>>(0)
-    })
-    .optional()
-    .ok()
-    .flatten()
-    .and_then(|blob| {
-        serde_json::from_slice::<crate::intranet::IntranetConfig>(&unseal(&blob).ok()?).ok()
-    })
-    .is_some_and(|cfg| cfg.synced_revision == 0)
-}
-
-/// Lê o estado antes de qualquer coisa sair. `None`: a cópia não diz as
-/// identidades dos itens (uma cópia do formato 8), e então nada se compara.
+/// Lê o estado antes de qualquer coisa sair. `None`: nada se compara, porque
+/// a cópia não diz as identidades dos itens (formato 8) ou este acervo não tem
+/// o que comparar (nenhum item com identidade: o principal acabou de passar a
+/// mandá-las, ou o acervo nasceu agora).
 pub(crate) fn before(
     conn: &Connection,
     snapshot: &CabinetSnapshot,
@@ -271,29 +320,40 @@ pub(crate) fn before(
         return Ok(None);
     }
     let state = read_state(conn)?;
-    // The first exchange of a computer with nothing to compare (its library
-    // was born empty): everything that arrives is not a change, it is the
-    // library.
-    if state.is_empty() && never_synced(conn) {
+    if state.is_empty() {
         return Ok(None);
     }
-    let held: BTreeSet<(&str, &str)> = snapshot
+    let idents: BTreeSet<(&str, &str)> = snapshot
         .idents
         .iter()
         .map(|crate::idents::IdentRow(kind, _, ident)| (kind.as_str(), ident.as_str()))
         .collect();
+    // Uma cópia de antes dos projetos e das categorias não fala deles.
+    let projects: BTreeSet<&str> = snapshot.projects.iter().map(|p| p.uid.as_str()).collect();
+    let categories: BTreeSet<&str> = snapshot.categories.iter().map(|c| c.uid.as_str()).collect();
+    let held = |kind: &str, key: &str| match kind {
+        "project" => {
+            snapshot.schema_version < crate::intranet::PROJECTS_SCHEMA || projects.contains(key)
+        }
+        "category" => {
+            snapshot.schema_version < crate::intranet::CATEGORIES_SCHEMA || categories.contains(key)
+        }
+        _ => idents.contains(&(kind, key)),
+    };
     let mut leaving = BTreeMap::new();
     if same_epoch {
-        for ((kind, ident), seen) in &state {
-            if !held.contains(&(kind.as_str(), ident.as_str())) {
-                if let Some(text) = label(conn, kind, seen.row) {
-                    leaving.insert((kind.clone(), ident.clone()), text);
-                }
+        for ((kind, key), seen) in &state {
+            if held(kind, key) {
+                continue;
+            }
+            if let (Some(text), Some(m)) = (label(conn, kind, seen.row), meta(conn, kind, seen.vid))
+            {
+                leaving.insert((kind.clone(), key.clone()), (text, m));
             }
         }
     }
     Ok(Some(Before {
-        epoch_changed: !same_epoch && !state.is_empty(),
+        epoch_changed: !same_epoch,
         state,
         leaving,
     }))
@@ -334,7 +394,12 @@ fn proof(tx: &Connection, kind: &str, key: &str, held: i64) -> Option<(String, S
     .filter(|(by, _)| !by.trim().is_empty())
 }
 
-fn build(tx: &Connection, before: Before, snapshot: &CabinetSnapshot) -> Result<usize> {
+fn build(
+    tx: &Connection,
+    before: Before,
+    snapshot: &CabinetSnapshot,
+    own: Option<&Own>,
+) -> Result<usize> {
     tx.execute_batch(RECENT_ARRIVALS_SQL)?;
     let revision = snapshot.revision;
     if before.epoch_changed {
@@ -359,30 +424,39 @@ fn build(tx: &Connection, before: Before, snapshot: &CabinetSnapshot) -> Result<
         return Ok(0);
     }
     let after = read_state(tx)?;
-    let mut added = 0;
+    // Só o que muda tem linha, e no máximo o que a lista guarda: o resto nem
+    // é lido.
+    let mut changes = Vec::new();
     for (key, seen) in &after {
         let event = match before.state.get(key) {
             None => Event::New,
-            Some(old)
-                if seen.trashed && !old.trashed && seen.version.version > old.version.version =>
-            {
+            Some(old) if seen.trashed && !old.trashed && seen.version > old.version => {
                 Event::Trashed
             }
-            Some(old) if seen.version.version > old.version.version => Event::Changed,
+            Some(old) if seen.version > old.version => Event::Changed,
             Some(_) => continue,
         };
-        let Some(text) = label(tx, &key.0, seen.row) else {
+        changes.push((key, seen, event));
+    }
+    changes.truncate(KEPT_ROWS as usize);
+    let mut added = 0;
+    for (key, seen, event) in changes {
+        let (Some(text), Some(m)) = (label(tx, &key.0, seen.row), meta(tx, &key.0, seen.vid))
+        else {
             continue;
         };
+        if own.is_some_and(|own| own.made(&m.updated_by, &m.updated_at)) {
+            continue;
+        }
         added += insert(
             tx,
             revision,
-            (&key.0, &key.1, seen.version.version),
+            (&key.0, &key.1, seen.version),
             event,
             &Payload {
                 label: text,
-                by: seen.version.updated_by.clone(),
-                at: seen.version.updated_at.clone(),
+                by: m.updated_by,
+                at: m.updated_at,
             },
         )?;
         #[cfg(any(test, feature = "test-support"))]
@@ -391,17 +465,25 @@ fn build(tx: &Connection, before: Before, snapshot: &CabinetSnapshot) -> Result<
         }
     }
     for (key, old) in &before.state {
-        let Some(text) = before.leaving.get(key).filter(|_| !after.contains_key(key)) else {
+        let Some((text, held)) = before.leaving.get(key).filter(|_| !after.contains_key(key))
+        else {
             continue;
         };
-        let (event, by, at) = match proof(tx, &key.0, &key.1, old.version.version) {
+        let (event, by, at) = match proof(tx, &key.0, &key.1, old.version) {
             Some((by, at)) => (Event::Purged, by, at),
             None => (Event::Gone, String::new(), String::new()),
         };
+        let mine = own.is_some_and(|own| match event {
+            Event::Purged => own.made(&by, &at),
+            _ => own.queued && held.updated_by.trim().eq_ignore_ascii_case(own.by.trim()),
+        });
+        if mine || added >= KEPT_ROWS as usize {
+            continue;
+        }
         added += insert(
             tx,
             revision,
-            (&key.0, &key.1, old.version.version),
+            (&key.0, &key.1, old.version),
             event,
             &Payload {
                 label: text.clone(),
@@ -426,6 +508,7 @@ pub(crate) fn finish(
     tx: &Connection,
     before: Option<Result<Option<Before>>>,
     snapshot: &CabinetSnapshot,
+    own: Option<&Own>,
 ) -> Outcome {
     let failed = Outcome {
         added: 0,
@@ -439,7 +522,7 @@ pub(crate) fn finish(
     if tx.execute_batch("SAVEPOINT recentes").is_err() {
         return failed;
     }
-    match build(tx, before, snapshot) {
+    match build(tx, before, snapshot, own) {
         Ok(added) if tx.execute_batch("RELEASE recentes").is_ok() => Outcome {
             added,
             failed: false,

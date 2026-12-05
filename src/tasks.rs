@@ -2274,6 +2274,7 @@ mod planning_tests {
                 host_level: None,
                 cascade_suppressed: false,
                 arrivals_outcome: None,
+                arrivals_own: None,
                 cascade_notes: Vec::new(),
                 read_cache: Default::default(),
                 transport_off: false,
