@@ -871,8 +871,9 @@ fn n3a_folder_and_team_still_9_2_schema_22_21() {
     hooks::PROMOTION.with(|c| c.set(false));
 }
 
-/// V4: moving an item to the Lixeira in a library of 23 writes the row with
-/// the passage of legacy of that very row, for each of the four kinds.
+/// V4: moving an item to the Lixeira in a library of 23 works for each of
+/// the four kinds; the rows of the migration keep the passage of legacy of
+/// their own row, and each new move writes a passage of its own (F6a, RF9).
 /// Red on `aee2c5c`: no column `passage`; with the column and nothing else,
 /// "NOT NULL constraint failed: trash.passage".
 #[test]
@@ -927,18 +928,30 @@ fn n3a_move_to_trash_still_works_after_23() {
     let all = trash_rows(&path);
     assert_eq!(all.len(), 8);
     let found = passages(&path);
+    let mut fresh = std::collections::BTreeSet::new();
     for (kind, item, _, at) in &all {
-        assert_eq!(
-            found[&(kind.clone(), *item)],
-            crate::storage::legacy_passage(kind, &ident_of(&path, kind, *item), at),
-            "{kind} {item}"
-        );
+        let passage = &found[&(kind.clone(), *item)];
+        if rows.iter().any(|r| r.0 == *kind && r.1 == *item) {
+            assert_eq!(
+                *passage,
+                crate::storage::legacy_passage(kind, &ident_of(&path, kind, *item), at),
+                "{kind} {item}"
+            );
+        } else {
+            assert!(
+                passage.len() == 32 && passage.chars().all(|c| c.is_ascii_hexdigit()),
+                "{kind} {item}: {passage}"
+            );
+            fresh.insert(passage.clone());
+        }
     }
+    assert_eq!(fresh.len(), 4, "one passage per move");
 }
 
 /// V4, m1: a snapshot of format 9/2 with the Lixeira, applied in a library
 /// of 23, gives each row the passage of legacy, the one the migration gives
-/// the same row.
+/// the same row. The row of A carries the passage of legacy, as a move made
+/// before 0.54 left it (since F6a a move writes a uuid of its own).
 #[test]
 fn n3a_applied_snapshot_trash_row_gets_legacy_passage() {
     hooks::PROMOTION.with(|c| c.set(true));
@@ -966,6 +979,26 @@ fn n3a_applied_snapshot_trash_row_gets_legacy_passage() {
         id: doc.document_id,
     })
     .unwrap();
+    let at: String = a
+        .conn
+        .query_row(
+            "SELECT deleted_at FROM trash WHERE kind='document' AND item_id=?1",
+            [doc.document_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let ident = crate::idents::ident_of(&a.conn, "document", doc.document_id)
+        .unwrap()
+        .unwrap();
+    a.conn
+        .execute(
+            "UPDATE trash SET passage=?1 WHERE kind='document' AND item_id=?2",
+            rusqlite::params![
+                crate::storage::legacy_passage("document", &ident, &at),
+                doc.document_id
+            ],
+        )
+        .unwrap();
     sync(&mut a);
     sync(&mut a);
     let b_path = db_in(&dir.path().join("b"));

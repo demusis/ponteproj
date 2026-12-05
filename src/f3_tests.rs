@@ -679,7 +679,8 @@ fn f3_0_walker_is_exhaustive() {
         .map(|e| crate::f2a_parity::variant_name(&e.mutation))
         .collect();
     assert!(
-        names.len() + 1 >= crate::f2a_parity::enum_variant_count(),
+        // Not scripted: ConfirmSameMail and the Lixeira by uid (F6a).
+        names.len() + 4 >= crate::f2a_parity::enum_variant_count(),
         "{names:?}"
     );
     let head = |name: &str| -> Option<Vec<IdKind>> {
