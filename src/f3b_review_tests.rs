@@ -320,7 +320,7 @@ fn f3_0b_r2_folder_device_left_at_21_with_a_mapped_kind() {
         b.sync_with_folders(
             &cfg,
             "senha-de-teste-123",
-            false,
+            None,
             &crate::ai::Reporter::silent(),
         )
     };

@@ -145,15 +145,7 @@ class PhoneWordsTest {
         )
     )
 
-    @Test fun primeiraSincronizacaoComAlteracoesPendentes() = assertEquals(
-        "Este aparelho ainda não sincronizou com este arquivo e já tem 2 documentos no acervo. " +
-            "Em Ajustes, recomece o acervo deste aparelho e sincronize de novo.",
-        adapt(
-            "[confirmar-substituicao] Este computador ainda não sincronizou com esta pasta e tem 2 documentos no acervo. " +
-                "Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo da pasta (revisão 3 • gravada " +
-                "por Servidor A em 09/11/2026 10:00). Faça uma cópia de segurança antes, se quiser guardá-los."
-        )
-    )
+    // primeiraSincronizacaoComAlteracoesPendentes: em EntradaNaPastaTest (E1).
 
     @Test fun pastaCompartilhadaInativa() = assertEquals(
         "A sincronização não está ativa neste aparelho. Em Ajustes, toque em Trocar arquivo e escolha-o de novo.",

@@ -28,7 +28,7 @@ fn on() {
 fn sync(store: &mut Store) -> crate::intranet::FolderSyncReport {
     let cfg = store.load_intranet_config().unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap()
 }
 
@@ -221,7 +221,7 @@ fn a_library_over_the_limit_is_refused_in_format_9_and_nothing_is_lost() {
     );
     let cfg = store.load_intranet_config().unwrap();
     let try_sync = |store: &mut Store| {
-        store.sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        store.sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
     };
     let unchanged = |store: &Store| {
         assert_eq!(std::fs::read(&drive).unwrap(), stub_before, "the stub");
@@ -323,7 +323,7 @@ fn at_eight() -> AtEight {
 
 fn try_sync(store: &mut Store) -> anyhow::Result<crate::intranet::FolderSyncReport> {
     let cfg = store.load_intranet_config().unwrap();
-    store.sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+    store.sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
 }
 
 /// Revisão do pacote, achado 2: the card of a folder at format 9 reads the

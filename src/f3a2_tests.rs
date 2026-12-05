@@ -359,7 +359,7 @@ pub(crate) fn two() -> (tempfile::TempDir, PathBuf, Store, Store) {
 pub(crate) fn fsync(store: &mut Store) -> crate::intranet::FolderSyncReport {
     let cfg = store.load_intranet_config().unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap()
 }
 

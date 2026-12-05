@@ -858,7 +858,7 @@ impl Store {
         );
         ensure!(nova != key, SAME);
         sharedfolder::validate_password(nova)?;
-        let report = self.sync_with_folders(cfg, key, false, reporter)?;
+        let report = self.sync_with_folders(cfg, key, None, reporter)?;
         ensure!(
             self.read_plan()?.is_none(),
             "Uma troca de senha da pasta já está em andamento neste computador; sincronize para que ela continue."
@@ -1170,7 +1170,7 @@ impl Store {
                 without_old: self.rotation.without_old.as_deref() == Some(plan.id.as_str()),
             });
             let cfg = self.config_after_rotation(new_key)?;
-            let report = self.sync_with_folders_inner(&cfg, new_key, false, reporter);
+            let report = self.sync_with_folders_inner(&cfg, new_key, None, reporter);
             self.rotation.finishing = None;
             match report {
                 Ok(report) => {

@@ -50,7 +50,7 @@ fn sync_in(store: &mut Store, files: &[&Path]) -> FolderSyncReport {
     cfg.folder_files = files.iter().map(|p| p.display().to_string()).collect();
     store.save_intranet_config(&cfg).unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap()
 }
 

@@ -1243,8 +1243,9 @@ mod tests {
             })
             .unwrap();
         let cfg = folder_store.load_intranet_config().unwrap();
+        let asked = crate::replace::asked_folder(&mut folder_store, &cfg, PASSWORD);
         let error = folder_store
-            .sync_with_folders(&cfg, PASSWORD, true, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, PASSWORD, Some(&asked), &crate::ai::Reporter::silent())
             .unwrap_err()
             .to_string();
         assert!(error.contains("cópia portátil"), "{error}");
@@ -1268,7 +1269,7 @@ mod tests {
         a.import_capture(&capture("SEFAZ-PRO-2026/00009")).unwrap();
         let cfg_a = a.load_intranet_config().unwrap();
         std::fs::create_dir_all(sync_file.parent().unwrap()).unwrap();
-        a.sync_with_folders(&cfg_a, PASSWORD, false, &crate::ai::Reporter::silent())
+        a.sync_with_folders(&cfg_a, PASSWORD, None, &crate::ai::Reporter::silent())
             .unwrap();
         let place = Place::new(Some(&home), &home);
         let before = folders(dir.path());

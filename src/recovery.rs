@@ -2443,7 +2443,7 @@ mod tests {
         a.save_intranet_config(&folder_config("Casa")).unwrap();
         a.import_capture(&capture("SEFAZ-PRO-2026/00001")).unwrap();
         let cfg_a = a.load_intranet_config().unwrap();
-        a.sync_with_folders(&cfg_a, key, false, &reporter).unwrap();
+        a.sync_with_folders(&cfg_a, key, None, &reporter).unwrap();
         // A library with no document at all, only a task (a restored one,
         // detached, then pointed at the folder).
         let db = dir.path().join("r").join("acervo.sqlite3");
@@ -2459,7 +2459,7 @@ mod tests {
         let cfg_r = r.load_intranet_config().unwrap();
         let header_before = crate::sharedfolder::read_header(&file).unwrap();
         let error = r
-            .sync_with_folders(&cfg_r, key, false, &reporter)
+            .sync_with_folders(&cfg_r, key, None, &reporter)
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("[confirmar-substituicao]"), "{error}");
@@ -2472,7 +2472,9 @@ mod tests {
             header_before
         );
         // Confirmed: a verified copy first, then the folder's library.
-        r.sync_with_folders(&cfg_r, key, true, &reporter).unwrap();
+        let asked = crate::replace::asked_folder(&mut r, &cfg_r, key);
+        r.sync_with_folders(&cfg_r, key, Some(&asked), &reporter)
+            .unwrap();
         let kept = backups_before_replacement(&db);
         assert_eq!(kept.len(), 1);
         let safety = Store::open(&kept[0]).unwrap();
@@ -2493,7 +2495,7 @@ mod tests {
         empty.save_intranet_config(&folder_config("Outro")).unwrap();
         let cfg_e = empty.load_intranet_config().unwrap();
         empty
-            .sync_with_folders(&cfg_e, key, false, &reporter)
+            .sync_with_folders(&cfg_e, key, None, &reporter)
             .unwrap();
     }
 
@@ -2546,7 +2548,8 @@ mod tests {
             "nada enviado"
         );
         // Confirmed: kept first, then the main computer's library.
-        assert!(r.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut r);
+        assert!(r.sync_from_host_confirmed(false, Some(&asked)).unwrap());
         let kept = backups_before_replacement(&db);
         assert_eq!(kept.len(), 1);
         assert!(Store::open(&kept[0])
@@ -2815,7 +2818,8 @@ mod tests {
         // Confirmed, but the safety copy cannot be made: nothing changes.
         let blocker = dir.path().join("r").join("copias-antes-da-substituicao");
         std::fs::write(&blocker, b"um arquivo no lugar da pasta").unwrap();
-        assert!(r.sync_from_host_confirmed(false, true).is_err());
+        let asked = crate::replace::asked_team(&mut r);
+        assert!(r.sync_from_host_confirmed(false, Some(&asked)).is_err());
         assert_eq!(state_of(&host), host_before);
         assert_eq!(r.list_documents("").unwrap().len(), 2);
         assert_eq!(r.list_offline_outbox().unwrap().len(), 2);
@@ -2826,7 +2830,8 @@ mod tests {
         // Confirmed with room for the copy: kept first, then replaced; the
         // two changes become conflicts, never sent.
         std::fs::remove_file(&blocker).unwrap();
-        assert!(r.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut r);
+        assert!(r.sync_from_host_confirmed(false, Some(&asked)).unwrap());
         assert_eq!(state_of(&host), host_before);
         let numbers: Vec<String> = r
             .list_documents("")
@@ -2895,7 +2900,11 @@ mod tests {
             .sync_with_folders(
                 &cfg,
                 "senha-de-teste-123",
-                true,
+                Some(&crate::replace::ReplaceToken::Team {
+                    generation: String::new(),
+                    epoch: String::new(),
+                    revision: 1,
+                }),
                 &crate::ai::Reporter::silent(),
             )
             .unwrap_err()
@@ -2969,7 +2978,7 @@ mod tests {
         a.save_intranet_config(&config("Casa")).unwrap();
         a.import_capture(&capture("SEFAZ-PRO-2026/00001")).unwrap();
         let cfg_a = a.load_intranet_config().unwrap();
-        a.sync_with_folders(&cfg_a, key, false, &crate::ai::Reporter::silent())
+        a.sync_with_folders(&cfg_a, key, None, &crate::ai::Reporter::silent())
             .unwrap();
         // Only a saved calendar, nothing else.
         let mut r = Store::open(&dir.path().join("r").join("acervo.sqlite3")).unwrap();
@@ -2982,7 +2991,7 @@ mod tests {
         r.save_intranet_config(&config("Outro")).unwrap();
         let cfg_r = r.load_intranet_config().unwrap();
         let error = r
-            .sync_with_folders(&cfg_r, key, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg_r, key, None, &crate::ai::Reporter::silent())
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("[confirmar-substituicao]"), "{error}");
@@ -3094,7 +3103,11 @@ mod tests {
             .sync_with_folders(
                 &cfg_f,
                 "senha-de-teste-123",
-                true,
+                Some(&crate::replace::ReplaceToken::Team {
+                    generation: String::new(),
+                    epoch: String::new(),
+                    revision: 1,
+                }),
                 &crate::ai::Reporter::silent()
             )
             .is_err());
@@ -3185,7 +3198,7 @@ mod tests {
             .unwrap();
         a.import_capture(&capture("SEFAZ-PRO-2026/00001")).unwrap();
         let cfg_a = a.load_intranet_config().unwrap();
-        a.sync_with_folders(&cfg_a, key, false, &reporter).unwrap();
+        a.sync_with_folders(&cfg_a, key, None, &reporter).unwrap();
         let mut copy = crate::sharedfolder::read(&drive, key).unwrap().unwrap();
         copy.payload.snapshot.settings.clear();
         copy.payload.snapshot.schema_version = crate::intranet::SETTINGS_SCHEMA - 1;
@@ -3237,8 +3250,10 @@ mod tests {
         ))
         .unwrap();
         let cfg_r = r.load_intranet_config().unwrap();
-        assert!(r.sync_with_folders(&cfg_r, key, false, &reporter).is_err());
-        r.sync_with_folders(&cfg_r, key, true, &reporter).unwrap();
+        assert!(r.sync_with_folders(&cfg_r, key, None, &reporter).is_err());
+        let asked = crate::replace::asked_folder(&mut r, &cfg_r, key);
+        r.sync_with_folders(&cfg_r, key, Some(&asked), &reporter)
+            .unwrap();
         // Nothing of it in any mirror, nor here.
         for mirror in [&drive, &pen] {
             if let Some(written) = crate::sharedfolder::read(mirror, key).unwrap() {
@@ -3286,7 +3301,7 @@ mod tests {
         a.save_intranet_config(&folder_config("Casa")).unwrap();
         a.import_capture(&capture("SEFAZ-PRO-2026/00001")).unwrap();
         let cfg_a = a.load_intranet_config().unwrap();
-        a.sync_with_folders(&cfg_a, key, false, &reporter).unwrap();
+        a.sync_with_folders(&cfg_a, key, None, &reporter).unwrap();
         let header_before = crate::sharedfolder::read_header(&file).unwrap();
         let db = dir.path().join("r").join("acervo.sqlite3");
         let mut r = Store::open(&db).unwrap();
@@ -3296,8 +3311,9 @@ mod tests {
             .unwrap();
         let cfg_r = r.load_intranet_config().unwrap();
         // Confirmed, but the copy kept first is not a good one: it stops.
+        let asked = crate::replace::asked_folder(&mut r, &cfg_r, key);
         let error = r
-            .sync_with_folders(&cfg_r, key, true, &reporter)
+            .sync_with_folders(&cfg_r, key, Some(&asked), &reporter)
             .unwrap_err()
             .to_string();
         assert!(
@@ -3320,7 +3336,9 @@ mod tests {
         );
         // "Substituir mesmo assim": it goes on, knowingly.
         r.accept_bad_safety_copy = true;
-        r.sync_with_folders(&cfg_r, key, true, &reporter).unwrap();
+        let asked = crate::replace::asked_folder(&mut r, &cfg_r, key);
+        r.sync_with_folders(&cfg_r, key, Some(&asked), &reporter)
+            .unwrap();
         r.accept_bad_safety_copy = false;
         let numbers: Vec<String> = r
             .list_documents("")
@@ -3342,8 +3360,9 @@ mod tests {
         r.import_capture(&capture("SEFAZ-PRO-2026/00001")).unwrap();
         damage_quietly(&r);
         r.save_intranet_config(&client_of(&server, &token)).unwrap();
+        let asked = crate::replace::asked_team(&mut r);
         let error = r
-            .sync_from_host_confirmed(false, true)
+            .sync_from_host_confirmed(false, Some(&asked))
             .unwrap_err()
             .to_string();
         assert!(
@@ -3360,7 +3379,8 @@ mod tests {
         assert!(r.load_intranet_config().unwrap().join_pending());
         // "Substituir mesmo assim".
         r.accept_bad_safety_copy = true;
-        assert!(r.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut r);
+        assert!(r.sync_from_host_confirmed(false, Some(&asked)).unwrap());
         assert_eq!(
             r.list_documents("").unwrap()[0].document_number,
             "SEFAZ-PRO-2026/00007"

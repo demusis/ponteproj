@@ -36,7 +36,7 @@ fn folder_config(member: &str, files: Vec<String>) -> IntranetConfig {
 
 fn try_sync(store: &mut Store) -> anyhow::Result<FolderSyncReport> {
     let cfg = store.load_intranet_config().unwrap();
-    store.sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+    store.sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
 }
 
 fn sync(store: &mut Store) -> FolderSyncReport {
@@ -748,7 +748,7 @@ fn f2b_b11_list_entries_aliasing_one_file_are_refused() {
         let saved = store.save_intranet_config(&cfg).unwrap_err().to_string();
         assert!(saved.contains("mesmo arquivo"), "{pair:?}: {saved}");
         let exchanged = store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap_err()
             .to_string();
         assert!(exchanged.contains("mesmo arquivo"), "{pair:?}: {exchanged}");

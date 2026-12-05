@@ -797,7 +797,7 @@ fn n3a_folder_and_team_still_9_2_schema_22_21() {
     let sync = |store: &mut Store| {
         let cfg = store.load_intranet_config().unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap()
     };
     let mut a = Store::open(&db_in(&dir.path().join("a"))).unwrap();
@@ -963,7 +963,7 @@ fn n3a_applied_snapshot_trash_row_gets_legacy_passage() {
     let sync = |store: &mut Store| {
         let cfg = store.load_intranet_config().unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap()
     };
     let a_path = db_in(&dir.path().join("a"));
@@ -1059,7 +1059,7 @@ fn n3a_every_writing_entry_refuses_in_consult() {
         vec![drive.join("ponte-sync.ponte").display().to_string()],
     );
     let error = store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap_err();
     assert!(format!("{error:#}").contains(CONSULT), "{error:#}");
     assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 0, "a pasta");

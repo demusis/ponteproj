@@ -1817,7 +1817,18 @@ pub(crate) struct StoredDraftPayload {
 /// Starts the notice that asks the person to confirm before this library is
 /// replaced by another history (a folder being joined, a main computer that
 /// went back to an older copy); the window shows what follows it.
-const CONFIRM_REPLACE: &str = "[confirmar-substituicao]";
+#[cfg(feature = "desktop")]
+const CONFIRM_REPLACE: &str = crate::replace::TAG;
+pub use crate::replace::ReplaceToken;
+
+/// What the question of a main computer showed: its snapshot (E1).
+fn team_token(snapshot: &CabinetSnapshot) -> ReplaceToken {
+    ReplaceToken::Team {
+        generation: snapshot.generation.clone(),
+        epoch: snapshot.ident_epoch.clone(),
+        revision: snapshot.revision,
+    }
+}
 /// Every kind of item an incoming copy of the library replaces: the field of
 /// the snapshot that carries it (`templates.blocks` for a nested one), its
 /// table, its name (one, many) and whether the question of a first exchange
@@ -5106,14 +5117,14 @@ impl Store {
     }
 
     pub fn sync_from_host(&mut self, force_full: bool) -> Result<bool> {
-        self.sync_from_host_confirmed(force_full, false)
+        self.sync_from_host_confirmed(force_full, None)
     }
 
     /// Whether the history of the main computer breaks with the one this
     /// copy was taken from: its revision went back (a restored backup) or
     /// its generation is another one (see `Store::host_generation`). The
     /// answer is the notice to show, started by the tag that asks the person
-    /// to confirm.
+    /// to confirm (without it: `replace::confirm` adds it with the token).
     fn host_history_notice(
         &self,
         cfg: &IntranetConfig,
@@ -5145,7 +5156,7 @@ impl Store {
             .map(|dir| format!(" na pasta {dir}\\copias-antes-da-substituicao"))
             .unwrap_or_default();
         Some(format!(
-            "{CONFIRM_REPLACE} {cause}. Nada foi enviado nem substituído aqui: as alterações deste computador continuam guardadas. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{where_}; depois o acervo daqui passa a ser o do computador principal e as alterações que esperavam envio ficam em Conflitos de edição, para você refazer ou descartar."
+            "{cause}. Nada foi enviado nem substituído aqui: as alterações deste computador continuam guardadas. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{where_}; depois o acervo daqui passa a ser o do computador principal e as alterações que esperavam envio ficam em Conflitos de edição, para você refazer ou descartar."
         ))
     }
 
@@ -5283,7 +5294,7 @@ impl Store {
     pub fn sync_from_host_with_summary(
         &mut self,
         force_full: bool,
-        accept_host_history: bool,
+        accept_host_history: Option<&ReplaceToken>,
     ) -> Result<(bool, String)> {
         let last = self.last_renumber_notice_id();
         self.arrivals_outcome = None;
@@ -5335,7 +5346,7 @@ impl Store {
     pub fn sync_from_host_confirmed(
         &mut self,
         force_full: bool,
-        accept_host_history: bool,
+        accept_host_history: Option<&ReplaceToken>,
     ) -> Result<bool> {
         let changed = self.sync_from_host_inner(force_full, accept_host_history)?;
         #[cfg(test)]
@@ -5346,7 +5357,7 @@ impl Store {
     fn sync_from_host_inner(
         &mut self,
         force_full: bool,
-        accept_host_history: bool,
+        accept_host_history: Option<&ReplaceToken>,
     ) -> Result<bool> {
         self.refuse_in_consult()?;
         ensure!(!self.transport_off, TRANSPORT_OFF);
@@ -5373,13 +5384,19 @@ impl Store {
             None
         };
         if let Some(items) = &joining_with_items {
-            ensure!(
-                accept_host_history,
-                "{CONFIRM_REPLACE} Este computador ainda não sincronizou com este computador principal e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo do computador principal; o que só existe aqui deixa de aparecer. Nada foi enviado nem substituído. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
+            let unknown = ReplaceToken::Team {
+                generation: String::new(),
+                epoch: String::new(),
+                revision: 0,
+            };
+            crate::replace::confirm(accept_host_history, &unknown, || {
+                format!(
+                "Este computador ainda não sincronizou com este computador principal e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo do computador principal; o que só existe aqui deixa de aparecer. Nada foi enviado nem substituído. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
                 self.replacement_backup_dir()
                     .map(|dir| format!(" em {}", dir.display()))
                     .unwrap_or_default()
-            );
+            )
+            })?;
         }
         let joining_with_items = joining_with_items.is_some();
         // A restored or imported library: a pure replacement, even by a main
@@ -5433,7 +5450,7 @@ impl Store {
                 if let Some(notice) =
                     self.host_history_notice(&cfg, snapshot.revision, &snapshot.generation)
                 {
-                    ensure!(accept_host_history, "{notice}");
+                    crate::replace::confirm(accept_host_history, &team_token(snapshot), || notice)?;
                     rolled_back = true;
                     replacing = true;
                 }
@@ -5912,15 +5929,25 @@ impl Store {
             RpcResponse::UpToDate {
                 revision,
                 generation,
+                epoch,
                 ..
-            } => self.host_history_notice(&cfg, *revision, generation),
-            RpcResponse::Snapshot(snapshot) => {
-                self.host_history_notice(&cfg, snapshot.revision, &snapshot.generation)
-            }
+            } => self
+                .host_history_notice(&cfg, *revision, generation)
+                .map(|notice| {
+                    let token = ReplaceToken::Team {
+                        generation: generation.clone(),
+                        epoch: epoch.clone(),
+                        revision: *revision,
+                    };
+                    (notice, token)
+                }),
+            RpcResponse::Snapshot(snapshot) => self
+                .host_history_notice(&cfg, snapshot.revision, &snapshot.generation)
+                .map(|notice| (notice, team_token(snapshot))),
             _ => None,
         };
-        if let Some(notice) = broken {
-            ensure!(accept_host_history, "{notice}");
+        if let Some((notice, token)) = broken {
+            crate::replace::confirm(accept_host_history, &token, || notice)?;
             // Confirmed: this copy becomes the main computer's, whole.
             replacing = true;
             if matches!(response, RpcResponse::UpToDate { .. }) {
@@ -6194,12 +6221,13 @@ impl Store {
     /// computer's queue), writes the result to every reachable folder and
     /// only then updates the local library. Conflicts go to the same screen
     /// as in the connected mode. `allow_replace` confirms, on a computer
-    /// joining with its own documents, that they will be replaced.
+    /// joining with its own documents, that they will be replaced: the token
+    /// of the question, whose copy must be the one read now (E1).
     pub fn sync_with_folders(
         &mut self,
         cfg: &IntranetConfig,
         key: &str,
-        allow_replace: bool,
+        allow_replace: Option<&ReplaceToken>,
         reporter: &crate::ai::Reporter,
     ) -> Result<FolderSyncReport> {
         // A troca de senha pela metade continua antes (§7.2); se ela passou
@@ -6264,7 +6292,7 @@ impl Store {
         &mut self,
         cfg: &IntranetConfig,
         key: &str,
-        allow_replace: bool,
+        allow_replace: Option<&ReplaceToken>,
         reporter: &crate::ai::Reporter,
     ) -> Result<FolderSyncReport> {
         use crate::sharedfolder::{self, Found, JournalEntry};
@@ -7453,14 +7481,16 @@ impl Store {
                 other => other,
             };
             if let Some(items) = &local_items {
-                ensure!(
-                    allow_replace,
-                    "{CONFIRM_REPLACE} Este computador ainda não sincronizou com esta pasta e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo da pasta ({}); o que só existe aqui deixa de aparecer. Nada foi gravado na pasta nem substituído aqui. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
-                    sharedfolder::describe(&best.header),
+                let shown = crate::replace::folder_token(best);
+                crate::replace::confirm(allow_replace, &shown, || {
+                    format!(
+                    "Este computador ainda não sincronizou com esta pasta e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo da pasta ({}); o que só existe aqui deixa de aparecer. Nada foi gravado na pasta nem substituído aqui. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
+                    crate::replace::folder_shown(best),
                     self.replacement_backup_dir()
                         .map(|dir| format!(" em {}", dir.display()))
                         .unwrap_or_default()
-                );
+                )
+                })?;
                 // Confirmed: kept whole and verified before anything changes.
                 self.backup_before_replacement()?;
                 // A restored or imported library: what the question says,
@@ -16881,8 +16911,9 @@ struct SyncRequest {
     manual: bool,
     /// Passphrase kept only in the window (shared-folder mode, "not remembered").
     folder_key: Option<String>,
-    /// The person confirmed that a library joining the folders is replaced.
-    allow_replace: bool,
+    /// The person confirmed that a library joining the folders is replaced:
+    /// the token of the question answered (E1).
+    allow_replace: Option<ReplaceToken>,
     /// And then "Substituir mesmo assim": although its safety copy is not a
     /// good one.
     accept_bad_copy: bool,
@@ -17073,7 +17104,8 @@ fn run_sync_inner(
                     .clone()
                     .unwrap_or(cfg.folder_key.clone());
             }
-            let report = store.sync_with_folders(cfg, &key, request.allow_replace, reporter);
+            let report =
+                store.sync_with_folders(cfg, &key, request.allow_replace.as_ref(), reporter);
             notes.extend(store.take_replacement_notes());
             let report = report?;
             Ok(SyncDone {
@@ -17084,8 +17116,8 @@ fn run_sync_inner(
         }
         _ => {
             reporter.step("Sincronizando com o computador principal…");
-            let result =
-                store.sync_from_host_with_summary(request.force_full, request.allow_replace);
+            let result = store
+                .sync_from_host_with_summary(request.force_full, request.allow_replace.as_ref());
             let notes = store.take_replacement_notes();
             let (changed, summary) = result?;
             Ok(SyncDone {
@@ -17121,7 +17153,10 @@ pub struct IntranetPanel {
     /// The folders already hold a library and this computer has its own:
     /// the person must confirm the replacement.
     replace_confirmation: Option<String>,
-    allow_replace_next: bool,
+    /// What the question showed (E1): sent back with the "sim", and with
+    /// "Substituir mesmo assim" after it.
+    replace_token: Option<ReplaceToken>,
+    allow_replace_next: Option<ReplaceToken>,
     /// The question is the second step: the safety copy is not a good one.
     replace_bad_copy: bool,
     accept_bad_copy_next: bool,
@@ -18129,7 +18164,7 @@ impl IntranetPanel {
                 "Substituir o acervo deste computador e sincronizar"
             };
             if ui.add(widgets::danger(label)).clicked() {
-                self.allow_replace_next = true;
+                self.allow_replace_next = self.replace_token.clone();
                 self.accept_bad_copy_next = bad_copy;
                 self.replace_confirmation = None;
                 self.replace_bad_copy = false;
@@ -18138,6 +18173,7 @@ impl IntranetPanel {
             }
             if ui.add(widgets::secondary("Cancelar")).clicked() {
                 self.replace_confirmation = None;
+                self.replace_token = None;
                 self.replace_bad_copy = false;
             }
         });
@@ -18315,6 +18351,7 @@ impl IntranetPanel {
                 Ok(done) => {
                     self.offline = false;
                     self.replace_confirmation = None;
+                    self.replace_token = None;
                     self.rotation_asks = false;
                     self.rotation_old = false;
                     self.rotation_twice = false;
@@ -18351,8 +18388,9 @@ impl IntranetPanel {
                                 .into();
                         self.error = false;
                         self.message.clear();
-                    } else if let Some(rest) = error.strip_prefix("[confirmar-substituicao] ") {
-                        self.replace_confirmation = Some(rest.to_owned());
+                    } else if let Some((text, token)) = crate::replace::question(&error) {
+                        self.replace_confirmation = Some(text);
+                        self.replace_token = Some(token);
                         self.status_summary =
                             "Pasta compartilhada • aguardando sua confirmação (ver Ajustes ▸ Equipe e sincronização)"
                                 .into();
@@ -18441,13 +18479,15 @@ impl IntranetPanel {
                 self.offline = false;
                 store.note_host_reachability(true);
                 self.last_sync_finished = Some((Instant::now(), false));
-                self.replace_confirmation = Some(
-                    error
+                let (text, token) = crate::replace::question(&error).unzip();
+                self.replace_confirmation = Some(text.unwrap_or_else(|| {
+                    crate::replace::shown(&error)
                         .strip_prefix(CONFIRM_REPLACE)
                         .unwrap_or(&error)
                         .trim()
-                        .to_owned(),
-                );
+                        .to_owned()
+                }));
+                self.replace_token = token;
                 self.status_summary = format!(
                     "Computador principal ({}) • aguardando sua confirmação (ver Ajustes ▸ Equipe e sincronização)",
                     cfg.host_url
@@ -20258,7 +20298,7 @@ mod tests {
         let key = "senha-de-teste-123";
         let sync = |store: &mut Store| {
             let cfg = store.load_intranet_config().unwrap();
-            store.sync_with_folders(&cfg, key, false, &reporter)
+            store.sync_with_folders(&cfg, key, None, &reporter)
         };
 
         // A: two documents and the first copy; B joins.
@@ -20359,7 +20399,7 @@ mod tests {
             3,
             "every change queued for the folders"
         );
-        let report = a.sync_with_folders(&cfg_a, key, false, &reporter).unwrap();
+        let report = a.sync_with_folders(&cfg_a, key, None, &reporter).unwrap();
         assert!(report.created);
         assert_eq!(
             report.written_to.len(),
@@ -20379,7 +20419,7 @@ mod tests {
         b.save_intranet_config(&folder_config("Trabalho", files.clone()))
             .unwrap();
         let cfg_b = b.load_intranet_config().unwrap();
-        let report = b.sync_with_folders(&cfg_b, key, false, &reporter).unwrap();
+        let report = b.sync_with_folders(&cfg_b, key, None, &reporter).unwrap();
         assert!(report.changed);
         assert_eq!(b.list_documents("").unwrap().len(), 1);
         let detail = b.load_document(receipt.document_id).unwrap();
@@ -20393,7 +20433,7 @@ mod tests {
             b"%PDF-1.4 anexo sintetico"
         );
         assert!(
-            b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+            b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
                 .unwrap()
                 .written_to
                 .is_empty(),
@@ -20402,7 +20442,7 @@ mod tests {
 
         // Wrong password and a copy of another library are refused.
         assert!(b
-            .sync_with_folders(&cfg_b, "outra-senha-999", false, &reporter)
+            .sync_with_folders(&cfg_b, "outra-senha-999", None, &reporter)
             .is_err());
 
         // Both edit the same note; B also adds a task. B syncs first.
@@ -20414,7 +20454,7 @@ mod tests {
         a.save_note(receipt.document_id, "Nota inicial\nAcréscimo de casa")
             .unwrap();
         let cfg_b = b.load_intranet_config().unwrap();
-        let report = b.sync_with_folders(&cfg_b, key, false, &reporter).unwrap();
+        let report = b.sync_with_folders(&cfg_b, key, None, &reporter).unwrap();
         assert_eq!(report.pushed, 2);
         let revision_after_b = crate::sharedfolder::read_header(&drive)
             .unwrap()
@@ -20424,7 +20464,7 @@ mod tests {
 
         // A syncs: its note conflicts, the task arrives, the file is rewritten.
         let cfg_a = a.load_intranet_config().unwrap();
-        let report = a.sync_with_folders(&cfg_a, key, false, &reporter).unwrap();
+        let report = a.sync_with_folders(&cfg_a, key, None, &reporter).unwrap();
         assert_eq!(report.conflicts, 1);
         assert!(a
             .list_tasks()
@@ -20445,14 +20485,14 @@ mod tests {
             "{merged}"
         );
         let cfg_a = a.load_intranet_config().unwrap();
-        let report = a.sync_with_folders(&cfg_a, key, false, &reporter).unwrap();
+        let report = a.sync_with_folders(&cfg_a, key, None, &reporter).unwrap();
         assert_eq!(report.pushed, 1);
         assert!(report.conflicts == 0);
 
         // B receives the merged note; a second folder appears and catches up.
         std::fs::create_dir_all(pen.parent().unwrap()).unwrap();
         let cfg_b = b.load_intranet_config().unwrap();
-        let report = b.sync_with_folders(&cfg_b, key, false, &reporter).unwrap();
+        let report = b.sync_with_folders(&cfg_b, key, None, &reporter).unwrap();
         assert_eq!(b.load_document(receipt.document_id).unwrap().note, merged);
         assert!(
             report.written_to.iter().any(|p| p.contains("Pendrive")),
@@ -20470,7 +20510,7 @@ mod tests {
         a.save_intranet_config(&a_pen_only).unwrap();
         a.save_note(receipt.document_id, &format!("{merged}\nSó pelo pendrive"))
             .unwrap();
-        a.sync_with_folders(&a_pen_only, key, false, &reporter)
+        a.sync_with_folders(&a_pen_only, key, None, &reporter)
             .unwrap();
         let mut b_drive_only = b.load_intranet_config().unwrap();
         b_drive_only.folder_files = vec![drive.display().to_string()];
@@ -20478,12 +20518,12 @@ mod tests {
         let mut other = crate::tasks::Task::new(receipt.document_id);
         other.title = "Tarefa só pelo Drive".into();
         b.save_task(&other).unwrap();
-        b.sync_with_folders(&b_drive_only, key, false, &reporter)
+        b.sync_with_folders(&b_drive_only, key, None, &reporter)
             .unwrap();
         let mut b_both = b.load_intranet_config().unwrap();
         b_both.folder_files = files.clone();
         b.save_intranet_config(&b_both).unwrap();
-        let report = b.sync_with_folders(&b_both, key, false, &reporter).unwrap();
+        let report = b.sync_with_folders(&b_both, key, None, &reporter).unwrap();
         assert_eq!(report.merged_foreign, 1, "the pen drive's note reaches B");
         assert!(b
             .load_document(receipt.document_id)
@@ -20509,11 +20549,13 @@ mod tests {
             .unwrap();
         let cfg_c = c.load_intranet_config().unwrap();
         let error = c
-            .sync_with_folders(&cfg_c, key, false, &reporter)
+            .sync_with_folders(&cfg_c, key, None, &reporter)
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("[confirmar-substituicao]"), "{error}");
-        c.sync_with_folders(&cfg_c, key, true, &reporter).unwrap();
+        let asked = crate::replace::asked_folder(&mut c, &cfg_c, key);
+        c.sync_with_folders(&cfg_c, key, Some(&asked), &reporter)
+            .unwrap();
         assert_eq!(c.list_documents("").unwrap().len(), 1);
 
         // A computer whose bookkeeping was lost, but which wrote a copy
@@ -20521,14 +20563,14 @@ mod tests {
         c.save_note(receipt.document_id, "Nota gravada por C")
             .unwrap();
         let cfg_c = c.load_intranet_config().unwrap();
-        c.sync_with_folders(&cfg_c, key, false, &reporter).unwrap();
+        c.sync_with_folders(&cfg_c, key, None, &reporter).unwrap();
         let mut forgotten = c.load_intranet_config().unwrap();
         forgotten.synced_revision = 0;
         forgotten.folder_lineage.clear();
         c.save_intranet_config(&forgotten).unwrap();
         c.save_note(receipt.document_id, "Nota depois do esquecimento")
             .unwrap();
-        c.sync_with_folders(&forgotten, key, false, &reporter)
+        c.sync_with_folders(&forgotten, key, None, &reporter)
             .unwrap();
         assert!(c.load_intranet_config().unwrap().synced_revision > 0);
         assert!(c
@@ -20567,12 +20609,12 @@ mod tests {
         a.save_intranet_config(&folder_config("Casa", files.clone()))
             .unwrap();
         let receipt = a.import_capture(&sample_capture()).unwrap();
-        a.sync_with_folders(&a.load_intranet_config().unwrap(), key, false, &reporter)
+        a.sync_with_folders(&a.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
         b.save_intranet_config(&folder_config("Trabalho", files.clone()))
             .unwrap();
-        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
 
         // Both create a task and an atendimento before exchanging: each
@@ -20622,10 +20664,10 @@ mod tests {
         a.save_saiop_attendance(&att, None).unwrap();
 
         // B exchanges first; then A.
-        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         let report = a
-            .sync_with_folders(&a.load_intranet_config().unwrap(), key, false, &reporter)
+            .sync_with_folders(&a.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         assert_eq!(
             report.conflicts,
@@ -20633,7 +20675,7 @@ mod tests {
             "{:?}",
             a.list_sync_conflicts().unwrap()
         );
-        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
 
         for store in [&a, &b] {
@@ -20693,7 +20735,7 @@ mod tests {
         let mut pen_task = find(&a, pen_id);
         pen_task.notes = "Editada sem conexão".into();
         a.save_task(&pen_task).unwrap();
-        a.sync_with_folders(&a_pen, key, false, &reporter).unwrap();
+        a.sync_with_folders(&a_pen, key, None, &reporter).unwrap();
         let mut b_drive = b.load_intranet_config().unwrap();
         b_drive.folder_files = vec![drive.display().to_string()];
         b.save_intranet_config(&b_drive).unwrap();
@@ -20706,8 +20748,7 @@ mod tests {
         let mut second = Task::new(receipt.document_id);
         second.title = "Outra pelo Drive".into();
         b.save_task(&second).unwrap();
-        b.sync_with_folders(&b_drive, key, false, &reporter)
-            .unwrap();
+        b.sync_with_folders(&b_drive, key, None, &reporter).unwrap();
         assert!(
             crate::sharedfolder::read_header(&drive)
                 .unwrap()
@@ -20727,7 +20768,7 @@ mod tests {
         let mut pen_task = find(&a, pen_id);
         pen_task.outcome = "Concluída depois".into();
         a.save_task(&pen_task).unwrap();
-        let report = a.sync_with_folders(&a_both, key, false, &reporter).unwrap();
+        let report = a.sync_with_folders(&a_both, key, None, &reporter).unwrap();
         assert_eq!(
             report.merged_foreign, 2,
             "creation and edit from the pen drive"
@@ -20738,7 +20779,7 @@ mod tests {
             "{:?}",
             a.list_sync_conflicts().unwrap()
         );
-        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         for store in [&a, &b] {
             let tasks = store.list_tasks().unwrap();
@@ -21096,14 +21137,14 @@ mod tests {
                 }),
             )
             .unwrap();
-        a.sync_with_folders(&a.load_intranet_config().unwrap(), key, false, &reporter)
+        a.sync_with_folders(&a.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
 
         // B receives everything, with the same identities and versions.
         let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
         b.save_intranet_config(&folder_config("Trabalho", files.clone()))
             .unwrap();
-        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         let on_b = b.template_by_uid(&template.uid).unwrap().unwrap();
         assert_eq!(on_b.status, Status::Published);
@@ -21150,10 +21191,10 @@ mod tests {
         b.save_template(&revised, None).unwrap();
         b.set_template_status(&template.uid, Status::Published, None)
             .unwrap();
-        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         let report = a
-            .sync_with_folders(&a.load_intranet_config().unwrap(), key, false, &reporter)
+            .sync_with_folders(&a.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         assert_eq!(
             report.conflicts,
@@ -21185,9 +21226,9 @@ mod tests {
             .unwrap();
         a.set_template_status(&personal.uid, Status::Published, None)
             .unwrap();
-        a.sync_with_folders(&a.load_intranet_config().unwrap(), key, false, &reporter)
+        a.sync_with_folders(&a.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
-        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, false, &reporter)
+        b.sync_with_folders(&b.load_intranet_config().unwrap(), key, None, &reporter)
             .unwrap();
         let personal_on_b = b.template_by_uid(&personal.uid).unwrap().unwrap();
         assert!(personal_on_b.offered_for("resposta", "Casa"));
@@ -21587,7 +21628,7 @@ mod standalone_task_sync_tests {
     fn sync(store: &mut Store) {
         let cfg = store.load_intranet_config().unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap();
     }
 
@@ -22908,7 +22949,7 @@ mod resources_sync_tests {
     fn sync(store: &mut Store) -> FolderSyncReport {
         let cfg = store.load_intranet_config().unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap()
     }
 
@@ -24716,7 +24757,11 @@ mod host_history_tests {
 
         // Confirmed: the copy becomes the main computer's, and what waited
         // for sending is kept as a conflict to redo, never applied.
-        assert!(rig.client.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut rig.client);
+        assert!(rig
+            .client
+            .sync_from_host_confirmed(false, Some(&asked))
+            .unwrap());
         assert_eq!(titles(&rig.client), ["Substituta"]);
         assert!(rig.client.list_offline_outbox().unwrap().is_empty());
         let conflicts = rig.client.list_sync_conflicts().unwrap();
@@ -24763,7 +24808,11 @@ mod host_history_tests {
 
         // The attachment does not come: nothing changed, the queue is whole.
         line.refuse_attachment_fetches(true);
-        assert!(rig.client.sync_from_host_confirmed(false, true).is_err());
+        let asked = crate::replace::asked_team(&mut rig.client);
+        assert!(rig
+            .client
+            .sync_from_host_confirmed(false, Some(&asked))
+            .is_err());
         assert_eq!(
             rig.client.list_offline_outbox().unwrap().len(),
             1,
@@ -24774,7 +24823,11 @@ mod host_history_tests {
 
         // It comes: the replacement, the conflict and the backup together.
         line.refuse_attachment_fetches(false);
-        assert!(rig.client.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut rig.client);
+        assert!(rig
+            .client
+            .sync_from_host_confirmed(false, Some(&asked))
+            .unwrap());
         assert!(rig.client.list_offline_outbox().unwrap().is_empty());
         let conflicts = rig.client.list_sync_conflicts().unwrap();
         assert_eq!(conflicts.len(), 1);
@@ -24818,7 +24871,11 @@ mod host_history_tests {
         // The files do not come, again and again: the library is never
         // copied for nothing.
         for _ in 0..3 {
-            assert!(rig.client.sync_from_host_confirmed(false, true).is_err());
+            let asked = crate::replace::asked_team(&mut rig.client);
+            assert!(rig
+                .client
+                .sync_from_host_confirmed(false, Some(&asked))
+                .is_err());
         }
         assert!(
             backup_files(rig._dir.path()).is_empty(),
@@ -24834,7 +24891,11 @@ mod host_history_tests {
         assert_eq!(backup_files(rig._dir.path()).len(), 1);
         assert!(super::backup_checks_out(&first));
         // And the replacement itself reuses it.
-        assert!(rig.client.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut rig.client);
+        assert!(rig
+            .client
+            .sync_from_host_confirmed(false, Some(&asked))
+            .unwrap());
         assert_eq!(
             backup_files(rig._dir.path()).len(),
             1,
@@ -24879,7 +24940,11 @@ mod host_history_tests {
         assert!(error.starts_with("[confirmar-substituicao]"), "{error}");
         assert_eq!(titles(&rig.client), ["Extra", "Original"]);
 
-        assert!(rig.client.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut rig.client);
+        assert!(rig
+            .client
+            .sync_from_host_confirmed(false, Some(&asked))
+            .unwrap());
         assert_eq!(titles(&rig.client), ["Substituta"]);
         assert!(rig.client.list_sync_conflicts().unwrap().is_empty());
     }
@@ -24930,7 +24995,11 @@ mod host_history_tests {
             .notes
             .contains("Edição offline"));
 
-        assert!(rig.client.sync_from_host_confirmed(false, true).unwrap());
+        let asked = crate::replace::asked_team(&mut rig.client);
+        assert!(rig
+            .client
+            .sync_from_host_confirmed(false, Some(&asked))
+            .unwrap());
         assert_eq!(titles(&rig.client), ["Substituta"]);
         assert_eq!(rig.client.list_sync_conflicts().unwrap().len(), queued);
         assert!(!task_of(&host, "Substituta")
@@ -25767,7 +25836,7 @@ mod tied_mirror_tests {
         cfg.folder_files = files.iter().map(|p| p.display().to_string()).collect();
         store.save_intranet_config(&cfg).unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap()
     }
 
@@ -26152,7 +26221,7 @@ mod size_limit_tests {
             .document_id;
         let sync = |store: &mut Store| {
             let cfg = store.load_intranet_config().unwrap();
-            store.sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            store.sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         };
         sync(&mut store).unwrap();
         let before = std::fs::read(&drive).unwrap();
@@ -26235,7 +26304,7 @@ mod p4p2_window_tests {
             .unwrap();
         let cfg = store.load_intranet_config().unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap();
         (dir, store)
     }
@@ -26245,7 +26314,7 @@ mod p4p2_window_tests {
             force_full: true,
             manual: true,
             folder_key: None,
-            allow_replace: false,
+            allow_replace: None,
             accept_bad_copy: false,
             rotation,
         }

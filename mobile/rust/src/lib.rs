@@ -14,6 +14,7 @@ use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
 use ponteproj::intranet::{IntranetConfig, IntranetMode};
+use ponteproj::replace::ReplaceToken;
 use ponteproj::storage::Store;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -288,6 +289,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
     previous_passphrase: JString<'local>,
     typed_previous_passphrase: JString<'local>,
     without_previous: jni::sys::jboolean,
+    replace_token: JString<'local>,
 ) -> jstring {
     answer(&mut env, |env| {
         let path = text(env, &transport_path)?;
@@ -295,9 +297,12 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
         let key = text(env, &passphrase)?;
         let previous = text(env, &previous_passphrase)?;
         let typed = text(env, &typed_previous_passphrase)?;
+        // The "sim" to the question of joining (E1): the token it showed.
+        let replace = ReplaceToken::from_text(&text(env, &replace_token)?);
         anyhow::ensure!(!key.is_empty(), "Digite a frase-senha da sincronização.");
         with_writing_store(|store| {
-            sync_paths_with(store, &path, &pending, &key, &previous, &typed, without_previous != 0)
+            let without = without_previous != 0;
+            sync_paths_replacing(store, &path, &pending, &key, (&previous, &typed, without), replace.as_ref())
         })
     })
 }
@@ -314,6 +319,18 @@ fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result
     sync_paths_with(store, path, pending, key, "", "", false)
 }
 
+/// [`sync_paths`] with the "sim" to the question of joining (E1).
+#[cfg(test)]
+fn sync_paths_confirmed(
+    store: &mut Store,
+    path: &str,
+    pending: &str,
+    key: &str,
+    token: &ReplaceToken,
+) -> Result<Value> {
+    sync_paths_replacing(store, path, pending, key, ("", "", false), Some(token))
+}
+
 /// [`sync_paths`] with `previous`, the password of the folder this phone
 /// last synchronized with when the person typed another since (P4q): only
 /// this phone's own files (its pending copies, its guard) are read with it,
@@ -321,6 +338,7 @@ fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result
 /// call; it is never saved. `typed_previous`, one the person typed when
 /// asked, is tried beside it, never in its place; `without_previous` is
 /// "Continuar sem ela", for this exchange only.
+#[cfg(test)]
 fn sync_paths_with(
     store: &mut Store,
     path: &str,
@@ -329,6 +347,19 @@ fn sync_paths_with(
     previous: &str,
     typed_previous: &str,
     without_previous: bool,
+) -> Result<Value> {
+    sync_paths_replacing(store, path, pending, key, (previous, typed_previous, without_previous), None)
+}
+
+/// [`sync_paths_with`] (its passwords in `previous`) and `replace`, the
+/// person's "sim" to the question of joining: the token it showed (E1).
+fn sync_paths_replacing(
+    store: &mut Store,
+    path: &str,
+    pending: &str,
+    key: &str,
+    (previous, typed_previous, without_previous): (&str, &str, bool),
+    replace: Option<&ReplaceToken>,
 ) -> Result<Value> {
     // Open only to be looked at: the transport file and the pending copies
     // are not read, nothing is written, nothing is sent.
@@ -367,16 +398,15 @@ fn sync_paths_with(
     store.phone_continue_without_previous(without_previous);
     store.phone_typed_previous(typed_previous);
     let report = (|| -> Result<ponteproj::intranet::FolderSyncReport> {
-        Ok(match store.sync_with_folders(&cfg, key, false, &reporter) {
+        Ok(match store.sync_with_folders(&cfg, key, replace, &reporter) {
             Ok(report) => report,
-            // Joining a library: the phone never creates documents on
-            // its own, so with nothing waiting to be sent it simply
-            // adopts the copy in the folder.
-            Err(error)
-                if error.to_string().starts_with("[confirmar-substituicao]")
-                    && store.list_offline_outbox()?.is_empty() =>
-            {
-                store.sync_with_folders(&cfg, key, true, &reporter)?
+            // Joining a library with nothing waiting to be sent: the phone
+            // simply adopts the copy in the folder, the one just read.
+            Err(error) if store.list_offline_outbox()?.is_empty() => {
+                match ponteproj::replace::question(&error.to_string()) {
+                    Some((_, token)) => store.sync_with_folders(&cfg, key, Some(&token), &reporter)?,
+                    None => return Err(error),
+                }
             }
             Err(error) => return Err(error),
         })
@@ -3399,7 +3429,7 @@ mod tests {
         cfg.folder_files = vec![drive.display().to_string()];
         computer.save_intranet_config(&cfg).unwrap();
         let reporter = ponteproj::ai::Reporter::silent();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         (computer, drive, id)
     }
 
@@ -3426,7 +3456,7 @@ mod tests {
             .set_library_setting("holidays", "uf SP\ndia 2031-03-17 Recesso\n")
             .unwrap();
         let cfg = computer.load_intranet_config().unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
 
         // The phone joins: the answer carries the holidays, and they are in force.
         let work = dir.0.join("work.ponte");
@@ -3444,7 +3474,7 @@ mod tests {
         assert_eq!(second["holidays"], "uf MG\n");
         assert_eq!(ponteproj::holidays::holiday(date), None);
         std::fs::copy(&work, &drive).unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         assert_eq!(computer.library_setting("holidays").unwrap().as_deref(), Some("uf MG\n"));
     }
 
@@ -3472,7 +3502,7 @@ mod tests {
         computer.create_manual_document(&fields("Do computador")).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         computer
-            .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
             .unwrap();
         let mine = phone.create_manual_document(&fields("Do celular")).unwrap();
         let before = phone.load_document(mine.document_id).unwrap().summary;
@@ -3556,7 +3586,7 @@ mod tests {
         std::fs::copy(&work, &drive).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         computer
-            .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
             .unwrap();
         assert_eq!(computer.load_document(id).unwrap().note, "Nota do celular");
     }
@@ -4057,7 +4087,7 @@ mod tests {
         computer.save_task(&task).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         let reporter = ponteproj::ai::Reporter::silent();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
 
         let work = dir.0.join("work.ponte");
         std::fs::copy(&drive, &work).unwrap();
@@ -4083,7 +4113,7 @@ mod tests {
         let version = phone.item_version("task", id).unwrap().version;
         sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         std::fs::copy(&work, &drive).unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         let on_computer = computer
             .list_tasks()
             .unwrap()
@@ -4105,7 +4135,7 @@ mod tests {
         computer.save_task(&task).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         let reporter = ponteproj::ai::Reporter::silent();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
 
         let work = dir.0.join("work.ponte");
         std::fs::copy(&drive, &work).unwrap();
@@ -4118,7 +4148,7 @@ mod tests {
         let sent = sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         assert_eq!(sent["written"], json!(true));
         std::fs::copy(&work, &drive).unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         assert!(
             computer.list_tasks().unwrap().iter().all(|t| t.title != "Sair do celular"),
             "the computer sees it in the Lixeira"
@@ -4133,7 +4163,7 @@ mod tests {
         restore_task(&mut phone, id).unwrap();
         sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         std::fs::copy(&work, &drive).unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         assert!(computer.list_tasks().unwrap().iter().any(|t| t.title == "Sair do celular"));
     }
 
@@ -5466,7 +5496,7 @@ mod tests {
             )
             .unwrap();
         let cfg = computer.load_intranet_config().unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent()).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent()).unwrap();
 
         let work = dir.0.join("work.ponte");
         std::fs::copy(&drive, &work).unwrap();
@@ -6376,7 +6406,7 @@ mod tests {
             let mut task = ponteproj::tasks::Task::blank(None);
             task.title = title.into();
             computer.save_task(&task).unwrap();
-            computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+            computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         }
         std::fs::copy(&drive, &work).unwrap();
         let before = std::fs::read(&pending).unwrap();
@@ -6472,7 +6502,7 @@ mod tests {
         task.title = "Do computador".into();
         computer.save_task(&task).unwrap();
         computer
-            .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
             .unwrap();
         std::fs::copy(&drive, &work).unwrap();
 
@@ -6510,7 +6540,7 @@ mod tests {
         let mut task = ponteproj::tasks::Task::blank(None);
         task.title = "Do computador".into();
         computer.save_task(&task).unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         let shared = ponteproj::sharedfolder::read(&drive, KEY).unwrap().unwrap();
         assert!(!shared.payload.applied.is_empty());
         let (number, title) = {
@@ -6650,7 +6680,7 @@ mod tests {
             let mut task = ponteproj::tasks::Task::blank(None);
             task.title = title.into();
             computer.save_task(&task).unwrap();
-            computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+            computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         }
         std::fs::copy(&drive, &work).unwrap();
         // The archive is named after what the pending copy holds now.
@@ -6706,7 +6736,7 @@ mod tests {
             let mut task = ponteproj::tasks::Task::blank(None);
             task.title = title.into();
             computer.save_task(&task).unwrap();
-            computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+            computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         }
         std::fs::copy(&drive, &work).unwrap();
         let before = std::fs::read(&pending).unwrap();
@@ -6748,7 +6778,7 @@ mod tests {
         computer.save_task(&task).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         let reporter = ponteproj::ai::Reporter::silent();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
 
         let work = dir.0.join("trabalho").join("ponte-sync-g3.ponte");
         std::fs::create_dir_all(work.parent().unwrap()).unwrap();
@@ -6774,14 +6804,14 @@ mod tests {
         let sent = sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         assert_eq!(sent["written"], json!(true));
         std::fs::copy(&work, &drive).unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         assert_eq!(computer.list_projects().unwrap().len(), 2);
         let pintar = computer.list_tasks().unwrap().into_iter().find(|t| t.title == "Pintar").unwrap();
         assert_eq!(pintar.project_uid, uid);
         // The computer deletes the first project (to the Lixeira, F6b): the
         // phone no longer lists it, and its task stays on the phone.
         computer.delete_project(&project.uid).unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         std::fs::copy(&drive, &work).unwrap();
         sync_paths(&mut phone, &work_s, "", KEY).unwrap();
         assert_eq!(list_projects(&phone, today).unwrap()["projects"].as_array().unwrap().len(), 1);
@@ -6836,7 +6866,7 @@ mod tests {
         std::fs::copy(&work, &drive).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         computer
-            .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
             .unwrap();
         assert_eq!(
             computer.load_document(id).unwrap().note,
@@ -7086,7 +7116,7 @@ mod tests {
         promote_on();
         let cfg = computer.load_intranet_config().unwrap();
         let report = computer
-            .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
             .unwrap();
         assert!(report.promoted, "{:?}", report.promotion_wait);
         let nine = ponteproj::sharedfolder::g3_path(&drive);
@@ -7106,7 +7136,7 @@ mod tests {
         let dir = Dir::new();
         let (mut a, drive, id) = first_transport(&dir.0);
         promote_on();
-        let exchange = |store: &mut Store, replace: bool| {
+        let exchange = |store: &mut Store, replace: Option<&ReplaceToken>| {
             let cfg = store.load_intranet_config().unwrap();
             store
                 .sync_with_folders(&cfg, KEY, replace, &ponteproj::ai::Reporter::silent())
@@ -7117,12 +7147,12 @@ mod tests {
             cfg.folder_files = vec![path.display().to_string()];
             store.save_intranet_config(&cfg).unwrap();
         };
-        assert!(exchange(&mut a, false).promoted);
+        assert!(exchange(&mut a, None).promoted);
         let nine = ponteproj::sharedfolder::g3_path(&drive);
         use_file(&mut a, &nine);
         let target = |id| ponteproj::trash::Target { kind: ponteproj::trash::Kind::Document, id };
         a.trash_item(target(id)).unwrap();
-        exchange(&mut a, false);
+        exchange(&mut a, None);
         // The phone joins, with the document in the Lixeira.
         let work = dir.0.join("work.ponte");
         std::fs::copy(&nine, &work).unwrap();
@@ -7136,13 +7166,13 @@ mod tests {
         std::fs::copy(&nine, &pen).unwrap();
         let mut b = open(&dir.0, "b.sqlite3", "Computador B");
         use_file(&mut b, &pen);
-        exchange(&mut b, true);
+        exchange(&mut b, None);
         let on_b = b.trash_entries().unwrap()[0].target.id;
         b.purge_trash_item(target(on_b)).unwrap();
-        exchange(&mut b, false);
+        exchange(&mut b, None);
         // A purges it too, through the Drive.
         a.purge_trash_item(target(id)).unwrap();
-        exchange(&mut a, false);
+        exchange(&mut a, None);
         std::fs::copy(&nine, &work).unwrap();
         // The phone reads both.
         let answer = sync_paths(&mut phone, &work_s, &pen.display().to_string(), KEY).unwrap();
@@ -7202,7 +7232,7 @@ mod tests {
         std::fs::copy(&work, &nine).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         computer
-            .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
             .unwrap();
         assert!(computer
             .list_tasks()
@@ -7623,7 +7653,7 @@ dia 2026-12-26 Recesso do celular
             let mut task = ponteproj::tasks::Task::blank(None);
             task.title = title.into();
             computer.save_task(&task).unwrap();
-            computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+            computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         }
         std::fs::copy(&nine, &work).unwrap();
         let before = std::fs::read(&pending).unwrap();
@@ -7656,7 +7686,7 @@ dia 2026-12-26 Recesso do celular
         cfg.folder_files = files.iter().map(|p| p.display().to_string()).collect();
         store.save_intranet_config(&cfg).unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
             .unwrap()
     }
 
@@ -8494,7 +8524,7 @@ dia 2026-12-26 Recesso do celular
         std::fs::copy(&work, &pending).unwrap();
         let reporter = ponteproj::ai::Reporter::silent();
         let cfg = computer.load_intranet_config().unwrap();
-        computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
+        computer.sync_with_folders(&cfg, KEY, None, &reporter).unwrap();
         let cfg = computer.load_intranet_config().unwrap();
         match computer.rotate_folder_password(&cfg, KEY, NEW, &reporter) {
             Ok(ponteproj::rotation::RotationOutcome::Concluida { destino, .. }) => assert_eq!(destino, 4),
@@ -9112,5 +9142,54 @@ dia 2026-12-26 Recesso do celular
             after["arrivals"].as_array().unwrap().iter().any(|r| r["event"] == json!("trashed")),
             "{after}"
         );
+    }
+
+    /// E1 (§7.3): a phone that never synchronized, with 2 records and 3
+    /// photos waiting, is asked on the screen (with the token) and, on the
+    /// "sim", joins keeping them: the 5 are in the folder's library and a
+    /// copy of the phone's library was kept first.
+    #[test]
+    fn e1_phone_with_queue_joins_keeping_creations() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        let (_computer, drive, _) = first_transport(&dir.0);
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        let work = dir.0.join("work.ponte");
+        std::fs::copy(&drive, &work).unwrap();
+        let mut phone = open(&dir.0, "celular.sqlite3", "Celular de teste");
+        let work_s = work.display().to_string();
+        let photo = |name: &str, byte: u8| work_file(&dir.0, name, &[0xFF, 0xD8, 0xFF, 0xE0, byte, 2, 3]);
+        let mut input = json!({"kind": "papel", "title": "Recibo de entrega", "origin": "", "date": "", "text": ""});
+        let first = create_photo_record(&mut phone, &mut input, &photo("f1.bin", 1)).unwrap();
+        let first = first["document_id"].as_i64().unwrap();
+        attach_file(&mut phone, first, &photo("f2.bin", 2), "verso.jpg", "Verso").unwrap();
+        let mut input = json!({"kind": "papel", "title": "Placa da obra", "origin": "", "date": "", "text": ""});
+        create_photo_record(&mut phone, &mut input, &photo("f3.bin", 3)).unwrap();
+        assert!(!phone.list_offline_outbox().unwrap().is_empty());
+
+        // Asked, with the token, and nothing changed.
+        let error = sync_paths(&mut phone, &work_s, "", KEY).unwrap_err();
+        let answer = error_answer(&error);
+        assert_eq!(answer["code"], json!("confirm_replace"), "{answer}");
+        let token = ReplaceToken::from_text(answer["token"].as_str().unwrap_or_default())
+            .expect("a ficha da pergunta");
+        let text = answer["error"].as_str().unwrap();
+        assert!(text.starts_with("[confirmar-substituicao]"), "{text}");
+        assert!(!text.contains("[ficha:"), "{text}");
+        assert_eq!(phone.list_documents("").unwrap().len(), 2);
+
+        // The "sim": the 5 go to the folder, a copy of the phone's library is kept.
+        let joined = sync_paths_confirmed(&mut phone, &work_s, "", KEY, &token).unwrap();
+        assert_eq!(joined["written"], json!(true), "{joined}");
+        let copy = ponteproj::sharedfolder::read(&work, KEY).unwrap().unwrap();
+        let titles: Vec<&str> = copy.payload.snapshot.captures.iter().map(|c| c.capture.title.as_str()).collect();
+        assert_eq!(copy.payload.snapshot.documents.len(), 3, "{titles:?}");
+        assert!(titles.contains(&"Recibo de entrega") && titles.contains(&"Placa da obra"), "{titles:?}");
+        assert_eq!(copy.payload.snapshot.attachments.len(), 3, "{:?}", copy.payload.snapshot.attachments);
+        assert_eq!(phone.list_documents("").unwrap().len(), 3);
+        assert!(phone.list_offline_outbox().unwrap().is_empty());
+        assert_eq!(joined["conflicts"], json!(0), "{joined}");
+        let kept = std::fs::read_dir(dir.0.join("copias-antes-da-substituicao")).unwrap().count();
+        assert_eq!(kept, 1);
     }
 }

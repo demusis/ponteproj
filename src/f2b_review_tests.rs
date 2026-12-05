@@ -28,7 +28,7 @@ fn folder_config(member: &str, files: Vec<String>) -> IntranetConfig {
 
 fn try_sync(store: &mut Store) -> anyhow::Result<crate::intranet::FolderSyncReport> {
     let cfg = store.load_intranet_config().unwrap();
-    store.sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+    store.sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
 }
 
 fn sync(store: &mut Store) -> crate::intranet::FolderSyncReport {

@@ -43,7 +43,7 @@ fn silent() -> crate::ai::Reporter {
 
 fn try_sync(store: &mut Store) -> anyhow::Result<FolderSyncReport> {
     let cfg = store.load_intranet_config().unwrap();
-    store.sync_with_folders(&cfg, KEY, false, &silent())
+    store.sync_with_folders(&cfg, KEY, None, &silent())
 }
 
 fn sync(store: &mut Store) -> FolderSyncReport {

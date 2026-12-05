@@ -490,7 +490,7 @@ fn folder_config(member: &str, files: &[String]) -> IntranetConfig {
 fn sync(store: &mut Store) {
     let cfg = store.load_intranet_config().unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap();
 }
 
@@ -960,11 +960,12 @@ fn a_schema_20_mirror_with_the_higher_revision_does_not_erase_the_projects_of_a_
     // confirmed, keeps a verified copy of itself before anything changes).
     let cfg = a.load_intranet_config().unwrap();
     let asked = a
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap_err()
         .to_string();
     assert!(asked.starts_with("[confirmar-substituicao]"), "{asked}");
-    a.sync_with_folders(&cfg, KEY, true, &crate::ai::Reporter::silent())
+    let asked = crate::replace::asked_folder(&mut a, &cfg, KEY);
+    a.sync_with_folders(&cfg, KEY, Some(&asked), &crate::ai::Reporter::silent())
         .unwrap();
     assert!(dir.path().join("copias-antes-da-substituicao").is_dir());
     assert_eq!(names(&a), ["Reforma"]);
@@ -1907,11 +1908,12 @@ fn a_restored_library_joining_an_old_folder_publishes_nothing_of_its_own() {
         .unwrap();
     let cfg = a.load_intranet_config().unwrap();
     let asked = a
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap_err()
         .to_string();
     assert!(asked.contains("1 projeto"), "{asked}");
-    a.sync_with_folders(&cfg, KEY, true, &crate::ai::Reporter::silent())
+    let asked = crate::replace::asked_folder(&mut a, &cfg, KEY);
+    a.sync_with_folders(&cfg, KEY, Some(&asked), &crate::ai::Reporter::silent())
         .unwrap();
     // What the question said: replaced, nothing of it in the folder.
     assert!(names(&a).is_empty(), "{:?}", names(&a));

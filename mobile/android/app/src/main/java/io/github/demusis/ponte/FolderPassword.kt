@@ -51,6 +51,20 @@ internal object FolderPassword {
         else "O arquivo escolhido é $picked, não $expected. Escolha $expected, na mesma pasta do Drive."
 }
 
+/** The core asks to join the folder replacing this phone's library (E1): its words and the token it showed. */
+internal data class JoinRequest(val message: String, val token: String)
+
+/** The question of joining the folder, on the phone (E1). */
+internal object FolderJoin {
+    /** The `code` of the core's answer for the question. */
+    const val CODE = "confirm_replace"
+    const val TITLE = "Entrar na pasta"
+    const val CONFIRM = "Entrar e substituir"
+
+    /** The request in the core's answer, or null when it is something else. */
+    fun request(code: String, token: String, message: String): JoinRequest? = null
+}
+
 /** The core asked for the password the folder had before (a pending copy of this phone needs it). */
 internal data class PreviousRequest(val retry: Boolean) {
     val message: String get() = if (retry) {
@@ -72,6 +86,9 @@ internal class FolderPasswordState {
     @Volatile var withoutPrevious = false
     @Volatile var pickRequest: PickRequest? = null
     @Volatile var previousAsked: PreviousRequest? = null
+    @Volatile var joinAsked: JoinRequest? = null
+    /** The "sim" to [joinAsked]: the token, sent once by the next sync. */
+    @Volatile var joinToken = ""
 
     /** "Esquecer a senha", "Recomeçar": nothing of the passwords stays. */
     fun forget() {
@@ -97,6 +114,9 @@ internal class FolderPasswordState {
         withoutPrevious = false
         return taken
     }
+
+    /** The token of the "sim", taken by the sync that sends it. */
+    fun takeJoinToken(): String = joinToken
 
     /** The last password, sent beside [typedPrevious] (one typed never displaces it). */
     fun previousFor(pass: String): String = FolderPassword.previous(lastSynced, pass)

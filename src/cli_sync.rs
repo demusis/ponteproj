@@ -123,7 +123,7 @@ fn question(error: &str) -> Option<&str> {
         crate::intranet::CONFIRM_BAD_COPY,
     ]
     .iter()
-    .find_map(|mark| error.strip_prefix(mark))
+    .find_map(|mark| crate::replace::shown(error).strip_prefix(mark))
     .map(str::trim)
     // The passwords a change of the folder's password asks for (P4s).
     .or_else(|| {
@@ -324,7 +324,7 @@ fn exchange(db: &Path) -> Result<Value> {
     let config = store.load_intranet_config()?;
     let key = config.folder_key.clone();
     let reporter = crate::ai::Reporter::silent();
-    let report = store.sync_with_folders(&config, &key, false, &reporter);
+    let report = store.sync_with_folders(&config, &key, None, &reporter);
     let replacement_notes = store.take_replacement_notes();
     let report = match report {
         Ok(report) => report,

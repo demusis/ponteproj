@@ -16,7 +16,7 @@ fn exchange(worker: &SyncWorker) -> Result<String, String> {
             force_full: false,
             manual: true,
             folder_key: Some(KEY.into()),
-            allow_replace: false,
+            allow_replace: None,
             accept_bad_copy: false,
             rotation: None,
         })

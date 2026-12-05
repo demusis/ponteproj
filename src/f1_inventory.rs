@@ -123,7 +123,7 @@ fn quiet(report: crate::intranet::FolderSyncReport) -> crate::intranet::FolderSy
 fn sync_raw(store: &mut Store) -> crate::intranet::FolderSyncReport {
     let cfg = store.load_intranet_config().unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap()
 }
 
@@ -136,7 +136,7 @@ fn sync_in_raw(store: &mut Store, files: Vec<String>) -> crate::intranet::Folder
     cfg.folder_files = files;
     store.save_intranet_config(&cfg).unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap()
 }
 
@@ -3056,7 +3056,7 @@ fn f0r_a_guard_that_cannot_be_kept_aside_stops_the_exchange() {
     std::fs::create_dir(&blocker).unwrap();
     let cfg = forked.load_intranet_config().unwrap();
     let error = forked
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -3372,7 +3372,7 @@ fn f0r2_a_guard_archive_failure_says_the_system_cause_and_what_to_do() {
     std::fs::create_dir(&part).unwrap();
     let cfg = forked.load_intranet_config().unwrap();
     let error = forked
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();

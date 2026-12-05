@@ -84,6 +84,8 @@ pub mod recycle;
 /// The notice of a manual record whose number changed on sync, the old
 /// number kept findable and the provisional marker.
 pub mod renumber;
+/// A confirmação de substituir o acervo, ligada à cópia mostrada (E1).
+pub mod replace;
 pub mod risk;
 /// A troca de senha da pasta compartilhada (P4).
 pub mod rotation;
@@ -109,6 +111,10 @@ pub mod work_context;
 pub mod work_templates;
 pub mod workload;
 
+/// E1 of the 0.54: the confirmation bound to the copy shown; a queue that
+/// joins (tests only).
+#[cfg(test)]
+mod e1_tests;
 /// F1 of Frente F: characterization tests of row ids (tests only).
 /// E2 of the 0.54: the lock on the use of the libraries and the check of the
 /// copies by the type of the content (tests only).

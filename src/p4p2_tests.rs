@@ -44,7 +44,7 @@ fn silent() -> crate::ai::Reporter {
 /// Uma troca pela pasta com a senha `key`, como a janela a pede.
 fn sync_with(store: &mut Store, key: &str) -> anyhow::Result<FolderSyncReport> {
     let cfg = store.load_intranet_config().unwrap();
-    store.sync_with_folders(&cfg, key, false, &silent())
+    store.sync_with_folders(&cfg, key, None, &silent())
 }
 
 /// A pessoa digita `key` em Ajustes ▸ Equipe e sincronização.

@@ -1306,7 +1306,7 @@ mod tests {
     fn sync(store: &mut Store) -> crate::intranet::FolderSyncReport {
         let cfg = store.load_intranet_config().unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap()
     }
 
@@ -1425,7 +1425,7 @@ mod tests {
             cfg.folder_files = files;
             store.save_intranet_config(&cfg).unwrap();
             store
-                .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+                .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
                 .unwrap()
         };
         let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
@@ -1948,7 +1948,7 @@ Message-ID: <mesmo@exemplo.org>
         cfg.folder_files = files;
         store.save_intranet_config(&cfg).unwrap();
         store
-            .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+            .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap()
     }
 
@@ -2134,7 +2134,7 @@ Message-ID: <mesmo@exemplo.org>
         let (_, x_number) = create(&mut t.host, "Registro do principal", "Texto do principal");
         assert_eq!(x_number, y_number);
         t.online();
-        let (changed, summary) = t.client.sync_from_host_with_summary(false, false).unwrap();
+        let (changed, summary) = t.client.sync_from_host_with_summary(false, None).unwrap();
         assert!(changed);
         let now = number_of(&t.client, "Registro do cliente").unwrap();
         assert_eq!(
@@ -2159,7 +2159,7 @@ Message-ID: <mesmo@exemplo.org>
             "{rows:?}"
         );
         // Told once: the next synchronization has nothing to say.
-        let (_, again) = t.client.sync_from_host_with_summary(false, false).unwrap();
+        let (_, again) = t.client.sync_from_host_with_summary(false, None).unwrap();
         assert!(again.is_empty(), "{again}");
     }
 
@@ -3086,7 +3086,7 @@ Message-ID: <mesmo@exemplo.org>
 
     fn try_sync(store: &mut Store) -> anyhow::Result<crate::intranet::FolderSyncReport> {
         let cfg = store.load_intranet_config().unwrap();
-        store.sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        store.sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
     }
 
     fn edit(store: &mut Store, title: &str, text: &str) {
@@ -3805,7 +3805,7 @@ Message-ID: <mesmo@exemplo.org>
         c.seed_library_setting("holidays", "2026-12-24").unwrap();
         promotion(true);
         let cfg = c.load_intranet_config().unwrap();
-        c.sync_with_folders(&cfg, KEY, true, &crate::ai::Reporter::silent())
+        c.sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
             .unwrap();
         assert_eq!(bytes_of(&drive), before);
         assert!(!dir.path().join("c.sqlite3-guarda.ponte").exists());
