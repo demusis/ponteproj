@@ -889,6 +889,16 @@ fn carried_rows(rows: &serde_json::Value) -> Vec<serde_json::Value> {
 /// Stays a library took from a copy of format 8: each with a passage of
 /// legacy (`l-` and 30 hex digits, `storage::legacy_passage`), no aliases
 /// and no version.
+///
+/// Only the form is checked, not the value. The value is not
+/// `legacy_passage(kind, "sem-ident:<row>", deleted_at)`: the item has an
+/// identity when the passage is made. It is not the identity the item has
+/// here either: the passage is made when the copy is applied to the
+/// temporary library of the exchange, with the identity drawn there
+/// (`apply_snapshot_and`, "A copy that carries no identities"), and this
+/// library then adopts that result, passage included, drawing yet another
+/// identity for the row. That identity of the temporary library exists
+/// nowhere afterwards.
 fn assert_taken_from_format_8(rows: &serde_json::Value) {
     for row in rows.as_array().unwrap() {
         let passage = row["passage"].as_str().unwrap();

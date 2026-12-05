@@ -864,12 +864,13 @@ fn f6_keep_mine_on_a_move_card_moves_the_item() {
 }
 
 /// Equipe: o cliente, sem rede, edita um registro manual, move-o para a
-/// Lixeira e o apaga de vez. A edição vira o cartão dela (o registro foi
-/// excluído no cliente); o "mover", que viu a versão dessa edição, não vira
-/// conflito de edição nem a purga "restaurado": ninguém mudou o registro no
-/// principal. O registro sai dos dois e só o cartão da edição fica.
+/// Lixeira e o apaga de vez. Na equipe a edição leva a prova do registro
+/// (`manual_target`), então o principal a aplica, e não a recusa: o
+/// "mover", que viu a versão dessa edição, acha essa versão lá, e a purga
+/// também passa. As três alterações chegam ao principal, nessa ordem, e
+/// nenhum cartão fica.
 #[test]
-fn f6_team_move_after_an_own_refused_edit_is_not_an_edit_conflict() {
+fn f6_team_move_after_an_own_edit_applies_edit_move_and_purge() {
     let mut t = crate::f3a2_tests::Team::new();
     let fields = |text: &str| crate::manual::ManualFields {
         kind: "ligacao".into(),
@@ -922,5 +923,159 @@ fn f6_team_move_after_an_own_refused_edit_is_not_an_edit_conflict() {
                 && !r.contains(crate::trash::PURGE_RESTORED)),
         "{said:?}"
     );
-    assert!(said.len() <= 1, "{said:?}");
+    assert!(said.is_empty(), "{said:?}");
+    let by_client: Vec<String> = t
+        .host
+        .list_team_events(50)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .filter(|e| e.actor == "SERVIDOR-A")
+        .map(|e| e.action)
+        .collect();
+    assert_eq!(
+        by_client,
+        ["import_capture", "trash_item", "purge_trash"],
+        "a edição foi aplicada no principal, depois o mover e a purga"
+    );
+}
+
+fn manual_fields(text: &str) -> crate::manual::ManualFields {
+    crate::manual::ManualFields {
+        kind: "ligacao".into(),
+        title: "Registro de A".into(),
+        origin: "Setor A".into(),
+        document_date: String::new(),
+        text: text.into(),
+    }
+}
+
+/// O registro manual "Registro de A", feito por A e já nos dois.
+fn manual_in_both(w: &mut World) {
+    w.a.create_manual_document(&manual_fields("Texto de A"))
+        .unwrap();
+    w.sa();
+    w.sb();
+}
+
+fn manual_id(store: &Store) -> Option<i64> {
+    store
+        .list_documents("")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.title == "Registro de A")
+        .map(|d| d.id)
+}
+
+fn documents(store: &Store) -> i64 {
+    store
+        .conn
+        .query_row("SELECT count(*) FROM documents", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Formato 9: B edita o registro, manda para a Lixeira e apaga de vez antes
+/// da troca. Ninguém mais mexeu nele: nada vira conflito de edição nem
+/// "restaurado", o registro sai dos dois e, se houver cartão, é só o da
+/// edição recusada.
+#[test]
+fn f6_format_9_move_after_an_own_edit_is_not_a_conflict() {
+    let mut w = world();
+    manual_in_both(&mut w);
+    let before = documents(&w.a);
+    let id = manual_id(&w.b).unwrap();
+    w.b.update_manual_document(id, &manual_fields("Texto escrito por B"))
+        .unwrap();
+    w.b.trash_item(doc(id)).unwrap();
+    w.b.purge_trash_item(doc(id)).unwrap();
+    w.sb();
+    w.sa();
+    for store in [&w.a, &w.b] {
+        assert_eq!(documents(store), before - 1, "{:?}", reasons(store));
+        assert!(manual_id(store).is_none());
+    }
+    for store in [&w.a, &w.b] {
+        let all = cards(store);
+        assert!(
+            all.iter()
+                .all(|c| crate::renumber::refused_manual_edit(c).is_some()),
+            "{:?}",
+            reasons(store)
+        );
+        assert!(all.len() <= 1, "{:?}", reasons(store));
+    }
+}
+
+/// O controle do teste acima: enquanto B (sem troca) edita, manda para a
+/// Lixeira e apaga de vez, A edita o registro e grava. O "mover" de B
+/// continua o cartão de edição e a purga o de restaurado; o registro fica
+/// nos dois.
+#[test]
+fn f6_format_9_move_after_an_own_edit_over_another_edit_is_a_conflict() {
+    let mut w = world();
+    manual_in_both(&mut w);
+    let before = documents(&w.a);
+    let ida = manual_id(&w.a).unwrap();
+    w.a.update_manual_document(ida, &manual_fields("Texto escrito por A"))
+        .unwrap();
+    w.sa();
+    let id = manual_id(&w.b).unwrap();
+    w.b.update_manual_document(id, &manual_fields("Texto escrito por B"))
+        .unwrap();
+    w.b.trash_item(doc(id)).unwrap();
+    w.b.purge_trash_item(doc(id)).unwrap();
+    w.sb();
+    w.sa();
+    for store in [&w.a, &w.b] {
+        assert_eq!(documents(store), before, "{:?}", reasons(store));
+        let id = manual_id(store).unwrap();
+        assert!(!in_trash(store, Kind::Document, id), "segue em uso");
+    }
+    let said = reasons(&w.b);
+    assert!(
+        said.iter()
+            .any(|r| r.contains(crate::intranet::EDIT_CONFLICT)),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|r| r.contains(crate::trash::PURGE_RESTORED)),
+        "{said:?}"
+    );
+}
+
+/// O mesmo controle com a restauração: A manda X para a Lixeira, restaura e
+/// grava enquanto B, sem troca, edita, manda e apaga de vez.
+#[test]
+fn f6_format_9_move_after_an_own_edit_over_a_restore_is_a_conflict() {
+    let mut w = world();
+    manual_in_both(&mut w);
+    let before = documents(&w.a);
+    let ida = manual_id(&w.a).unwrap();
+    w.a.trash_item(doc(ida)).unwrap();
+    w.a.restore_item(doc(ida)).unwrap();
+    w.sa();
+    let id = manual_id(&w.b).unwrap();
+    w.b.update_manual_document(id, &manual_fields("Texto escrito por B"))
+        .unwrap();
+    w.b.trash_item(doc(id)).unwrap();
+    w.b.purge_trash_item(doc(id)).unwrap();
+    w.sb();
+    w.sa();
+    for store in [&w.a, &w.b] {
+        assert_eq!(documents(store), before, "{:?}", reasons(store));
+        let id = manual_id(store).unwrap();
+        assert!(!in_trash(store, Kind::Document, id), "segue em uso");
+    }
+    let said = reasons(&w.b);
+    assert!(
+        said.iter()
+            .any(|r| r.contains(crate::intranet::EDIT_CONFLICT)),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|r| r.contains(crate::trash::PURGE_RESTORED)),
+        "{said:?}"
+    );
 }
