@@ -444,6 +444,19 @@ mod tests {
         error.downcast_ref::<Refusal>().map_or(1, |r| r.exit_code)
     }
 
+    /// P4s, conserto 7: os pedidos de senha da troca de senha da pasta são
+    /// decisões da pessoa, não falhas.
+    #[test]
+    fn p4s_password_questions_need_a_person() {
+        for ask in [
+            crate::rotation::ASK_GUARD,
+            crate::rotation::ASK_OLD,
+            crate::rotation::ASK_NEW,
+        ] {
+            assert!(question(ask).is_some(), "{ask}");
+        }
+    }
+
     #[test]
     fn the_options_are_checked_and_named() {
         assert_eq!(

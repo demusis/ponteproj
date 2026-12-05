@@ -6060,7 +6060,7 @@ impl Store {
         let (more, whole) = registered.transpose()?.unwrap_or_default();
         report.notes.extend(notes);
         report.notes.extend(more);
-        self.drop_previous_when_unneeded(cfg, key, whole)?;
+        self.drop_previous_when_unneeded(cfg, key, &report, whole)?;
         self.rotation.last_key = Some(key.to_owned());
         // The phone's guard copies kept aside that this exchange settled:
         // asked no more (the copies stay where they are).

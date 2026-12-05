@@ -183,6 +183,8 @@ fn p4s_aside_copy_password_kept_with_copy() {
     assert_eq!(row_of(&w.a, &aside), Some(true), "a linha com a senha");
     assert_eq!(rotate(&mut w.a, NEW_A, NEW_5), 5);
     sync_with(&mut w.a, NEW_5).unwrap();
+    hooks::days_ahead(15);
+    sync_with(&mut w.a, NEW_5).unwrap();
     assert!(
         previous_of(&w.a).is_empty(),
         "a senha anterior foi descartada"
@@ -222,14 +224,167 @@ fn p4s_previous_password_dropped_when_no_local_file_needs_it() {
     assert!(matches!(sharedfolder::read(&guard, KEY), Ok(Some(_))));
     sync_with(&mut w.b, NEW_A).unwrap();
     assert!(matches!(sharedfolder::read(&guard, NEW_A), Ok(Some(_))));
+    // D1: nunca na primeira troca; só 14 dias depois da conclusão.
+    assert_eq!(previous_of(&w.b), KEY, "ainda na janela de 14 dias");
+    sync_with(&mut w.a, NEW_A).unwrap();
+    assert_eq!(previous_of(&w.a), KEY);
+    hooks::days_ahead(13);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert_eq!(previous_of(&w.b), KEY, "13 dias: ainda fica");
+    hooks::days_ahead(15);
+    sync_with(&mut w.b, NEW_A).unwrap();
     assert!(
         previous_of(&w.b).is_empty(),
         "nenhum arquivo local depende mais dela"
     );
-    // O computador que trocou a senha também, na troca seguinte.
-    assert_eq!(previous_of(&w.a), KEY);
     sync_with(&mut w.a, NEW_A).unwrap();
     assert!(previous_of(&w.a).is_empty());
+}
+
+/// D1: uma gravação com a senha antiga que chega depois da primeira troca
+/// pós-troca de senha (dentro da janela) é cópia com a senha antiga
+/// (OLD_COPY), e a linha do registro tem a senha.
+#[test]
+fn p4s_old_writer_after_first_sync_is_old_copy_with_password() {
+    let mut w = world();
+    let f = w.folder.clone();
+    let before = std::fs::read(g(&f, 3)).unwrap();
+    add_task(&mut w.b, "Tarefa do escritor atrasado");
+    sync_with(&mut w.b, KEY).unwrap();
+    let late = std::fs::read(g(&f, 3)).unwrap();
+    std::fs::write(g(&f, 3), before).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    sync_with(&mut w.a, NEW_A).unwrap();
+    std::fs::write(g(&f, 3), &late).unwrap();
+    let report = sync_with(&mut w.a, NEW_A).unwrap();
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains(crate::rotation::OLD_COPY)),
+        "{:?}",
+        report.notes
+    );
+    let aside = asides_in(&f, "ponte-sync")
+        .into_iter()
+        .find(|p| std::fs::read(p).ok().as_ref() == Some(&late))
+        .expect("a cópia atrasada ficou à parte");
+    assert_eq!(
+        w.a.aside_copy_password(&aside).unwrap().as_deref(),
+        Some(KEY)
+    );
+}
+
+/// Conserto 9: a guarda que não abre com a senha atual impede o descarte.
+#[test]
+fn p4s_guard_not_opening_with_current_keeps_previous() {
+    let mut w = world();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    let guard = w.b.guard_copy_path().unwrap();
+    let old_guard = std::fs::read(&guard).unwrap();
+    type_key(&mut w.b, NEW_A);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert_eq!(previous_of(&w.b), KEY);
+    hooks::days_ahead(15);
+    let good = std::fs::read(&guard).unwrap();
+    std::fs::write(&guard, &old_guard).unwrap();
+    let cfg = w.b.load_intranet_config().unwrap();
+    let report = FolderSyncReport::default();
+    w.b.drop_previous_when_unneeded(&cfg, NEW_A, &report, true)
+        .unwrap();
+    assert_eq!(previous_of(&w.b), KEY, "a guarda ainda depende dela");
+    std::fs::write(&guard, &good).unwrap();
+    w.b.drop_previous_when_unneeded(&cfg, NEW_A, &report, true)
+        .unwrap();
+    assert!(previous_of(&w.b).is_empty());
+}
+
+/// Conserto 1: uma cópia sem senha não é reaberta a cada troca.
+#[test]
+fn p4s_registry_never_reopens_a_copy_twice() {
+    let mut w = world();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    let guard = w.b.guard_copy_path().unwrap();
+    let alien = guard.with_file_name("b.sqlite3-guarda-divergente-00000000000000aa.ponte");
+    let lineage = w.b.load_intranet_config().unwrap().folder_lineage;
+    // Selada com uma senha que este aparelho nunca teve.
+    sharedfolder::write_for_test(
+        &alien,
+        WRONG,
+        &sharedfolder::WriteRequest {
+            lineage: &lineage,
+            revision: 1,
+            writer: "b",
+            writer_name: "Servidor B",
+            schema_version: 23,
+        },
+        3,
+        4,
+        "",
+        "",
+    );
+    type_key(&mut w.b, NEW_A);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert_eq!(row_of(&w.b, &alien), Some(false));
+    let first = hooks::opens(&alien);
+    assert!(first > 0);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert_eq!(hooks::opens(&alien), first, "reaberta");
+}
+
+/// Conserto 5: a cópia `-divergente-` de outro aparelho não é aberta nem
+/// registrada numa troca comum.
+#[test]
+fn p4s_foreign_aside_copy_not_opened_in_ordinary_sync() {
+    let mut w = world();
+    let foreign = w
+        .folder
+        .join("ponte-sync-g3-divergente-0123456789abcdef.ponte");
+    std::fs::copy(g(&w.folder, 3), &foreign).unwrap();
+    let report = sync_with(&mut w.a, KEY).unwrap();
+    assert_eq!(hooks::opens(&foreign), 0);
+    assert_eq!(row_of(&w.a, &foreign), None);
+    assert!(
+        !report
+            .notes
+            .iter()
+            .any(|n| n.contains("não abre com a senha atual")),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// Conserto 10: uma cópia lida incompleta não fica "sem senha" de vez.
+#[test]
+fn p4s_incomplete_copy_is_tried_again_when_complete() {
+    let mut w = world();
+    let guard = w.b.guard_copy_path().unwrap();
+    let whole = std::fs::read(&guard).unwrap();
+    let aside = guard.with_file_name("b.sqlite3-guarda-divergente-0123456789abcdef.ponte");
+    std::fs::write(&aside, &whole[..whole.len() / 2]).unwrap();
+    sync_with(&mut w.b, KEY).unwrap();
+    assert_ne!(row_of(&w.b, &aside), Some(true));
+    std::fs::write(&aside, &whole).unwrap();
+    sync_with(&mut w.b, KEY).unwrap();
+    assert_eq!(row_of(&w.b, &aside), Some(true));
+}
+
+/// Conserto 8: "Continuar sem ela" vale só para a troca em que foi
+/// escolhida; uma troca que falhou a descarta.
+#[test]
+fn p4s_continue_without_only_for_its_sync() {
+    let mut w = world();
+    remember_off(&mut w.b);
+    sync_with(&mut w.b, KEY).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    let mut w = reopen_b(w);
+    assert!(error_of(sync_with(&mut w.b, NEW_A)).contains(crate::rotation::ASK_GUARD));
+    let cfg = w.b.load_intranet_config().unwrap();
+    w.b.resume_with_old_folder_password(&cfg, NEW_A, None, &silent())
+        .unwrap();
+    assert!(sync_with(&mut w.b, WRONG).is_err());
+    assert!(error_of(sync_with(&mut w.b, NEW_A)).contains(crate::rotation::ASK_GUARD));
 }
 
 /// V5, m7: B não troca a senha; só digita a nova. Uma cópia à parte de
@@ -441,6 +596,13 @@ fn p4s_row_kept_while_mirror_unreachable() {
     // Volta, sem a cópia.
     std::fs::rename(&away, &second).unwrap();
     std::fs::remove_file(&aside).unwrap();
+    sync_with(&mut w.a, KEY).unwrap();
+    assert_eq!(
+        row_of(&w.a, &aside),
+        Some(true),
+        "uma listagem só não basta (conserto 3)"
+    );
+    hooks::days_ahead(1);
     sync_with(&mut w.a, KEY).unwrap();
     assert_eq!(row_of(&w.a, &aside), None, "comprovadamente ausente: sai");
 }

@@ -323,16 +323,9 @@ fn p4_markers_still_followed_after_previous_password_discarded() {
     assert_eq!(finished(rotate(&mut w.a, KEY, NEW_A)), 4);
     type_key(&mut w.b, NEW_A);
     sync_with(&mut w.b, NEW_A).unwrap();
-    // P4s: B já a descartou (nenhum arquivo local dependia dela); A a
-    // descarta aqui.
-    assert!(w
-        .b
-        .load_intranet_config()
-        .unwrap()
-        .folder_key_previous
-        .is_empty());
     for store in [&mut w.a, &mut w.b] {
         let mut cfg = store.load_intranet_config().unwrap();
+        assert_eq!(cfg.folder_key_previous, KEY);
         cfg.folder_key_previous.clear();
         store.save_intranet_config(&cfg).unwrap();
     }
@@ -747,8 +740,7 @@ fn p4p2_resume_in_normal_sync_keeps_new_password() {
     assert!(!has_plan(&w.a));
     let cfg = w.a.load_intranet_config().unwrap();
     assert_eq!(cfg.folder_key, NEW_A);
-    // P4s: descartada na mesma troca, já que nada local depende dela.
-    assert!(cfg.folder_key_previous.is_empty());
+    assert_eq!(cfg.folder_key_previous, KEY);
     sync_with(&mut w.a, NEW_A).unwrap();
 }
 
@@ -786,8 +778,7 @@ fn resume_after(step: &'static str, remember: bool) {
     let cfg = w.a.load_intranet_config().unwrap();
     if remember {
         assert_eq!(cfg.folder_key, NEW_A);
-        // P4s: descartada quando nada local depende dela.
-        assert!(cfg.folder_key_previous.is_empty());
+        assert_eq!(cfg.folder_key_previous, KEY);
     } else {
         assert!(cfg.folder_key.is_empty() && cfg.folder_key_previous.is_empty());
     }

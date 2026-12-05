@@ -460,6 +460,8 @@ impl Store {
                 }
                 let (mut opened, mut failed) = (None, false);
                 for key in keys {
+                    #[cfg(test)]
+                    hooks::opened(&path);
                     match sharedfolder::read_any(&path, key) {
                         Ok(Some(_)) => {
                             opened = Some(key.as_str());
@@ -527,6 +529,7 @@ impl Store {
         &mut self,
         cfg: &IntranetConfig,
         key: &str,
+        _report: &crate::intranet::FolderSyncReport,
         whole: bool,
     ) -> Result<()> {
         if !whole
@@ -1465,6 +1468,20 @@ pub(crate) mod hooks {
 
     pub(super) fn clock_days() -> i64 {
         DAYS.with(|d| d.get())
+    }
+
+    thread_local! {
+        static OPENS: RefCell<std::collections::BTreeMap<std::path::PathBuf, usize>> =
+            RefCell::new(Default::default());
+    }
+
+    /// Quantas vezes o registro (P4s) tentou abrir a cópia em `path`.
+    pub(crate) fn opens(path: &std::path::Path) -> usize {
+        OPENS.with(|o| o.borrow().get(path).copied().unwrap_or(0))
+    }
+
+    pub(crate) fn opened(path: &std::path::Path) {
+        OPENS.with(|o| *o.borrow_mut().entry(path.to_path_buf()).or_default() += 1);
     }
 
     pub(crate) fn hit(label: &str) -> anyhow::Result<()> {
