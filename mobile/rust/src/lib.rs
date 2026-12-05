@@ -629,6 +629,11 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_renumberNotices<'l
     answer(&mut env, |_| with_store(|store| renumber_notices_json(store)))
 }
 
+/// P6b (esqueleto dos testes): ainda não lê a lista.
+fn recent_arrivals_json(_store: &Store, _limit: usize) -> Result<Value> {
+    Ok(json!({}))
+}
+
 /// Marks one notice as read (`id` from the list; an unknown or already read
 /// one is not an error). Answers what is still pending:
 /// `{"remaining":n}`.
@@ -8754,5 +8759,86 @@ dia 2026-12-26 Recesso do celular
             "{error}"
         );
         assert_eq!(phone_state(&phone), before);
+    }
+
+    // ------------------------------------------------------------ P6b --
+
+    /// P6b: o celular grava as chegadas pela sincronização, como o
+    /// computador, e as lista com o que "Abrir" precisa.
+    #[test]
+    fn p6b_phone_lists_what_arrived_from_the_computer() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let mut t = Team::new(&dir);
+        let empty = recent_arrivals_json(&t.phone, 50).unwrap();
+        assert_eq!(empty["arrivals"], json!([]), "{empty}");
+        assert_eq!(empty["more"], json!(false));
+
+        t.a.create_manual_document(&manual_fields("Pedido de material", "Texto"))
+            .unwrap();
+        let mut task = ponteproj::tasks::Task::blank(None);
+        task.title = "Responder ofício".into();
+        t.a.save_task(&task).unwrap();
+        t.a_sync();
+        let answer = t.phone_sync();
+        assert!(
+            answer["summary"].as_str().unwrap().contains("alterações chegaram de outros aparelhos"),
+            "{answer}"
+        );
+
+        let listed = recent_arrivals_json(&t.phone, 50).unwrap();
+        let rows = listed["arrivals"].as_array().unwrap();
+        let record = rows
+            .iter()
+            .find(|r| r["text"].as_str().unwrap().contains("Pedido de material"))
+            .unwrap_or_else(|| panic!("sem o registro: {listed}"));
+        assert_eq!(record["kind"], json!("document"));
+        assert_eq!(record["event"], json!("new"));
+        assert!(record["text"].as_str().unwrap().contains("novo"), "{record}");
+        assert_eq!(record["open_id"], json!(titled(&t.phone, "Pedido de material")));
+        let task_row = rows
+            .iter()
+            .find(|r| r["text"].as_str().unwrap().contains("Responder ofício"))
+            .unwrap_or_else(|| panic!("sem a tarefa: {listed}"));
+        assert_eq!(task_row["kind"], json!("task"));
+        assert!(task_row["open_id"].as_i64().unwrap() > 0, "{task_row}");
+        assert!(rows.iter().all(|r| r["id"].as_i64().is_some()));
+        // Sincronizar de novo sem novidade não repete nada.
+        t.phone_sync();
+        assert_eq!(
+            recent_arrivals_json(&t.phone, 50).unwrap()["arrivals"].as_array().unwrap().len(),
+            rows.len()
+        );
+    }
+
+    /// P6b: o que o próprio celular faz não é chegada, e a lista corta no
+    /// limite dizendo que há mais.
+    #[test]
+    fn p6b_own_changes_are_not_arrivals_and_the_list_is_cut() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let mut t = Team::new(&dir);
+        let mut own = ponteproj::tasks::Task::blank(None);
+        own.title = "Do celular".into();
+        t.phone.save_task(&own).unwrap();
+        t.phone_sync();
+        t.a_sync();
+        t.phone_sync();
+        let none = recent_arrivals_json(&t.phone, 50).unwrap();
+        assert_eq!(none["arrivals"], json!([]), "{none}");
+
+        for title in ["Primeiro pedido", "Segundo pedido"] {
+            t.a.create_manual_document(&manual_fields(title, "Texto")).unwrap();
+        }
+        t.a_sync();
+        t.phone_sync();
+        let cut = recent_arrivals_json(&t.phone, 1).unwrap();
+        assert_eq!(cut["arrivals"].as_array().unwrap().len(), 1, "{cut}");
+        assert_eq!(cut["more"], json!(true));
+        let all = recent_arrivals_json(&t.phone, 50).unwrap();
+        assert_eq!(all["arrivals"].as_array().unwrap().len(), 2, "{all}");
+        assert_eq!(all["more"], json!(false));
     }
 }
