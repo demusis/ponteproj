@@ -726,3 +726,142 @@ fn p4s_password_tables_never_leave_the_library() {
     .unwrap();
     leaks("--export-state", &serde_json::to_vec(&answer).unwrap());
 }
+
+// ------------------------------------------------- P4s, segunda revisão --
+
+/// Conserto 1: o espelho com uma cópia à parte de antes do registro está
+/// fora na primeira troca depois da troca de senha. A varredura só conta
+/// feita quando alcança tudo: com o espelho de volta, a cópia ganha a linha
+/// com a senha, e só depois a senha anterior sai.
+#[test]
+fn p4s2_mirror_away_at_first_sync_keeps_previous_until_scanned() {
+    let mut w = world();
+    let second = w.dir.path().join("Pendrive");
+    std::fs::create_dir_all(&second).unwrap();
+    let files = vec![
+        w.files()[0].clone(),
+        second.join("ponte-sync.ponte").display().to_string(),
+    ];
+    for store in [&mut w.a, &mut w.b] {
+        let mut cfg = store.load_intranet_config().unwrap();
+        cfg.folder_files = files.clone();
+        store.save_intranet_config(&cfg).unwrap();
+    }
+    sync_with(&mut w.a, KEY).unwrap();
+    sync_with(&mut w.b, KEY).unwrap();
+    assert!(g(&second, 3).is_file());
+    // Uma cópia à parte de antes do registro, selada com a senha 3.
+    let old = sharedfolder::keep_aside(&g(&second, 3)).unwrap();
+    sharedfolder::take_kept();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    type_key(&mut w.b, NEW_A);
+    let away = w.dir.path().join("Pendrive-fora");
+    std::fs::rename(&second, &away).unwrap();
+    let _ = sync_with(&mut w.b, NEW_A);
+    std::fs::rename(&away, &second).unwrap();
+    hooks::days_ahead(15);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert_eq!(
+        row_of(&w.b, &old),
+        Some(true),
+        "a cópia do espelho que voltou ganhou a linha com a senha"
+    );
+    assert_eq!(w.b.aside_copy_password(&old).unwrap().as_deref(), Some(KEY));
+    hooks::days_ahead(30);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert!(previous_of(&w.b).is_empty(), "depois, a senha anterior sai");
+}
+
+/// Conserto 2: a cópia guardada à parte na finalização de uma troca de
+/// senha que parou depois entra no registro mesmo assim.
+#[test]
+fn p4s2_copy_kept_by_a_stopped_rotation_is_registered() {
+    let mut w = world();
+    let f = w.folder.clone();
+    let before = std::fs::read(g(&f, 3)).unwrap();
+    add_task(&mut w.b, "Tarefa do escritor no meio");
+    sync_with(&mut w.b, KEY).unwrap();
+    let in_flight = std::fs::read(g(&f, 3)).unwrap();
+    std::fs::write(g(&f, 3), before).unwrap();
+    let (late, g3) = (in_flight.clone(), g(&f, 3));
+    hooks::at("sem-volta", move || {
+        std::fs::write(&g3, &late)?;
+        Ok(())
+    });
+    hooks::at("fim", || Err(anyhow::anyhow!("parada de teste")));
+    let cfg = w.a.load_intranet_config().unwrap();
+    assert!(w
+        .a
+        .rotate_folder_password(&cfg, KEY, NEW_A, &silent())
+        .is_err());
+    let aside = asides_in(&f, "ponte-sync")
+        .into_iter()
+        .find(|p| std::fs::read(p).ok().as_ref() == Some(&in_flight))
+        .expect("a cópia ficou à parte na finalização");
+    assert_eq!(row_of(&w.a, &aside), Some(true));
+}
+
+/// Conserto 8: "Continuar sem ela" cuja retomada falhou não vale para a
+/// troca seguinte.
+#[test]
+fn p4s2_continue_without_dropped_when_its_resume_fails() {
+    let mut w = world();
+    remember_off(&mut w.b);
+    sync_with(&mut w.b, KEY).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    let mut w = reopen_b(w);
+    let guard = w.b.guard_copy_path().unwrap();
+    let saved = std::fs::read(&guard).unwrap();
+    assert!(error_of(sync_with(&mut w.b, NEW_A)).contains(crate::rotation::ASK_GUARD));
+    hooks::at("retomada", || Err(anyhow::anyhow!("falha de teste")));
+    let cfg = w.b.load_intranet_config().unwrap();
+    assert!(w
+        .b
+        .resume_with_old_folder_password(&cfg, NEW_A, None, &silent())
+        .is_err());
+    assert!(error_of(sync_with(&mut w.b, NEW_A)).contains(crate::rotation::ASK_GUARD));
+    assert_eq!(
+        std::fs::read(&guard).unwrap(),
+        saved,
+        "nada guardado à parte"
+    );
+}
+
+/// Conserto 6: no computador, uma leitura da guarda que falhou agora pede
+/// nova tentativa, nunca a senha anterior; a senha anterior fica.
+#[test]
+fn p4s2_guard_read_failing_now_is_retried_not_asked() {
+    let mut w = world();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    type_key(&mut w.b, NEW_A);
+    hooks::at("guarda-anterior", || {
+        Err(std::io::Error::other("arquivo preso").into())
+    });
+    let error = error_of(sync_with(&mut w.b, NEW_A));
+    assert!(!error.contains(crate::rotation::ASK_GUARD), "{error}");
+    assert_eq!(previous_of(&w.b), KEY);
+    sync_with(&mut w.b, NEW_A).unwrap();
+    let guard = w.b.guard_copy_path().unwrap();
+    assert!(matches!(sharedfolder::read(&guard, NEW_A), Ok(Some(_))));
+}
+
+/// V5: desligar "Guardar a senha" apaga as senhas do registro e as
+/// tentativas; as linhas ficam.
+#[test]
+fn p4s2_remember_off_forgets_registry_passwords() {
+    let mut w = world();
+    let aside = old_writer_copy_kept_by_a(&mut w);
+    assert_eq!(row_of(&w.a, &aside), Some(true));
+    remember_off(&mut w.a);
+    assert_eq!(row_of(&w.a, &aside), Some(false), "a linha fica, sem senha");
+    let tried: i64 =
+        w.a.conn
+            .query_row(
+                "SELECT count(*) FROM aside_copies WHERE tried IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(tried, 0);
+    assert_no_password(&w.a);
+}

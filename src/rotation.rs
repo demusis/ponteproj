@@ -379,9 +379,11 @@ impl Plan {
 }
 
 #[cfg(test)]
-use hooks::{clock_days, held as hooks_held, hit};
+pub(crate) use hooks::hit;
+#[cfg(test)]
+use hooks::{clock_days, held as hooks_held};
 #[cfg(not(test))]
-fn hit(_: &str) -> Result<()> {
+pub(crate) fn hit(_: &str) -> Result<()> {
     Ok(())
 }
 #[cfg(not(test))]
@@ -892,6 +894,7 @@ impl Store {
         reporter: &Reporter,
     ) -> Result<Option<RotationOutcome>> {
         self.refuse_in_consult()?;
+        hit("retomada")?;
         let mut plan = match self.read_plan() {
             Ok(Some(plan)) => plan,
             Ok(None) => return Ok(None),
@@ -1123,6 +1126,7 @@ impl Store {
                 h.em_preparo.is_empty() && h.destino == plan.to && h.lineage == plan.lineage
             })
         });
+        hit("fim")?;
         ensure!(done && marked(plan, new_key), NOT_DONE);
         self.drop_plan()?;
         Ok(RotationOutcome::Concluida {

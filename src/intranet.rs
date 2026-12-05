@@ -7051,7 +7051,9 @@ impl Store {
             if sealed_before {
                 let mut opened = None;
                 for old in &previous_keys {
-                    match sharedfolder::read(path, old) {
+                    match crate::rotation::hit("guarda-anterior")
+                        .and_then(|()| sharedfolder::read(path, old))
+                    {
                         // A read that failed now is tried again (as on the
                         // phone), never taken for another password.
                         Err(error) if crate::rotation::transient(&error) => return Err(error),
