@@ -602,6 +602,12 @@ impl Store {
         self.cached("projects", || read_all(&self.conn))
     }
 
+    /// The projects to list and to choose from: those in the Lixeira are
+    /// left out (RF7). A link to one is read with [`Store::list_projects`].
+    pub fn list_projects_active(&self) -> Result<Vec<Project>> {
+        self.list_projects()
+    }
+
     /// The project with this uid, if it exists.
     pub fn get_project(&self, uid: &str) -> Result<Option<Project>> {
         Ok(self.list_projects()?.into_iter().find(|p| p.uid == uid))

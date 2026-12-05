@@ -210,6 +210,7 @@ fn f2b_r01_an_old_copy_never_acts_on_an_item_it_did_not_create() {
                 IntranetMutation::TrashItem {
                     kind: "task".into(),
                     id: triage,
+                    passage: String::new(),
                 },
                 vec![],
             ),

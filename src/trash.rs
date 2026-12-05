@@ -11,14 +11,34 @@ pub enum Kind {
     Capture,
     Task,
     Attachment,
+    /// Atendimento, endereçado por identidade como os de cima.
+    Saiop,
+    /// Endereçados por uid (F6a): `item_id` é a linha local.
+    Project,
+    Category,
+    ResourceUse,
 }
 impl Kind {
+    pub const ALL: [Kind; 8] = [
+        Self::Document,
+        Self::Capture,
+        Self::Task,
+        Self::Attachment,
+        Self::Saiop,
+        Self::Project,
+        Self::Category,
+        Self::ResourceUse,
+    ];
     pub fn key(self) -> &'static str {
         match self {
             Self::Document => "document",
             Self::Capture => "capture",
             Self::Task => "task",
             Self::Attachment => "attachment",
+            Self::Saiop => "saiop",
+            Self::Project => "project",
+            Self::Category => "category",
+            Self::ResourceUse => "resource_use",
         }
     }
     pub fn label(self) -> &'static str {
@@ -27,18 +47,69 @@ impl Kind {
             Self::Capture => "Captura",
             Self::Task => "Tarefa",
             Self::Attachment => "Anexo",
+            Self::Saiop => "Atendimento",
+            Self::Project => "Projeto",
+            Self::Category => "Categoria",
+            Self::ResourceUse => "Reserva/uso",
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "document" => Ok(Self::Document),
-            "capture" => Ok(Self::Capture),
-            "task" => Ok(Self::Task),
-            "attachment" => Ok(Self::Attachment),
-            _ => anyhow::bail!("Tipo de item inválido na lixeira."),
+        Self::ALL
+            .into_iter()
+            .find(|k| k.key() == value)
+            .context("Tipo de item inválido na lixeira.")
+    }
+    /// The table of the item's own row.
+    pub fn table(self) -> &'static str {
+        match self {
+            Self::Document => "documents",
+            Self::Capture => "captures",
+            Self::Task => "tasks",
+            Self::Attachment => "attachments",
+            Self::Saiop => "saiop_attendances",
+            Self::Project => "projects",
+            Self::Category => "categories",
+            Self::ResourceUse => "resource_uses",
         }
     }
+    /// Addressed by uid (in the mutations and the snapshot), not by number.
+    pub fn by_uid(self) -> bool {
+        matches!(self, Self::Project | Self::Category | Self::ResourceUse)
+    }
 }
+
+/// The local row of the item `uid` of a kind addressed by uid.
+pub fn row_of_uid(conn: &Connection, kind: Kind, uid: &str) -> Result<Option<i64>> {
+    ensure!(kind.by_uid(), "Tipo de item sem uid.");
+    Ok(conn
+        .query_row(
+            &format!("SELECT id FROM {} WHERE uid=?1", kind.table()),
+            [uid],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The uid of the local row `id` of a kind addressed by uid.
+pub fn uid_of_row(conn: &Connection, kind: Kind, id: i64) -> Result<Option<String>> {
+    ensure!(kind.by_uid(), "Tipo de item sem uid.");
+    Ok(conn
+        .query_row(
+            &format!("SELECT uid FROM {} WHERE id=?1", kind.table()),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// A purge met the item in the Lixeira in a later stay than the one it was
+/// asked for (RF9): nothing is purged.
+pub const PURGE_OTHER_PASSAGE: &str = "O item voltou para a Lixeira depois desta exclusão definitiva ter sido pedida; esta exclusão era da vez anterior e nada foi apagado.";
+/// A restoration met the item in the Lixeira in another stay (RF9).
+pub const RESTORE_OTHER_PASSAGE: &str =
+    "O item foi mandado de novo para a Lixeira depois; esta restauração era da vez anterior.";
+/// A restoration met nothing: the item was purged.
+pub const RESTORE_GONE: &str = "O item já foi apagado de vez em outro aparelho";
 #[derive(Clone)]
 pub struct Target {
     pub kind: Kind,
@@ -112,12 +183,7 @@ pub fn purge_finds(conn: &Connection, kind: Kind, id: i64) -> Result<PurgeFinds>
     if contains(conn, kind, id)? {
         return Ok(PurgeFinds::InTrash);
     }
-    let table = match kind {
-        Kind::Document => "documents",
-        Kind::Capture => "captures",
-        Kind::Task => "tasks",
-        Kind::Attachment => "attachments",
-    };
+    let table = kind.table();
     let exists: bool = conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
         [id],
@@ -146,6 +212,7 @@ pub fn purge_finds(conn: &Connection, kind: Kind, id: i64) -> Result<PurgeFinds>
                 _ => true,
             }
         }
+        _ => true,
     };
     Ok(if live {
         PurgeFinds::Live
@@ -356,6 +423,7 @@ fn label(conn: &Connection, kind: Kind, id: i64) -> Result<(Option<i64>, String)
             };
             Ok((doc, format!("Anexo “{}” {owner}", meta.name)))
         }
+        _ => anyhow::bail!("F6a"),
     }
 }
 /// "ORG-… — title" of a document, whether or not it is in the Lixeira.
@@ -436,6 +504,7 @@ fn describe(conn: &Connection, kind: Kind, id: i64) -> Result<(String, String)> 
             };
             (meta.name, owner)
         }
+        _ => anyhow::bail!("F6a"),
     })
 }
 /// Lowercase without accents, for searching.
@@ -583,6 +652,7 @@ fn deletion_plan(conn: &Connection, target: Target) -> Result<Plan> {
         Kind::Attachment => {
             plan.explanation = "O anexo sairá da lista. O arquivo fica guardado na lixeira e pode ser restaurado a qualquer momento.".into();
         }
+        _ => {}
     }
     Ok(plan)
 }
@@ -788,6 +858,7 @@ impl Store {
                 crate::intranet::IntranetMutation::PurgeTrash {
                     kind: target.kind.key().into(),
                     id: target.id,
+                    expected_passage: String::new(),
                 },
             )? {
                 crate::intranet::MutationReply::Id(doc) => return Ok((doc != 0).then_some(doc)),
@@ -855,6 +926,7 @@ impl Store {
             Kind::Attachment => {
                 tx.execute("DELETE FROM attachments WHERE id=?1", [target.id])?;
             }
+            _ => anyhow::bail!("F6a"),
         }
         tx.execute(
             "DELETE FROM trash WHERE kind=?1 AND item_id=?2",
@@ -893,6 +965,7 @@ impl Store {
                 crate::intranet::IntranetMutation::TrashItem {
                     kind: target.kind.key().into(),
                     id: target.id,
+                    passage: String::new(),
                 },
             )? {
                 crate::intranet::MutationReply::Id(doc) => return Ok((doc != 0).then_some(doc)),
@@ -1043,6 +1116,7 @@ impl Store {
                 crate::intranet::IntranetMutation::RestoreItem {
                     kind: target.kind.key().into(),
                     id: target.id,
+                    expected_passage: String::new(),
                 },
             )? {
                 crate::intranet::MutationReply::Id(doc) => return Ok((doc != 0).then_some(doc)),
@@ -1744,6 +1818,7 @@ fn purge_question(ask: &Ask) -> (String, String) {
                 Kind::Task => "Esta tarefa será apagada de vez, com os anexos dela.",
                 Kind::Capture => "Esta versão importada será apagada de vez, com os arquivos dela.",
                 Kind::Attachment => "Este anexo será apagado de vez.",
+                _ => "Este item será apagado de vez.",
             }
             .to_owned(),
         ),

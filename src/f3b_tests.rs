@@ -256,6 +256,7 @@ fn f3_0b_reply_sites_by_request_variant() {
     let purge = M::PurgeTrash {
         kind: "note".into(),
         id: 9,
+        expected_passage: String::new(),
     };
     let sites = crate::idrefs::reply_sites;
     assert_eq!(sites(&attach, &R::Id(7)), [(IdKind::Attachment, 7)]);

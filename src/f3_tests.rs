@@ -1362,6 +1362,7 @@ fn f3_0a_walker_pins_every_site_of_full_samples() {
     let trash = |kind: &str, id| M::TrashItem {
         kind: kind.into(),
         id,
+        passage: String::new(),
     };
     // (sample, its sites by hand, in walk order)
     let pinned: Vec<(IntranetMutation, Vec<(K, i64)>)> = vec![
@@ -1605,7 +1606,7 @@ fn f3_0a_walker_pins_every_site_of_full_samples() {
                 };
                 assert_eq!(*owner_id, want, "owner {owner_kind}");
             }
-            M::TrashItem { kind, id } => {
+            M::TrashItem { kind, id, .. } => {
                 let want = match kind.as_str() {
                     "document" => 1113,
                     "capture" => 1207,

@@ -4031,7 +4031,7 @@ impl PonteApp {
                             .any(|s| s.origin().is_some_and(|(_, c)| c == target.id)))
             }),
             Kind::Task => self.tasks.task_dirty(target.id),
-            Kind::Attachment => false,
+            _ => false,
         };
         if blocked {
             self.error("Há alterações ou sugestão ainda não salvas relacionadas a este item. Salve ou cancele essa edição antes de excluir.");
@@ -4107,7 +4107,7 @@ impl PonteApp {
                     }
                 }
                 Kind::Task => self.tasks.forget_task(change.target.id),
-                Kind::Attachment => {}
+                _ => {}
             }
             self.message_with_action(
                 if change.target.kind == Kind::Attachment {

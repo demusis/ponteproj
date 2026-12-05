@@ -371,6 +371,7 @@ fn lixeira_card_never_purges_another_record() {
     moved.mutation = IntranetMutation::PurgeTrash {
         kind: "document".into(),
         id: yb,
+        expected_passage: String::new(),
     };
     moved.refs = card.refs.clone().map(|mut refs| {
         refs.mutation[0].row = yb;
@@ -482,6 +483,7 @@ fn lixeira_old_copy_purge_already_done_is_no_card() {
         mutation: IntranetMutation::PurgeTrash {
             kind: "document".into(),
             id: xa,
+            expected_passage: String::new(),
         },
         base: None,
         revision: 1000,
@@ -536,6 +538,7 @@ fn lixeira_keep_mine_still_purges_the_proven_record_in_the_lixeira() {
     let mutation = IntranetMutation::PurgeTrash {
         kind: "document".into(),
         id: xb,
+        expected_passage: String::new(),
     };
     let refs = crate::idrefs::Refs::capture(&b.conn, &mutation, None).unwrap();
     assert!(refs.is_some(), "proofs captured on B");

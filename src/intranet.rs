@@ -890,10 +890,17 @@ pub enum IntranetMutation {
     TrashItem {
         kind: String,
         id: i64,
+        /// The passage of this stay in the Lixeira (RF9), made by whoever
+        /// moves the item; empty in a change queued before 0.54.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        passage: String,
     },
     RestoreItem {
         kind: String,
         id: i64,
+        /// The passage the restorer saw; empty before 0.54.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        expected_passage: String,
     },
     DeleteDocument {
         id: i64,
@@ -947,6 +954,31 @@ pub enum IntranetMutation {
     PurgeTrash {
         kind: String,
         id: i64,
+        /// The passage the purger saw; empty before 0.54 (never purges).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        expected_passage: String,
+    },
+    /// The Lixeira of the kinds addressed by uid (F6a): no number to
+    /// translate.
+    TrashByUid {
+        kind: String,
+        uid: String,
+        #[serde(default)]
+        expected_version: Option<i64>,
+        #[serde(default)]
+        passage: String,
+    },
+    RestoreByUid {
+        kind: String,
+        uid: String,
+        #[serde(default)]
+        expected_passage: String,
+    },
+    PurgeByUid {
+        kind: String,
+        uid: String,
+        #[serde(default)]
+        expected_passage: String,
     },
     /// Work templates, instruction blocks and examples are addressed by
     /// uid, so these need no number translation.
@@ -4840,12 +4872,15 @@ impl Store {
             IntranetMutation::SetLinkActive { id, active } => self
                 .set_link_active(id, active)
                 .map(|()| MutationReply::Unit),
-            IntranetMutation::TrashItem { kind, id } => {
+            IntranetMutation::TrashByUid { .. }
+            | IntranetMutation::RestoreByUid { .. }
+            | IntranetMutation::PurgeByUid { .. } => Err(anyhow::anyhow!("F6a")),
+            IntranetMutation::TrashItem { kind, id, .. } => {
                 let parsed = TrashKind::parse(&kind)?;
                 self.trash_item(TrashTarget { kind: parsed, id })
                     .map(|document| MutationReply::Id(document.unwrap_or(0)))
             }
-            IntranetMutation::RestoreItem { kind, id } => {
+            IntranetMutation::RestoreItem { kind, id, .. } => {
                 let parsed = TrashKind::parse(&kind)?;
                 self.restore_item(TrashTarget { kind: parsed, id })
                     .map(|document| MutationReply::Id(document.unwrap_or(0)))
@@ -4875,7 +4910,7 @@ impl Store {
             IntranetMutation::DeleteAttachment { id } => {
                 self.delete_attachment(id).map(|()| MutationReply::Unit)
             }
-            IntranetMutation::PurgeTrash { kind, id } => {
+            IntranetMutation::PurgeTrash { kind, id, .. } => {
                 let parsed = TrashKind::parse(&kind)?;
                 // A purge replayed or sent from another device: its effect
                 // already holds when the item is gone (purged here too, or a
@@ -9533,7 +9568,7 @@ impl Store {
             // floor of the copies): already purged there. It deletes nothing
             // and is no card; any item it names stays a card (unprovable).
             // A kind this build does not know stays a card, as before.
-            if let (Err(reason), M::PurgeTrash { kind, id }) = (&remapped, &entry.mutation) {
+            if let (Err(reason), M::PurgeTrash { kind, id, .. }) = (&remapped, &entry.mutation) {
                 let gone = match TrashKind::parse(kind) {
                     Ok(kind) => {
                         crate::trash::purge_finds(&store.conn, kind, *id)?
@@ -11106,7 +11141,7 @@ impl Store {
         // proves, and only while that record is in the Lixeira; one whose
         // effect already holds is done.
         if resolution != ConflictResolution::KeepHost {
-            if let IntranetMutation::PurgeTrash { kind, id } = &conflict.mutation {
+            if let IntranetMutation::PurgeTrash { kind, id, .. } = &conflict.mutation {
                 if conflict.unresolved {
                     bail!("{}", crate::trash::PURGE_UNPROVEN);
                 }
@@ -12932,7 +12967,7 @@ impl Store {
                     s.docs = vec![a, b];
                 }
             }
-            M::TrashItem { kind, id } | M::RestoreItem { kind, id } => {
+            M::TrashItem { kind, id, .. } | M::RestoreItem { kind, id, .. } => {
                 let trash = matches!(mutation, M::TrashItem { .. });
                 let what = crate::labels::item_kind(kind);
                 let name = self
@@ -13016,6 +13051,21 @@ impl Store {
             }
             M::UpdateAttachment { .. } => s.title = "Descrição de um anexo".into(),
             M::DeleteAttachment { .. } => s.title = "Exclusão de um anexo".into(),
+            M::TrashByUid { kind, .. } => {
+                s.title = format!("Excluir {}", crate::labels::item_kind(kind));
+                s.lenient = true;
+            }
+            M::RestoreByUid { kind, .. } => {
+                s.title = format!("Restaurar {} da Lixeira", crate::labels::item_kind(kind));
+                s.lenient = true;
+            }
+            M::PurgeByUid { kind, .. } => {
+                s.title = format!(
+                    "Apagar de vez da Lixeira: {}",
+                    crate::labels::item_kind(kind)
+                );
+                s.lenient = true;
+            }
             M::PurgeTrash { kind, .. } => {
                 s.title = format!(
                     "Apagar de vez da Lixeira: {}",
@@ -14012,11 +14062,11 @@ fn mutation_label(mutation: &IntranetMutation) -> String {
             format!("Vínculo entre documentos #{source} e #{target}")
         }
         IntranetMutation::SetLinkActive { id, .. } => format!("Situação do vínculo #{id}"),
-        IntranetMutation::TrashItem { kind, id } => format!(
+        IntranetMutation::TrashItem { kind, id, .. } => format!(
             "Mover {} #{id} para a lixeira",
             crate::labels::item_kind(kind)
         ),
-        IntranetMutation::RestoreItem { kind, id } => format!(
+        IntranetMutation::RestoreItem { kind, id, .. } => format!(
             "Restaurar {} #{id} da lixeira",
             crate::labels::item_kind(kind)
         ),
@@ -14056,10 +14106,22 @@ fn mutation_label(mutation: &IntranetMutation) -> String {
         ),
         IntranetMutation::UpdateAttachment { id, .. } => format!("Descrição do anexo #{id}"),
         IntranetMutation::DeleteAttachment { id } => format!("Exclusão definitiva do anexo #{id}"),
-        IntranetMutation::PurgeTrash { kind, id } => format!(
+        IntranetMutation::PurgeTrash { kind, id, .. } => format!(
             "Apagado de vez da lixeira: {} #{id}",
             crate::labels::item_kind(kind)
         ),
+        IntranetMutation::TrashByUid { kind, .. } => {
+            format!("Mover {} para a lixeira", crate::labels::item_kind(kind))
+        }
+        IntranetMutation::RestoreByUid { kind, .. } => {
+            format!("Restaurar {} da lixeira", crate::labels::item_kind(kind))
+        }
+        IntranetMutation::PurgeByUid { kind, .. } => {
+            format!(
+                "Apagado de vez da lixeira: {}",
+                crate::labels::item_kind(kind)
+            )
+        }
     }
 }
 
@@ -22158,6 +22220,7 @@ mod conflict_card_tests {
             IntranetMutation::RestoreItem {
                 kind: "document".into(),
                 id: document,
+                expected_passage: String::new(),
             },
         ));
         assert!(info.block.is_none());
@@ -22503,6 +22566,7 @@ mod conflict_card_tests {
         let restore = IntranetMutation::RestoreItem {
             kind: "task".into(),
             id,
+            expected_passage: String::new(),
         };
         // The document is active: nothing in the way.
         assert!(store

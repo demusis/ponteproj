@@ -368,6 +368,8 @@ pub fn visit_mutation(
     match mutation {
         // Named by request keys, never by numbers.
         M::ImportCapture { .. } | M::ImportBundle { .. } | M::ConfirmSameMail { .. } => {}
+        // Named by uid.
+        M::TrashByUid { .. } | M::RestoreByUid { .. } | M::PurgeByUid { .. } => {}
         M::SaveNote { document_id, .. } | M::SaveWorkContext { document_id, .. } => {
             visit(K::Document, document_id)?;
         }
@@ -416,7 +418,9 @@ pub fn visit_mutation(
             visit(K::Document, target)?;
         }
         M::SetLinkActive { id, .. } => visit(K::Link, id)?,
-        M::TrashItem { kind, id } | M::RestoreItem { kind, id } | M::PurgeTrash { kind, id } => {
+        M::TrashItem { kind, id, .. }
+        | M::RestoreItem { kind, id, .. }
+        | M::PurgeTrash { kind, id, .. } => {
             if let Some(kind) = IdKind::from_trash(kind) {
                 visit(kind, id)?;
             }
@@ -900,7 +904,12 @@ impl Refs {
         frame: &dyn IdentFrame,
         epoch: Option<&str>,
     ) -> Result<Option<(IntranetMutation, Option<IntranetMutation>, Refs)>, String> {
-        let IntranetMutation::PurgeTrash { kind, .. } = mutation else {
+        let IntranetMutation::PurgeTrash {
+            kind,
+            expected_passage,
+            ..
+        } = mutation
+        else {
             return Ok(None);
         };
         let same_epoch = epoch.is_some_and(|e| !e.is_empty() && e == self.frame.epoch);
@@ -921,6 +930,7 @@ impl Refs {
             IntranetMutation::PurgeTrash {
                 kind: kind.clone(),
                 id: 0,
+                expected_passage: expected_passage.clone(),
             },
             None,
             Refs {

@@ -228,6 +228,9 @@ mod f4b_tests;
 /// F4c: as marcas de exclusão definitiva (tests only).
 #[cfg(test)]
 mod f4c_tests;
+/// F6a: a passagem pela Lixeira, os tipos por uid e o vínculo (tests only).
+#[cfg(test)]
+mod f6a_tests;
 /// The queue of changes made here: a change applied to this library and
 /// its queue entry survive a crash together (tests only).
 #[cfg(test)]

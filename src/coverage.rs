@@ -713,10 +713,10 @@ impl Removed {
         // A removal names one site.
         let proof = refs.map(|r| r.mutation.first().map(|site| &site.proof));
         match mutation {
-            M::PurgeTrash { kind, id } if kind == "document" => {
+            M::PurgeTrash { kind, id, .. } if kind == "document" => {
                 self.removal("document", *id, proof);
             }
-            M::PurgeTrash { kind, id } if kind == "task" => {
+            M::PurgeTrash { kind, id, .. } if kind == "task" => {
                 self.removal("task", *id, proof);
             }
             M::DeleteDocument { id } => {

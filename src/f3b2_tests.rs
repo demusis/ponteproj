@@ -390,6 +390,7 @@ fn f3_0_guard_never_explains_x_by_y_purge() {
     let purge = IntranetMutation::PurgeTrash {
         kind: "document".into(),
         id: x,
+        expected_passage: String::new(),
     };
     let proved = |ident: &str| Refs {
         mutation: vec![Ref {

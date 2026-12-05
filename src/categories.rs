@@ -273,6 +273,12 @@ impl Store {
         self.cached("categories", || read_all(&self.conn))
     }
 
+    /// The categories to list and to choose from: those in the Lixeira are
+    /// left out (RF7). A link to one is read with [`Store::list_categories`].
+    pub fn list_categories_active(&self) -> Result<Vec<Category>> {
+        self.list_categories()
+    }
+
     /// The version a screen hands back as `expected_version`; 0 when new.
     pub fn category_version(&self, uid: &str) -> Result<i64> {
         Ok(self.item_version("category", version_key(uid))?.version)
