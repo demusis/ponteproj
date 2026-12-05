@@ -54,9 +54,9 @@ internal object FolderPassword {
 /** The core asked for the password the folder had before (a pending copy of this phone needs it). */
 internal data class PreviousRequest(val retry: Boolean) {
     val message: String get() = if (retry) {
-        "A senha anterior digitada não abre a cópia deste aparelho que ainda não foi enviada. Digite a senha anterior da pasta de novo, ou continue sem ela."
+        "A senha anterior digitada não abre a cópia guardada neste aparelho. Digite a senha anterior da pasta de novo, ou continue sem ela."
     } else {
-        "Uma cópia deste aparelho que ainda não foi enviada foi gravada com a senha anterior da pasta. Digite a senha anterior da pasta para que esse trabalho entre. " +
+        "Uma cópia guardada neste aparelho foi gravada com a senha anterior da pasta (ou está danificada). Digite a senha anterior da pasta para que o trabalho dela entre. " +
             "Com \"${FolderPassword.WITHOUT_PREVIOUS}\", a cópia fica guardada à parte neste aparelho e o trabalho dela não entra."
     }
 }
@@ -91,15 +91,20 @@ internal class FolderPasswordState {
         lastSynced = FolderPassword.seeded(lastSynced, pass)
     }
 
-    /** The previous password that goes to the core with [pass]. */
     /** "Continuar sem ela", taken by the sync that sends it (a sync that fails does not leave it for a later one). */
-    fun takeWithoutPrevious(): Boolean = false
+    fun takeWithoutPrevious(): Boolean {
+        val taken = withoutPrevious
+        withoutPrevious = false
+        return taken
+    }
 
-    fun previousFor(pass: String): String = typedPrevious.ifEmpty { FolderPassword.previous(lastSynced, pass) }
+    /** The last password, sent beside [typedPrevious] (one typed never displaces it). */
+    fun previousFor(pass: String): String = FolderPassword.previous(lastSynced, pass)
 
     /** After a sync that answered: the last password, the typed previous one and the question. */
     fun synced(pass: String, pendingSettled: Boolean, asksPrevious: Boolean) {
-        lastSynced = FolderPassword.afterSync(lastSynced, pass, pendingSettled)
+        // While something still needs a previous password, the last one is kept: it may be the one.
+        if (!asksPrevious) lastSynced = FolderPassword.afterSync(lastSynced, pass, pendingSettled)
         withoutPrevious = false
         previousAsked = if (asksPrevious) PreviousRequest(retry = typedPrevious.isNotEmpty()) else null
         if (!asksPrevious) typedPrevious = ""

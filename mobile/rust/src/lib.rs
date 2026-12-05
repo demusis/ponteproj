@@ -286,6 +286,7 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
     pending_path: JString<'local>,
     passphrase: JString<'local>,
     previous_passphrase: JString<'local>,
+    typed_previous_passphrase: JString<'local>,
     without_previous: jni::sys::jboolean,
 ) -> jstring {
     answer(&mut env, |env| {
@@ -293,8 +294,11 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_sync<'local>(
         let pending = text(env, &pending_path)?;
         let key = text(env, &passphrase)?;
         let previous = text(env, &previous_passphrase)?;
+        let typed = text(env, &typed_previous_passphrase)?;
         anyhow::ensure!(!key.is_empty(), "Digite a frase-senha da sincronização.");
-        with_writing_store(|store| sync_paths_with(store, &path, &pending, &key, &previous, "", without_previous != 0))
+        with_writing_store(|store| {
+            sync_paths_with(store, &path, &pending, &key, &previous, &typed, without_previous != 0)
+        })
     })
 }
 
@@ -314,7 +318,9 @@ fn sync_paths(store: &mut Store, path: &str, pending: &str, key: &str) -> Result
 /// last synchronized with when the person typed another since (P4q): only
 /// this phone's own files (its pending copies, its guard) are read with it,
 /// never the file of the folder. It lives in the app's memory and in this
-/// call; it is never saved.
+/// call; it is never saved. `typed_previous`, one the person typed when
+/// asked, is tried beside it, never in its place; `without_previous` is
+/// "Continuar sem ela", for this exchange only.
 fn sync_paths_with(
     store: &mut Store,
     path: &str,
@@ -324,7 +330,6 @@ fn sync_paths_with(
     typed_previous: &str,
     without_previous: bool,
 ) -> Result<Value> {
-    let _ = typed_previous;
     // Open only to be looked at: the transport file and the pending copies
     // are not read, nothing is written, nothing is sent.
     store.refuse_in_consult()?;
@@ -360,6 +365,7 @@ fn sync_paths_with(
     let reporter = ponteproj::ai::Reporter::silent();
     // "Continuar sem ela" holds for this exchange only (P4q, V5).
     store.phone_continue_without_previous(without_previous);
+    store.phone_typed_previous(typed_previous);
     let report = (|| -> Result<ponteproj::intranet::FolderSyncReport> {
         Ok(match store.sync_with_folders(&cfg, key, false, &reporter) {
             Ok(report) => report,
@@ -376,6 +382,7 @@ fn sync_paths_with(
         })
     })();
     store.phone_continue_without_previous(false);
+    store.phone_typed_previous("");
     let report = report?;
     // A copy read once for its twin is settled with it; one left for the
     // next exchange is not settled. Nor is one that could not be rewritten
@@ -8546,12 +8553,13 @@ dia 2026-12-26 Recesso do celular
             assert!(answer["notes"].to_string().contains("ou está danificada"), "{answer}");
             assert_eq!(std::fs::read(&spoiled).unwrap(), body);
         }
-        // "Continuar sem ela": both kept aside as they were, unread.
+        // "Continuar sem ela": both kept aside as they were, unread (the
+        // name aside comes from the bytes, so it is taken before).
+        let aside = ponteproj::sharedfolder::aside_path(&guard).unwrap();
         std::fs::copy(&g4, &work).unwrap();
         let answer = sync_paths_with(&mut phone, &work_s, &spoiled_s, NEW, "", "senha-que-nao-abre", true)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(answer["asks_previous"], json!(false), "{answer}");
-        let aside = ponteproj::sharedfolder::aside_path(&guard).unwrap();
         assert_eq!(std::fs::read(&aside).unwrap(), kept, "{answer}");
         assert_eq!(std::fs::read(ponteproj::sharedfolder::aside_path(&spoiled).unwrap()).unwrap(), body);
     }

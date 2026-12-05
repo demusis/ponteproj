@@ -24,12 +24,13 @@ class PonteCore {
      * transportPath is the private working copy: the core rewrites it in place (atomically) when it changed.
      * previousPassphrase is the one this phone last synchronized with when the person typed another since
      * ("" otherwise): it opens only this phone's own pending copies and guard, never the Drive file (P4q).
+     * typedPreviousPassphrase is one the person typed when asked: tried beside it, never in its place.
      * Answer: {"ok":true,"written":bool,"bytes":N (only when written),"summary":"...","waiting":N,"conflicts":N}
-     * withoutPrevious is "Continuar sem ela": a pending copy that needs a previous password not given is set aside
+     * withoutPrevious is "Continuar sem ela": a pending copy or the guard that needs a previous password not given is set aside
      * (otherwise it is kept and the answer says "asks_previous":true).
      * A marker in the Drive file answers {"ok":false,"code":"pick_file","points_to":name,"new_password":bool}.
      */
-    external fun sync(transportPath: String, pendingPath: String, passphrase: String, previousPassphrase: String, withoutPrevious: Boolean): String
+    external fun sync(transportPath: String, pendingPath: String, passphrase: String, previousPassphrase: String, typedPreviousPassphrase: String, withoutPrevious: Boolean): String
 
     /** May answer {"ok":false,"error":...}; a document may carry "note_error" instead of "note". */
     external fun listDocuments(): String

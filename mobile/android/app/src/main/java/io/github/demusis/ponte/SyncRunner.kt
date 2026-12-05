@@ -406,7 +406,7 @@ internal object SyncRunner {
             // b. let the core merge; it may rewrite the working file (atomically)
             val r = try {
                 check(core.sync(work.absolutePath, pendings.joinToString("\n") { it.absolutePath }, pass,
-                    folder.previousFor(pass), folder.withoutPrevious))
+                    folder.previousFor(pass), folder.typedPrevious, folder.takeWithoutPrevious()))
             } catch (e: CoreException) {
                 FolderPassword.request(e.code, e.pointsTo, e.newPassword, e.message ?: "")?.let { folder.pickRequest = it }
                 throw e

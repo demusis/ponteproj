@@ -6035,6 +6035,17 @@ impl Store {
         let finishing = self.rotation.finishing.clone();
         // On the phone, the one the app gave (P4q): only for its own files.
         let previous_key = self.previous_folder_key(cfg, key);
+        // On the phone, also one typed when asked: beside it, never instead.
+        let previous_keys: Vec<String> = previous_key
+            .iter()
+            .cloned()
+            .chain(
+                self.rotation
+                    .phone_typed_old
+                    .clone()
+                    .filter(|typed| phone && typed != key && previous_key.as_ref() != Some(typed)),
+            )
+            .collect();
         // The phone's pending copies read with the password that left, and
         // the ones that open with no password it has (kept aside, unread).
         let mut from_previous: Vec<sharedfolder::Copy> = Vec::new();
@@ -6115,22 +6126,33 @@ impl Store {
                     match sharedfolder::read_any(path, key) {
                         Err(error) if crate::rotation::transient(&error) || newer() => {}
                         Err(error) if sharedfolder::seal_refused(&error) => {
-                            match previous_key
-                                .as_deref()
-                                .map(|old| sharedfolder::read_any(path, old))
-                            {
-                                Some(Ok(Some(Found::Copy(copy))))
+                            let mut opened = None;
+                            for old in &previous_keys {
+                                match sharedfolder::read_any(path, old) {
+                                    Err(error) if crate::rotation::transient(&error) => {
+                                        return Err(error)
+                                    }
+                                    Ok(Some(found)) => {
+                                        opened = Some(found);
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            match opened {
+                                Some(Found::Copy(copy))
                                     if copy.header.format >= sharedfolder::FORMAT_9 =>
                                 {
                                     // Rewritten later only if still as read.
                                     expected.insert(path.clone(), line);
                                     from_previous.push(copy)
                                 }
-                                Some(Err(error)) if crate::rotation::transient(&error) => {
-                                    return Err(error)
-                                }
-                                Some(Ok(Some(_))) => foreign_pendings.push(path.clone()),
-                                _ => sealed_pendings.push(path.clone()),
+                                Some(_) => foreign_pendings.push(path.clone()),
+                                // A damaged body under a good header fails
+                                // the same way: it cannot be told from one
+                                // sealed with an older password, so it is
+                                // asked for too (the note says so).
+                                None => sealed_pendings.push(path.clone()),
                             }
                             continue;
                         }
@@ -6853,7 +6875,7 @@ impl Store {
         };
         for path in sealed_pendings {
             report.notes.push(format!(
-                "A cópia pendente {} foi gravada com a senha anterior da pasta e ficou guardada neste aparelho: digite a senha anterior para que o trabalho dela entre.",
+                "A cópia pendente {} foi gravada com a senha anterior da pasta, ou está danificada, e ficou guardada neste aparelho: digite a senha anterior para que o trabalho dela entre.",
                 path.display()
             ));
             report.unsettled.push(path.display().to_string());
@@ -6871,7 +6893,7 @@ impl Store {
                 let (path, aside) = (path.display(), aside.display());
                 report.notes.push(match kind {
                     0 => format!("A cópia pendente {path} está danificada ou incompleta; ela foi guardada em {aside} sem ser lida."),
-                    1 => format!("A cópia pendente {path} foi gravada com uma senha anterior da pasta; ela foi guardada em {aside} sem a senha anterior, sem ser lida. O que só ela tinha não entrou."),
+                    1 => format!("A cópia pendente {path} foi gravada com uma senha anterior da pasta (ou está danificada); ela foi guardada em {aside} sem a senha anterior, sem ser lida. O que só ela tinha não entrou."),
                     _ => format!("A cópia pendente {path} abre com a senha anterior da pasta, mas não é deste acervo nem desta etapa da pasta; ela foi guardada em {aside} e não foi usada."),
                 });
             }
@@ -6881,8 +6903,17 @@ impl Store {
             // a 9 below the floor's level, is an old copy now (kept aside
             // before it is rewritten, readable or not).
             if let (Some(path), Some(header)) = (&guard_path, &guard_header) {
+                // On the phone, one sealed with a password not at hand
+                // is held below until it opens or the person chooses.
+                let held = || {
+                    phone
+                        && header.format >= sharedfolder::FORMAT_9
+                        && sharedfolder::read(path, key)
+                            .is_err_and(|error| sharedfolder::seal_refused(&error))
+                };
                 if header.lineage == lineage
                     && (header.format < sharedfolder::FORMAT_9 || header.level < floor.level)
+                    && !held()
                 {
                     if let Ok(Some(copy)) = sharedfolder::read(path, key) {
                         donors.push(copy);
@@ -6901,22 +6932,44 @@ impl Store {
         // and this computer does not wait for a write that went to an
         // earlier destination. Only a guard of an earlier destination is
         // opened to see it.
+        // On the phone (P4q), a guard that opens with no password at hand
+        // may be the only holder of some work: it is neither set aside,
+        // removed nor written again until it opens or the person chooses
+        // "Continuar sem ela"; the app asks for the previous password.
         let mut guard_from_previous = false;
         let mut guard_set_aside = false;
+        let mut guard_held = false;
         if let (Some(path), Some(h)) = (&guard_path, &guard_header) {
             let sealed_before = h.lineage == lineage
                 && h.format >= sharedfolder::FORMAT_9
-                && (previous_key.is_some() || (at_destination && h.destino < destino))
+                && (phone || previous_key.is_some() || (at_destination && h.destino < destino))
                 && sharedfolder::read(path, key)
                     .is_err_and(|error| sharedfolder::seal_refused(&error));
             if sealed_before {
-                match previous_key
-                    .as_deref()
-                    .and_then(|old| sharedfolder::read(path, old).ok().flatten())
-                {
+                let mut opened = None;
+                for old in &previous_keys {
+                    match sharedfolder::read(path, old) {
+                        Err(error) if phone && crate::rotation::transient(&error) => {
+                            return Err(error)
+                        }
+                        Ok(Some(copy)) => {
+                            opened = Some(copy);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                match opened {
                     Some(copy) => {
                         donors.push(copy);
                         guard_from_previous = true;
+                    }
+                    None if phone && !self.rotation.phone_without_old => {
+                        report.notes.push(
+                            "A cópia de segurança deste aparelho foi gravada com a senha anterior da pasta (ou está danificada) e ficou como estava: digite a senha anterior para que o trabalho dela entre.".to_owned(),
+                        );
+                        report.previous_asked.push(path.display().to_string());
+                        guard_held = true;
                     }
                     None => {
                         let aside = sharedfolder::keep_aside(path).with_context(|| {
@@ -6947,7 +7000,8 @@ impl Store {
                 && sharedfolder::schema_readable(h)
                 && (h.format >= sharedfolder::FORMAT_9) == nine_mode
         });
-        if guard_header.is_some() && !guard_trusted && !nine_mode && !promotion_on() {
+        if guard_header.is_some() && !guard_trusted && !nine_mode && !promotion_on() && !guard_held
+        {
             if let Some(path) = &guard_path {
                 let _ = std::fs::remove_file(path);
             }
@@ -7023,7 +7077,8 @@ impl Store {
                     || first_nine
                     || level_up
                     || guard_from_previous
-                    || guard_set_aside,
+                    || guard_set_aside
+                    || guard_held,
                 "A pasta ainda não recebeu a versão mais recente (revisão {} na pasta, {} neste computador). Espere a nuvem terminar de sincronizar e tente de novo.",
                 best.header.revision,
                 cfg.synced_revision
@@ -7114,7 +7169,7 @@ impl Store {
         // The guard copy joins the copies read (never as a folder, never in
         // place of an empty folder): its changes missing from the newest
         // copy are merged like any other.
-        let guard_missing = guard_path.is_some() && !guard_trusted;
+        let guard_missing = guard_path.is_some() && !guard_trusted && !guard_held;
         if let Some(copy) = guard {
             copies.push(copy);
             sharedfolder::sort_newest_first(&mut copies);
@@ -7293,7 +7348,7 @@ impl Store {
             first_write,
             joining,
             pure,
-            guard_path.as_deref(),
+            guard_path.as_deref().filter(|_| !guard_held),
             &preserve,
             &temp_path,
             reporter,

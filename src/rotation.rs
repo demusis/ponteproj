@@ -108,6 +108,9 @@ pub(crate) struct Session {
     /// No celular, "Continuar sem ela" nesta troca: o pendente selado com
     /// uma senha anterior que não veio fica à parte, sem ser lido (P4q, V5).
     pub(crate) phone_without_old: bool,
+    /// No celular, uma senha anterior digitada quando pedida: tentada ao
+    /// lado da última sincronizada, nunca no lugar dela.
+    pub(crate) phone_typed_old: Option<String>,
 }
 
 #[derive(Clone)]
@@ -350,6 +353,11 @@ impl Store {
     /// O celular: "Continuar sem ela" vale para a próxima troca (P4q, V5).
     pub fn phone_continue_without_previous(&mut self, on: bool) {
         self.rotation.phone_without_old = on;
+    }
+
+    /// O celular: a senha anterior digitada vale para a próxima troca.
+    pub fn phone_typed_previous(&mut self, typed: &str) {
+        self.rotation.phone_typed_old = (!typed.is_empty()).then(|| typed.to_owned());
     }
 
     /// Troca a senha da pasta para `nova`, até o ponto sem volta: uma troca
