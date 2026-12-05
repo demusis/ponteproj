@@ -862,3 +862,65 @@ fn f6_keep_mine_on_a_move_card_moves_the_item() {
         assert!(cards(store).is_empty(), "{:?}", reasons(store));
     }
 }
+
+/// Equipe: o cliente, sem rede, edita um registro manual, move-o para a
+/// Lixeira e o apaga de vez. A edição vira o cartão dela (o registro foi
+/// excluído no cliente); o "mover", que viu a versão dessa edição, não vira
+/// conflito de edição nem a purga "restaurado": ninguém mudou o registro no
+/// principal. O registro sai dos dois e só o cartão da edição fica.
+#[test]
+fn f6_team_move_after_an_own_refused_edit_is_not_an_edit_conflict() {
+    let mut t = crate::f3a2_tests::Team::new();
+    let fields = |text: &str| crate::manual::ManualFields {
+        kind: "ligacao".into(),
+        title: "Registro do principal".into(),
+        origin: "Setor A".into(),
+        document_date: String::new(),
+        text: text.into(),
+    };
+    let on_host = t
+        .host
+        .create_manual_document(&fields("Texto do principal"))
+        .unwrap()
+        .document_id;
+    t.client.sync_from_host(false).unwrap();
+    let count = |store: &Store| -> i64 {
+        store
+            .conn
+            .query_row("SELECT count(*) FROM documents", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = count(&t.host);
+    assert_eq!(count(&t.client), before);
+    let id = t
+        .client
+        .list_documents("")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.title == "Registro do principal")
+        .unwrap()
+        .id;
+    t.offline();
+    t.client
+        .update_manual_document(id, &fields("Texto escrito no cliente"))
+        .unwrap();
+    t.client.trash_item(doc(id)).unwrap();
+    t.client.purge_trash_item(doc(id)).unwrap();
+    t.online();
+    t.client.sync_from_host(false).unwrap();
+    assert!(
+        !exists(&t.host, "documents", on_host),
+        "apagado no principal"
+    );
+    for store in [&t.host, &t.client] {
+        assert_eq!(count(store), before - 1);
+    }
+    let said = reasons(&t.client);
+    assert!(
+        said.iter()
+            .all(|r| !r.contains(crate::intranet::EDIT_CONFLICT)
+                && !r.contains(crate::trash::PURGE_RESTORED)),
+        "{said:?}"
+    );
+    assert!(said.len() <= 1, "{said:?}");
+}

@@ -237,6 +237,10 @@ mod f6a_tests;
 mod fila_atomica_tests;
 /// The minimum format of each shared folder this device has seen (F2b).
 pub mod formatfloor;
+/// A folder of format 8: identities, what is received and the recent
+/// arrivals through an exchange without changes (tests only).
+#[cfg(test)]
+mod ident8_tests;
 /// Identities of the items (library schema 22).
 pub mod idents;
 /// The id sites of a change and the proof of each (F3).
