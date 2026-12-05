@@ -320,9 +320,26 @@ pub fn file_digest(path: &Path) -> Result<String> {
     Ok(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+thread_local! {
+    /// The copies this thread kept aside since the registry last took them
+    /// (P4s): registered as this device's own.
+    static KEPT: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The copies kept aside on this thread since the last call.
+pub(crate) fn take_kept() -> Vec<PathBuf> {
+    KEPT.with(|k| std::mem::take(&mut *k.borrow_mut()))
+}
+
 /// Keeps a copy that is about to be replaced: the same file, beside it, under
 /// a name that says it diverged. Returns where it went.
 pub fn keep_aside(path: &Path) -> Result<PathBuf> {
+    let aside = keep_aside_unrecorded(path)?;
+    KEPT.with(|k| k.borrow_mut().push(aside.clone()));
+    Ok(aside)
+}
+
+fn keep_aside_unrecorded(path: &Path) -> Result<PathBuf> {
     let aside = aside_path(path)?;
     if aside.exists() {
         // Kept by an earlier attempt (the folder could not be rewritten and

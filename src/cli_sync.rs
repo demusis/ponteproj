@@ -125,6 +125,18 @@ fn question(error: &str) -> Option<&str> {
     .iter()
     .find_map(|mark| error.strip_prefix(mark))
     .map(str::trim)
+    // The passwords a change of the folder's password asks for (P4s).
+    .or_else(|| {
+        [
+            crate::rotation::ASK_GUARD,
+            crate::rotation::ASK_OLD,
+            crate::rotation::ASK_NEW,
+            crate::rotation::ASK_TWICE,
+        ]
+        .iter()
+        .any(|ask| error.contains(ask))
+        .then_some(error)
+    })
 }
 
 /// The command on the library of `place`: creates the `--saida` file, takes

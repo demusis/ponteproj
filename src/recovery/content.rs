@@ -330,6 +330,7 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
     ),
     // P4s: the password that opens a copy kept aside (sealed text).
     entry("aside_copies", "password", ContentType::Text),
+    entry("aside_copies", "tried", ContentType::Text),
     entry(
         "item_versions",
         "payload",

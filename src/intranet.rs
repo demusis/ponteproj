@@ -107,6 +107,10 @@ pub struct IntranetConfig {
     /// Vazia quando não é guardada.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder_key_previous: String,
+    /// When the first exchange with `folder_key_previous` as the previous
+    /// one ended (P4s, D1): it stays at least 14 days after that.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder_key_previous_since: String,
     #[serde(default = "default_true")]
     pub remember_folder_key: bool,
     /// Stable identity of this computer in the folders (uuid).
@@ -181,6 +185,7 @@ impl IntranetConfig {
         if !copy.remember_folder_key {
             copy.folder_key.clear();
             copy.folder_key_previous.clear();
+            copy.folder_key_previous_since.clear();
         }
         copy
     }
@@ -220,6 +225,7 @@ impl Default for IntranetConfig {
             folder_files: Vec::new(),
             folder_key: String::new(),
             folder_key_previous: String::new(),
+            folder_key_previous_since: String::new(),
             remember_folder_key: true,
             folder_writer: uuid::Uuid::new_v4().simple().to_string(),
             folder_lineage: String::new(),
@@ -3003,6 +3009,16 @@ impl Store {
         if config.folder_key_previous == config.folder_key {
             config.folder_key_previous.clear();
         }
+        // P4s (D1): the date goes with the stored previous password, never
+        // with another.
+        config.folder_key_previous_since = previous
+            .as_ref()
+            .filter(|p| {
+                !config.folder_key_previous.is_empty()
+                    && p.folder_key_previous == config.folder_key_previous
+            })
+            .map(|p| p.folder_key_previous_since.clone())
+            .unwrap_or_default();
         let was_pending = previous.as_ref().is_some_and(|p| p.join_replaces_items);
         config.join_replaces_items = if !never_exchanged {
             false
@@ -6018,13 +6034,14 @@ impl Store {
         if let Some(last) = self.rotation.last_key.clone().filter(|last| {
             !phone
                 && !cfg.remember_folder_key
-                && self.rotation.previous_key.is_none()
                 && last != key
+                && self.rotation.previous_key.as_ref() != Some(last)
                 && self
                     .guard_copy_path()
                     .is_some_and(|g| matches!(crate::sharedfolder::read(&g, last), Ok(Some(_))))
         }) {
             self.rotation.previous_key = Some(last);
+            self.rotation.previous_since = None;
         }
         let before = self.rotation.rotated_to.take();
         let notes = self.rotation_before_exchange(cfg, key, reporter);
@@ -6049,13 +6066,14 @@ impl Store {
         // opens it, even when the exchange stopped; then the password that
         // left, once no local file needs it.
         let keys: Vec<String> = std::iter::once(key.to_owned())
-            .chain(self.previous_folder_key(cfg, key))
+            .chain(self.previous_folder_keys(cfg, key))
             .collect();
+        let kept = crate::sharedfolder::take_kept();
         let open = self.consulta.is_none()
             && !self.transport_off
             && cfg.mode == IntranetMode::SharedFolder
             && !key.is_empty();
-        let registered = open.then(|| self.register_aside_copies(cfg, key, &keys, false));
+        let registered = open.then(|| self.register_aside_copies(cfg, key, &keys, false, &kept));
         let mut report = report?;
         let (more, whole) = registered.transpose()?.unwrap_or_default();
         report.notes.extend(notes);
@@ -6104,16 +6122,16 @@ impl Store {
         // On the phone, the one the app gave (P4q): only for its own files.
         let previous_key = self.previous_folder_key(cfg, key);
         // On the phone, also one typed when asked: beside it, never instead.
-        let previous_keys: Vec<String> = previous_key
-            .iter()
-            .cloned()
-            .chain(
-                self.rotation
-                    .phone_typed_old
-                    .clone()
-                    .filter(|typed| phone && typed != key && previous_key.as_ref() != Some(typed)),
-            )
-            .collect();
+        // Every previous password at hand: typed and stored are both tried.
+        let previous_keys: Vec<String> =
+            self.previous_folder_keys(cfg, key)
+                .into_iter()
+                .chain(
+                    self.rotation.phone_typed_old.clone().filter(|typed| {
+                        phone && typed != key && previous_key.as_ref() != Some(typed)
+                    }),
+                )
+                .collect();
         // The phone's pending copies read with the password that left, and
         // the ones that open with no password it has (kept aside, unread).
         let mut from_previous: Vec<sharedfolder::Copy> = Vec::new();
@@ -6126,11 +6144,11 @@ impl Store {
         // P4s (m7): the copies kept aside before the registry that open with
         // the password that left, registered before the guard is written
         // again with this one.
-        if !previous_keys.is_empty() {
+        if !previous_keys.is_empty() && self.previous_is_fresh(cfg)? {
             let keys: Vec<String> = std::iter::once(key.to_owned())
                 .chain(previous_keys.iter().cloned())
                 .collect();
-            let (notes, _) = self.register_aside_copies(cfg, key, &keys, true)?;
+            let (notes, _) = self.register_aside_copies(cfg, key, &keys, true, &[])?;
             report.notes.extend(notes);
         }
         // What each file read starts with (magic and header, salt and nonce
@@ -7034,9 +7052,9 @@ impl Store {
                 let mut opened = None;
                 for old in &previous_keys {
                     match sharedfolder::read(path, old) {
-                        Err(error) if phone && crate::rotation::transient(&error) => {
-                            return Err(error)
-                        }
+                        // A read that failed now is tried again (as on the
+                        // phone), never taken for another password.
+                        Err(error) if crate::rotation::transient(&error) => return Err(error),
                         Ok(Some(copy)) => {
                             opened = Some(copy);
                             break;

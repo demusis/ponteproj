@@ -41,7 +41,16 @@ pub(crate) const ROTATION_PLAN_SQL: &str = "CREATE TABLE IF NOT EXISTS rotation_
 /// cada uma, selada como o resto do acervo; nula com "Guardar a senha"
 /// desligado (V5). Nunca vai no retrato, na cópia portátil nem nas
 /// exportações.
-pub(crate) const ASIDE_COPIES_SQL: &str = "CREATE TABLE IF NOT EXISTS aside_copies(path TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at TEXT NOT NULL, password BLOB);";
+/// `tried`: as impressões (seladas) das senhas já tentadas sem abrir, na
+/// versão `seen` (tamanho e data) do arquivo; `missing_since`: a primeira
+/// listagem que não o achou.
+pub(crate) const ASIDE_COPIES_SQL: &str = "CREATE TABLE IF NOT EXISTS aside_copies(path TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at TEXT NOT NULL, password BLOB, tried BLOB, seen TEXT, missing_since TEXT);";
+/// A senha anterior fica pelo menos isto depois da troca concluída (D1):
+/// uma gravação antiga que chega nesse tempo ainda é reconhecida.
+const PREVIOUS_DAYS: i64 = 14;
+/// Uma linha sai só com o arquivo ausente em duas listagens com isto entre
+/// elas.
+const MISSING_MINUTES: i64 = 10;
 /// A fase de um plano que passou do ponto sem volta.
 const COMMITTED: &str = "sem-volta";
 
@@ -123,6 +132,16 @@ pub(crate) struct Session {
     /// A senha da última troca concluída nesta sessão: com "Guardar a
     /// senha" desligado, vira a anterior quando outra é digitada (V5).
     pub(crate) last_key: Option<String>,
+    /// Quando a troca concluiu com `previous_key` como anterior (D1).
+    pub(crate) previous_since: Option<String>,
+}
+
+/// Uma linha do registro das cópias guardadas à parte.
+struct AsideRow {
+    has_password: bool,
+    tried: Vec<String>,
+    seen: String,
+    missing_since: String,
 }
 
 /// A guarda deste computador só abre com uma senha anterior que não está
@@ -407,135 +426,256 @@ impl Store {
             .transpose()
     }
 
-    /// Registra as cópias guardadas à parte (`-divergente-`) das pastas
-    /// configuradas e da guarda que ainda não estão no registro, com a
-    /// senha de `keys` que abre cada uma (só com "Guardar a senha" ligado),
-    /// e tira a linha da cópia comprovadamente ausente de um lugar
-    /// alcançável (P4s, RF22, V5). `old`: a primeira troca com a senha nova
-    /// (m7), quando uma cópia sem senha é tentada de novo e a que não abre é
-    /// dita. Devolve as notas e se tudo foi conferido.
+    /// O registro, pelo caminho.
+    fn aside_rows(&self) -> Result<std::collections::BTreeMap<String, AsideRow>> {
+        if !self.has_table("aside_copies")? {
+            return Ok(Default::default());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT path, password IS NOT NULL, tried, coalesce(seen,''), coalesce(missing_since,'') FROM aside_copies",
+        )?;
+        let rows = statement
+            .query_map([], |r| {
+                let tried: Option<Vec<u8>> = r.get(2)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    AsideRow {
+                        has_password: r.get(1)?,
+                        tried: tried
+                            .and_then(|t| crate::protection::unseal(&t).ok())
+                            .map(|t| {
+                                String::from_utf8_lossy(&t)
+                                    .split(',')
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        seen: r.get(3)?,
+                        missing_since: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Registra as cópias guardadas à parte deste aparelho: as que esta
+    /// troca guardou (`kept`) e as da família da guarda; com `scan_all` (o
+    /// passo 3 e a primeira troca com uma senha anterior recém-conhecida,
+    /// m7), também as `-divergente-` das pastas que abrem com uma de `keys`.
+    /// A senha que abre cada uma vai selada, só com "Guardar a senha" ligado
+    /// (V5; no celular a linha fica sem senha, limite aceito na 0.54, D2).
+    /// Uma linha sem senha é tentada de novo uma vez por senha e por versão
+    /// do arquivo. A linha sai só com o arquivo ausente em duas listagens
+    /// com 10 minutos entre elas, num lugar alcançável. Devolve as notas e
+    /// se tudo foi conferido.
     pub(crate) fn register_aside_copies(
         &self,
         cfg: &IntranetConfig,
         current: &str,
         keys: &[String],
-        old: bool,
+        scan_all: bool,
+        kept: &[PathBuf],
     ) -> Result<(Vec<String>, bool)> {
         self.conn.execute_batch(ASIDE_COPIES_SQL)?;
+        let remember = cfg.remember_folder_key;
+        let phone = self.folder_role == crate::formatfloor::FolderRole::Phone;
         let (mut notes, mut whole) = (Vec::new(), true);
-        let guard = self.guard_copy_path();
-        let mut places: Vec<(PathBuf, String)> = cfg
-            .folder_paths()
-            .iter()
-            .filter_map(|p| p.parent().map(|d| (d.to_path_buf(), String::new())))
-            .collect();
-        if let Some(guard) = &guard {
-            let stem = guard
-                .file_name()
-                .map(|n| n.to_string_lossy().replace(".ponte", ""));
-            places.extend(guard.parent().zip(stem).map(|(d, s)| (d.to_path_buf(), s)));
+        let rows = self.aside_rows()?;
+        let mut listed: std::collections::BTreeMap<PathBuf, Option<Vec<String>>> =
+            Default::default();
+        let mut list = |dir: &Path| {
+            listed
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| names_in(dir).ok())
+                .clone()
+        };
+        let aside = |n: &String| n.contains("-divergente-") && n.ends_with(".ponte");
+        let mut found: Vec<(PathBuf, bool)> = kept.iter().map(|p| (p.clone(), true)).collect();
+        let mut dirs: Vec<(PathBuf, String)> = Vec::new();
+        if let Some(guard) = self.guard_copy_path() {
+            let stem = guard.file_name().unwrap_or_default().to_string_lossy();
+            let prefix = format!("{}-divergente-", stem.trim_end_matches(".ponte"));
+            dirs.extend(guard.parent().map(|d| (d.to_path_buf(), prefix)));
         }
-        places.sort();
-        places.dedup();
-        let known: std::collections::BTreeMap<String, bool> =
-            self.aside_copy_paths()?.into_iter().collect();
-        let mut done = std::collections::BTreeSet::new();
-        for (dir, stem) in places {
-            let Ok(names) = names_in(&dir) else {
+        if scan_all {
+            dirs.extend(
+                cfg.folder_paths()
+                    .iter()
+                    .filter_map(|p| p.parent().map(|d| (d.to_path_buf(), String::new()))),
+            );
+        }
+        for (dir, prefix) in dirs {
+            let Some(names) = list(&dir) else {
                 whole = false;
                 continue;
             };
-            for name in names {
-                let ours = name.starts_with(&format!("{stem}-divergente-"))
-                    || (stem.is_empty() && name.contains("-divergente-"));
-                let path = dir.join(&name);
-                let key_of = path.display().to_string();
-                let retry = old && cfg.remember_folder_key && known.get(&key_of) == Some(&false);
-                if !ours
-                    || !name.ends_with(".ponte")
-                    || (known.contains_key(&key_of) && !retry)
-                    || !done.insert(key_of.clone())
-                {
-                    continue;
-                }
-                let (mut opened, mut failed) = (None, false);
-                for key in keys {
-                    #[cfg(test)]
-                    hooks::opened(&path);
-                    match sharedfolder::read_any(&path, key) {
-                        Ok(Some(_)) => {
-                            opened = Some(key.as_str());
-                            break;
-                        }
-                        Err(error) if transient(&error) => failed = true,
-                        _ => {}
+            let own = phone || !prefix.is_empty();
+            found.extend(
+                names
+                    .into_iter()
+                    .filter(|n| aside(n) && n.starts_with(&prefix))
+                    .map(|n| (dir.join(n), own)),
+            );
+        }
+        if remember {
+            found.extend(
+                rows.iter()
+                    .filter(|(_, r)| !r.has_password)
+                    .map(|(p, _)| (PathBuf::from(p), true)),
+            );
+        }
+        let mut done = std::collections::BTreeSet::new();
+        for (path, own) in found {
+            let key_of = path.display().to_string();
+            let row = rows.get(&key_of);
+            if !done.insert(key_of.clone()) || row.is_some_and(|r| r.has_password || !remember) {
+                continue;
+            }
+            let Some(seen) = signature(&path) else {
+                continue;
+            };
+            let mut tried: Vec<String> = row
+                .filter(|r| r.seen == seen)
+                .map(|r| r.tried.clone())
+                .unwrap_or_default();
+            let untried: Vec<&String> = keys
+                .iter()
+                .filter(|k| !tried.contains(&fingerprint(k)))
+                .collect();
+            if row.is_some() && untried.is_empty() {
+                continue;
+            }
+            let (mut opened, mut failed) = (None, false);
+            for key in &untried {
+                #[cfg(test)]
+                hooks::opened(&path);
+                match sharedfolder::read_any(&path, key) {
+                    Ok(Some(_)) => {
+                        opened = Some(key.as_str());
+                        break;
                     }
-                }
-                whole &= opened.is_some() || !failed;
-                if opened.is_none() && (retry || failed) {
-                    continue;
-                }
-                let sealed = opened
-                    .filter(|_| cfg.remember_folder_key)
-                    .map(|k| crate::protection::seal(k.as_bytes()))
-                    .transpose()?;
-                let reason = if name.contains("-guarda-divergente-") {
-                    "cópia de segurança deste aparelho"
-                } else if name.contains("pendente") {
-                    "cópia pendente do celular"
-                } else {
-                    "cópia da pasta"
-                };
-                self.conn.execute(
-                    "INSERT INTO aside_copies(path,reason,created_at,password) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(path) DO UPDATE SET password=excluded.password",
-                    rusqlite::params![key_of, reason, chrono::Utc::now().to_rfc3339(), sealed],
-                )?;
-                let shown = path.display();
-                match opened {
-                    Some(key) if key != current && sealed.is_some() => notes.push(format!("Uma cópia foi guardada à parte em {shown}. Ela abre com a senha que este computador guardou junto dela; não apague o acervo deste computador enquanto precisar dela. Essa senha só abre neste computador e neste usuário do Windows: um acervo restaurado em outro computador ou em outro usuário não a lê.")),
-                    Some(key) if key != current => notes.push(format!("Uma cópia foi guardada à parte em {shown}. Ela abre com a senha que a pasta tinha em {}; guarde essa senha.", written_on(&path))),
-                    None if old => notes.push(format!("A cópia guardada à parte em {shown} não abre com a senha atual nem com a anterior deste aparelho; a senha dela não foi registrada.")),
+                    Err(error) if transient(&error) => failed = true,
                     _ => {}
                 }
             }
+            whole &= opened.is_some() || !failed;
+            // Um arquivo preso agora, ou uma cópia de outro aparelho que não
+            // abre: nada registrado.
+            if opened.is_none() && (failed || !own) {
+                continue;
+            }
+            let sealed = opened
+                .filter(|_| remember)
+                .map(|k| crate::protection::seal(k.as_bytes()))
+                .transpose()?;
+            tried.extend(untried.iter().map(|k| fingerprint(k)));
+            let tried = (remember && opened.is_none())
+                .then(|| crate::protection::seal(tried.join(",").as_bytes()))
+                .transpose()?;
+            let name = key_of.as_str();
+            let reason = if name.contains("-guarda-divergente-") {
+                "cópia de segurança deste aparelho"
+            } else if name.contains("pendente") {
+                "cópia pendente do celular"
+            } else {
+                "cópia da pasta"
+            };
+            self.conn.execute(
+                "INSERT INTO aside_copies(path,reason,created_at,password,tried,seen) VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(path) DO UPDATE SET password=excluded.password, tried=excluded.tried, seen=excluded.seen",
+                rusqlite::params![key_of, reason, now_utc().to_rfc3339(), sealed, tried, seen],
+            )?;
+            if row.is_some() {
+                continue;
+            }
+            let shown = path.display();
+            match opened {
+                Some(key) if key != current && sealed.is_some() => notes.push(format!("Uma cópia foi guardada à parte em {shown}. Ela abre com a senha que este computador guardou junto dela; não apague o acervo deste computador enquanto precisar dela. Essa senha só abre neste computador e neste usuário do Windows: um acervo restaurado em outro computador ou em outro usuário não a lê.")),
+                Some(key) if key != current => notes.push(format!("Uma cópia foi guardada à parte em {shown}. Ela abre com a senha que a pasta tinha em {}; guarde essa senha.", written_on(&path))),
+                None if scan_all => notes.push(format!("A cópia guardada à parte em {shown} não abre com a senha atual nem com a anterior deste aparelho; a senha dela não foi registrada.")),
+                _ => {}
+            }
         }
-        // A linha sai só com o lugar alcançável e o arquivo ausente (V5).
-        for path in self
-            .aside_copy_paths()?
-            .into_iter()
-            .map(|(p, _)| PathBuf::from(p))
-        {
-            let reachable = path.parent().is_some_and(|d| std::fs::read_dir(d).is_ok());
-            let gone = std::fs::symlink_metadata(&path)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            if reachable && gone {
-                self.conn.execute(
-                    "DELETE FROM aside_copies WHERE path=?1",
-                    [path.display().to_string()],
-                )?;
+        // A linha sai só com o lugar alcançável e o arquivo ausente em duas
+        // listagens com 10 minutos entre elas (V5).
+        let now = now_utc();
+        for (key_of, row) in &rows {
+            let path = Path::new(key_of);
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let Some(names) = list(dir) else {
+                continue;
+            };
+            let present = names.iter().any(|n| name.eq_ignore_ascii_case(n.as_str()))
+                || std::fs::symlink_metadata(path).is_ok();
+            let since = chrono::DateTime::parse_from_rfc3339(&row.missing_since).ok();
+            let sql = if present {
+                (!row.missing_since.is_empty())
+                    .then_some("UPDATE aside_copies SET missing_since=NULL WHERE path=?1")
+            } else if let Some(since) = since {
+                (now.signed_duration_since(since) >= chrono::Duration::minutes(MISSING_MINUTES))
+                    .then_some("DELETE FROM aside_copies WHERE path=?1")
+            } else {
+                Some("UPDATE aside_copies SET missing_since=?2 WHERE path=?1")
+            };
+            if let Some(sql) = sql {
+                let mut statement = self.conn.prepare(sql)?;
+                if sql.contains("?2") {
+                    statement.execute(rusqlite::params![key_of, now.to_rfc3339()])?;
+                } else {
+                    statement.execute([key_of])?;
+                }
             }
         }
         hit("registro")?;
         Ok((notes, whole))
     }
 
+    /// Se a senha anterior acaba de ser conhecida: nenhuma troca concluída
+    /// com ela ainda (m7, a varredura de tudo).
+    pub(crate) fn previous_is_fresh(&self, cfg: &IntranetConfig) -> Result<bool> {
+        if self.rotation.previous_key.is_some() {
+            return Ok(self.rotation.previous_since.is_none());
+        }
+        // On the phone the previous password comes with each exchange and
+        // no date is kept: every exchange that has it is a first one.
+        let stored = self.load_intranet_config()?;
+        Ok(!cfg.folder_key_previous.is_empty() && stored.folder_key_previous_since.is_empty())
+    }
+
     /// Descarta a "senha da última sincronização" quando nenhum arquivo
-    /// local depende dela (P4s, RF22): sem troca de senha em curso, a guarda
-    /// regravada com a atual, e as cópias guardadas à parte todas
-    /// conferidas no registro (`whole`). Nunca por prazo; nunca no celular,
-    /// onde a senha anterior é do aplicativo (P4q).
+    /// local depende dela (P4s, RF22, D1): a troca terminou sem nada por
+    /// gravar nem por resolver, sem troca de senha em curso, com a guarda
+    /// regravada com a atual, com toda cópia à parte conferida e toda linha
+    /// sem senha já tentada com ela, e 14 dias depois da primeira troca
+    /// concluída com ela. A primeira troca concluída marca essa data. Nunca
+    /// no celular, onde a senha anterior é do aplicativo (P4q).
     pub(crate) fn drop_previous_when_unneeded(
         &mut self,
         cfg: &IntranetConfig,
         key: &str,
-        _report: &crate::intranet::FolderSyncReport,
+        report: &crate::intranet::FolderSyncReport,
         whole: bool,
     ) -> Result<()> {
+        if self.folder_role == crate::formatfloor::FolderRole::Phone {
+            return Ok(());
+        }
+        let now = now_utc();
+        let mut stored = self.load_intranet_config()?;
+        if self.rotation.previous_key.is_some() && self.rotation.previous_since.is_none() {
+            self.rotation.previous_since = Some(now.to_rfc3339());
+        }
+        if !stored.folder_key_previous.is_empty() && stored.folder_key_previous_since.is_empty() {
+            stored.folder_key_previous_since = now.to_rfc3339();
+            crate::intranet::write_intranet_config(&self.conn, &stored)?;
+        }
         if !whole
-            || self.folder_role == crate::formatfloor::FolderRole::Phone
             || self.rotation.finishing.is_some()
-            || self.previous_folder_key(cfg, key).is_none()
+            || !report.unwritten.is_empty()
+            || !report.preserve_failed.is_empty()
+            || !report.unsettled.is_empty()
             || (self.plan_table()?
                 && self
                     .conn
@@ -551,10 +691,35 @@ impl Store {
                 return Ok(());
             }
         }
-        self.rotation.previous_key = None;
-        let mut stored = self.load_intranet_config()?;
-        if !stored.folder_key_previous.is_empty() {
+        let rows = self.aside_rows()?;
+        let free = |previous: &str, since: &str| {
+            previous != key
+                && chrono::DateTime::parse_from_rfc3339(since).is_ok_and(|at| {
+                    now.signed_duration_since(at) >= chrono::Duration::days(PREVIOUS_DAYS)
+                })
+                && (!cfg.remember_folder_key
+                    || rows
+                        .values()
+                        .all(|r| r.has_password || r.tried.contains(&fingerprint(previous))))
+        };
+        let session = self.rotation.previous_key.clone().unwrap_or_default();
+        if !session.is_empty()
+            && free(
+                &session,
+                self.rotation.previous_since.as_deref().unwrap_or(""),
+            )
+        {
+            self.rotation.previous_key = None;
+            self.rotation.previous_since = None;
+        }
+        if !stored.folder_key_previous.is_empty()
+            && free(
+                &stored.folder_key_previous,
+                &stored.folder_key_previous_since,
+            )
+        {
             stored.folder_key_previous.clear();
+            stored.folder_key_previous_since.clear();
             crate::intranet::write_intranet_config(&self.conn, &stored)?;
         }
         Ok(())
@@ -875,7 +1040,7 @@ impl Store {
         if let Some(old) = old_key.as_deref() {
             let cfg = self.load_intranet_config()?;
             notes = self
-                .register_aside_copies(&cfg, new_key, &[old.to_owned(), key.to_owned()], true)?
+                .register_aside_copies(&cfg, new_key, &[old.to_owned(), key.to_owned()], true, &[])?
                 .0;
         }
         self.raise_floor(
@@ -912,8 +1077,10 @@ impl Store {
         if let Some(old) = old_key.as_deref().filter(|o| *o != new_key) {
             if !cfg.remember_folder_key {
                 self.rotation.previous_key = Some(old.to_owned());
+                self.rotation.previous_since = None;
             } else if cfg.folder_key != new_key {
                 cfg.folder_key_previous = old.to_owned();
+                cfg.folder_key_previous_since.clear();
                 cfg.folder_key = new_key.to_owned();
                 crate::intranet::write_intranet_config(&self.conn, &cfg)?;
             }
@@ -993,6 +1160,7 @@ impl Store {
                     self.rotation.typed_old = Some(old.to_owned());
                 } else {
                     self.rotation.previous_key = Some(old.to_owned());
+                    self.rotation.previous_since = None;
                 }
             }
             None => {
@@ -1000,7 +1168,12 @@ impl Store {
                 self.rotation.guard_without_old = true;
             }
         }
-        self.resume_folder_rotation(cfg, key, None, reporter)
+        // "Continuar sem ela" vale só para a troca em que foi escolhida.
+        let resumed = self.resume_folder_rotation(cfg, key, None, reporter);
+        if resumed.is_err() {
+            self.rotation.guard_without_old = false;
+        }
+        resumed
     }
 
     /// A configuração depois que a senha passou à nova: a gravada, com a
@@ -1278,6 +1451,27 @@ impl Store {
 
     /// A senha que saiu, para os arquivos deste aparelho (e, na finalização,
     /// para os nomes anteriores da pasta); `None` quando é a mesma.
+    /// Todas as senhas anteriores à mão, para os arquivos deste aparelho: a
+    /// da finalização, a da sessão (digitada ou da última troca) e a
+    /// guardada, sem repetir, nunca a atual.
+    pub(crate) fn previous_folder_keys(&self, cfg: &IntranetConfig, key: &str) -> Vec<String> {
+        let finishing = self.rotation.finishing.as_ref();
+        let mut keys: Vec<String> = Vec::new();
+        for k in [
+            finishing.and_then(|f| f.old_key.clone()),
+            self.rotation.previous_key.clone(),
+            Some(cfg.folder_key_previous.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !k.is_empty() && k != key && !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        keys
+    }
+
     pub(crate) fn previous_folder_key(&self, cfg: &IntranetConfig, key: &str) -> Option<String> {
         let finishing = self.rotation.finishing.as_ref();
         finishing
@@ -1352,6 +1546,32 @@ fn forgotten_since(written_at: &str) -> Option<String> {
     let now = chrono::Utc::now() + chrono::Duration::days(clock_days());
     (now.signed_duration_since(at) > chrono::Duration::days(FORGOTTEN_DAYS))
         .then(|| at.format("%d/%m/%Y").to_string())
+}
+
+/// Agora, no relógio dos testes adiantado quando eles pedem.
+fn now_utc() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::days(clock_days())
+}
+
+/// A impressão de uma senha, para saber que ela já foi tentada (guardada
+/// selada no registro).
+fn fingerprint(password: &str) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("ponte-registro-de-copias\0{password}").as_bytes(),
+    );
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A versão do arquivo em `path` (tamanho e data); `None` se não está lá.
+fn signature(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(format!("{}:{at}", meta.len()))
 }
 
 /// A data (dd/mm/aaaa) em que a cópia em `path` foi gravada, pelo
