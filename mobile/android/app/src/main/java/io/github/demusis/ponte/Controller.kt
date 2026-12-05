@@ -1808,13 +1808,20 @@ internal object Controller {
     var recentArrivals by mutableStateOf(RecentArrivalsState())
         private set
 
-    private fun refreshRecentArrivals(all: Boolean = recentArrivals.all) {
-        SyncRunner.background({ Api.recentArrivals(RecentArrivalsRules.limit(all), all) }, { recentArrivals = it }, { },
-            fail = "Não foi possível ler as alterações recentes.")
+    /** "Ver todas" está ligado: guardado na hora do toque, para uma leitura em andamento não o desfazer. */
+    private var recentAll = false
+
+    private fun refreshRecentArrivals() {
+        val all = recentAll
+        SyncRunner.background({ Api.recentArrivals(RecentArrivalsRules.limit(all), all) }, { recentArrivals = it },
+            { recentArrivals = RecentArrivalsState() }, fail = "Não foi possível ler as alterações recentes.")
     }
 
     /** "Ver todas" e "Ver só as últimas 50". */
-    fun setRecentAll(all: Boolean) = refreshRecentArrivals(all)
+    fun setRecentAll(all: Boolean) {
+        recentAll = all
+        refreshRecentArrivals()
+    }
 
     /** "Abrir" numa linha: o registro ou a tarefa, se ainda existem. */
     fun openRecentArrival(row: RecentArrival) {
@@ -1940,7 +1947,9 @@ internal object Controller {
         refreshWeek()
         refreshRisks()
         refreshRenumberNotices()
-        refreshRecentArrivals()
+        // Só quem está em Ajustes lê a lista; fora de lá ela é descartada.
+        if (RecentArrivalsRules.shouldRead(Route.Settings in stack)) refreshRecentArrivals()
+        else if (recentArrivals.rows.isNotEmpty()) recentArrivals = RecentArrivalsState()
         refreshRefused()
         Intake.resumePending()
         SyncRunner.background({
@@ -2808,6 +2817,8 @@ internal object Controller {
     fun openSettings() {
         if (Route.Settings in stack) return
         stack.add(Route.Settings)
+        recentAll = false
+        recentArrivals = RecentArrivalsState()
         refreshRecentArrivals()
         nameField = null
         noticeDenied = false

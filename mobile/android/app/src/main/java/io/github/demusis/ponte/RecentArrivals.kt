@@ -46,6 +46,16 @@ internal object RecentArrivalsRules {
     const val SEE_ALL = "Ver todas"
     const val SEE_FEWER = "Ver só as últimas 50"
     private const val FEW = 50
+
+    /** A lista só é lida com Ajustes aberto: até 1.001 linhas seladas não se releem a cada gravação. */
+    fun shouldRead(settingsOpen: Boolean) = settingsOpen
+
+    /** O botão do rodapé do cartão, ou nulo quando não há o que mostrar. */
+    fun footer(state: RecentArrivalsState): String? = when {
+        state.all -> SEE_FEWER
+        state.more -> SEE_ALL
+        else -> null
+    }
     private const val MANY = 1000
 
     fun limit(all: Boolean) = if (all) MANY else FEW
@@ -82,11 +92,7 @@ internal fun RecentArrivalsCard(state: RecentArrivalsState, onAll: (Boolean) -> 
                     }
                 }
             }
-            if (state.all) {
-                TextAction(RecentArrivalsRules.SEE_FEWER, { onAll(false) })
-            } else if (state.more) {
-                TextAction(RecentArrivalsRules.SEE_ALL, { onAll(true) })
-            }
+            RecentArrivalsRules.footer(state)?.let { TextAction(it, { onAll(!state.all) }) }
         }
     }
 }

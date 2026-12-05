@@ -48,7 +48,7 @@ pub enum Event {
 }
 
 impl Event {
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::New => "new",
             Self::Changed => "changed",

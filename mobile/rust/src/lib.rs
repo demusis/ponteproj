@@ -646,7 +646,7 @@ fn recent_arrivals_json(store: &Store, limit: usize) -> Result<Value> {
             json!({
                 "id": row.id,
                 "kind": row.kind,
-                "event": format!("{:?}", row.event).to_lowercase(),
+                "event": row.event.key(),
                 "text": row.words(),
                 "open_id": if open { store.recent_arrival_row(row).unwrap_or(0) } else { 0 },
             })
