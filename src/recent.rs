@@ -320,7 +320,12 @@ pub(crate) fn before(
         return Ok(None);
     }
     let state = read_state(conn)?;
-    if state.is_empty() {
+    // Without a document or a task that has an identity there is nothing to
+    // compare (a project or a category alone is not enough).
+    if !state
+        .keys()
+        .any(|(kind, _)| kind == "document" || kind == "task")
+    {
         return Ok(None);
     }
     let idents: BTreeSet<(&str, &str)> = snapshot

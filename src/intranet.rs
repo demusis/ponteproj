@@ -3882,6 +3882,9 @@ impl Store {
         S: FnOnce(&Store) -> Result<()>,
         H: FnOnce(&rusqlite::Transaction) -> Result<()>,
     {
+        // What this computer owes the list, taken at once: it never outlives
+        // this call, however it ends.
+        let own = self.arrivals_own.take();
         // A copy without identities is what Ponte 0.51 shows: what it shows
         // as current stays current here (review F3.1a-i, finding 4).
         let kept;
@@ -4004,7 +4007,6 @@ impl Store {
         // follows, before anything is removed (P6a). Only the library the
         // person works in keeps the list.
         let listing = (notices && !lazy).then(|| crate::recent::before(&tx, snapshot, same_epoch));
-        let own = self.arrivals_own.take();
         // The id floor of each table, before anything is removed (adendo §4).
         let floor = crate::idents::id_floor(&tx)?;
         // What the space of numbers and a proof of deletion compare with.
