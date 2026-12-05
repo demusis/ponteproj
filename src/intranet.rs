@@ -5999,6 +5999,11 @@ impl Store {
         };
         let mut report = self.sync_with_folders_inner(cfg, key, allow_replace, reporter)?;
         report.notes.extend(notes);
+        // The phone's guard copies kept aside that this exchange settled:
+        // asked no more (the copies stay where they are).
+        for marker in &report.held_settled {
+            let _ = std::fs::remove_file(marker);
+        }
         #[cfg(test)]
         crate::idents::test_support::check_f1_step(&self.conn, "uma troca pela pasta");
         Ok(report)
@@ -6933,12 +6938,12 @@ impl Store {
         // earlier destination. Only a guard of an earlier destination is
         // opened to see it.
         // On the phone (P4q), a guard that opens with no password at hand
-        // may be the only holder of some work: it is neither set aside,
-        // removed nor written again until it opens or the person chooses
-        // "Continuar sem ela"; the app asks for the previous password.
+        // may be the only holder of some work: an unread byte copy of it is
+        // kept beside it, with a marker, and asked for until it opens or the
+        // person chooses "Continuar sem ela"; the guard itself is written
+        // again, so the phone's new writes stay covered.
         let mut guard_from_previous = false;
         let mut guard_set_aside = false;
-        let mut guard_held = false;
         if let (Some(path), Some(h)) = (&guard_path, &guard_header) {
             let sealed_before = h.lineage == lineage
                 && h.format >= sharedfolder::FORMAT_9
@@ -6964,12 +6969,22 @@ impl Store {
                         donors.push(copy);
                         guard_from_previous = true;
                     }
-                    None if phone && !self.rotation.phone_without_old => {
-                        report.notes.push(
-                            "A cópia de segurança deste aparelho foi gravada com a senha anterior da pasta (ou está danificada) e ficou como estava: digite a senha anterior para que o trabalho dela entre.".to_owned(),
-                        );
-                        report.previous_asked.push(path.display().to_string());
-                        guard_held = true;
+                    None if phone => {
+                        let aside = sharedfolder::keep_aside(path).with_context(|| {
+                            "A cópia de segurança deste aparelho, gravada com outra senha da pasta, não pôde ser guardada à parte; nada foi substituído.".to_owned()
+                        })?;
+                        let marker = held_marker(&aside);
+                        if !marker.is_file() {
+                            std::fs::write(&marker, b"").with_context(|| {
+                                format!(
+                                    "Não foi possível gravar {}; nada foi substituído.",
+                                    marker.display()
+                                )
+                            })?;
+                        }
+                        // The rollback wait is skipped only for the move to
+                        // a new destination, never within one.
+                        guard_set_aside = at_destination && h.destino < destino;
                     }
                     None => {
                         let aside = sharedfolder::keep_aside(path).with_context(|| {
@@ -6983,6 +6998,61 @@ impl Store {
                     }
                 }
                 guard_header = None;
+            }
+        }
+        // On the phone, the guard's copies kept aside and still asked for,
+        // found by their marker (the question outlives the app).
+        let mut held_asides: Vec<PathBuf> = Vec::new();
+        for aside in guard_path
+            .as_deref()
+            .filter(|_| phone)
+            .map(held_copies)
+            .unwrap_or_default()
+        {
+            let marker = held_marker(&aside).display().to_string();
+            if self.rotation.phone_without_old {
+                report.held_settled.push(marker);
+                report.notes.push(format!(
+                    "A cópia de segurança deste aparelho guardada em {} foi gravada com uma senha anterior da pasta (ou está danificada); ela fica guardada ali, sem ser lida. O que só ela tinha não entrou.",
+                    aside.display()
+                ));
+                continue;
+            }
+            let mut opened = None;
+            for old in &previous_keys {
+                match sharedfolder::read(&aside, old) {
+                    Err(error) if crate::rotation::transient(&error) => return Err(error),
+                    Ok(Some(copy)) => {
+                        opened = Some(copy);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match opened {
+                Some(copy)
+                    if copy.header.lineage == lineage
+                        && copy.header.format >= sharedfolder::FORMAT_9 =>
+                {
+                    // A donor (Q6), read where it lies, never archived again.
+                    held_asides.push(aside.clone());
+                    report.held_settled.push(marker);
+                    donors.push(copy);
+                }
+                Some(_) => {
+                    report.held_settled.push(marker);
+                    report.notes.push(format!(
+                        "A cópia de segurança deste aparelho guardada em {} abre com a senha anterior da pasta, mas não é deste acervo; ela fica guardada ali e não foi usada.",
+                        aside.display()
+                    ));
+                }
+                None => {
+                    report.previous_asked.push(aside.display().to_string());
+                    report.notes.push(format!(
+                        "A cópia de segurança deste aparelho foi gravada com a senha anterior da pasta (ou está danificada); ela está guardada em {}: digite a senha anterior para que o trabalho dela entre.",
+                        aside.display()
+                    ));
+                }
             }
         }
         // The folder's file is one this build no longer writes (an 8 with
@@ -7000,8 +7070,7 @@ impl Store {
                 && sharedfolder::schema_readable(h)
                 && (h.format >= sharedfolder::FORMAT_9) == nine_mode
         });
-        if guard_header.is_some() && !guard_trusted && !nine_mode && !promotion_on() && !guard_held
-        {
+        if guard_header.is_some() && !guard_trusted && !nine_mode && !promotion_on() {
             if let Some(path) = &guard_path {
                 let _ = std::fs::remove_file(path);
             }
@@ -7077,8 +7146,7 @@ impl Store {
                     || first_nine
                     || level_up
                     || guard_from_previous
-                    || guard_set_aside
-                    || guard_held,
+                    || guard_set_aside,
                 "A pasta ainda não recebeu a versão mais recente (revisão {} na pasta, {} neste computador). Espere a nuvem terminar de sincronizar e tente de novo.",
                 best.header.revision,
                 cfg.synced_revision
@@ -7169,7 +7237,7 @@ impl Store {
         // The guard copy joins the copies read (never as a folder, never in
         // place of an empty folder): its changes missing from the newest
         // copy are merged like any other.
-        let guard_missing = guard_path.is_some() && !guard_trusted && !guard_held;
+        let guard_missing = guard_path.is_some() && !guard_trusted;
         if let Some(copy) = guard {
             copies.push(copy);
             sharedfolder::sort_newest_first(&mut copies);
@@ -7336,6 +7404,7 @@ impl Store {
             left_out,
             old_key_copies,
             unread,
+            held_asides,
         };
         let result = self.reconcile_with_folders(
             cfg,
@@ -7348,7 +7417,7 @@ impl Store {
             first_write,
             joining,
             pure,
-            guard_path.as_deref().filter(|_| !guard_held),
+            guard_path.as_deref(),
             &preserve,
             &temp_path,
             reporter,
@@ -7399,6 +7468,7 @@ impl Store {
             left_out,
             old_key_copies,
             unread,
+            held_asides,
         } = plan;
         // Before any number is given: what every copy read gave (RF3).
         let marks = crate::renumber::pass_marks(copies, &foreign, &donors, &left_out);
@@ -8891,7 +8961,11 @@ impl Store {
             // A 9 below the floor's level was a target: kept aside (and
             // rewritten) by the step above, before it was replaced.
             let rewritten = targets.contains(&donor.path);
-            if at_folder || rewritten || guard_path == Some(donor.path.as_path()) {
+            if at_folder
+                || rewritten
+                || guard_path == Some(donor.path.as_path())
+                || held_asides.contains(&donor.path)
+            {
                 continue;
             }
             let aside = sharedfolder::keep_aside(&donor.path).with_context(|| {
@@ -14009,6 +14083,39 @@ struct FolderPlan {
     old_key_copies: Vec<PathBuf>,
     /// Earlier names the plan could not read, kept aside unread (§7.2).
     unread: Vec<PathBuf>,
+    /// The phone's guard copies kept aside, read as donors where they lie
+    /// (P4q): never archived again.
+    held_asides: Vec<PathBuf>,
+}
+
+/// The marker beside a phone's guard copy kept aside: while it is there,
+/// the copy is asked for (P4q).
+fn held_marker(aside: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.pedir", aside.display()))
+}
+
+/// The phone's guard copies kept aside beside `guard` and still asked for.
+fn held_copies(guard: &std::path::Path) -> Vec<PathBuf> {
+    let stem = guard
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let prefix = format!("{stem}-divergente-");
+    let Some(entries) = guard.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".ponte"))
+                && held_marker(path).is_file()
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// Whether a folder exchange may promote the folder to the shared file of

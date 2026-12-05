@@ -8523,10 +8523,19 @@ dia 2026-12-26 Recesso do celular
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("celular.sqlite3-guarda-divergente-"))
+            .filter(|n| n.starts_with("celular.sqlite3-guarda-divergente-") && n.ends_with(".ponte"))
             .collect();
         names.sort();
         names
+    }
+
+    /// How many of the guard's copies kept aside hold `bytes`, and how many
+    /// are still asked for (their markers).
+    fn held_count(dir: &Path, bytes: &[u8]) -> (usize, usize) {
+        let names = guard_asides(dir);
+        let twins = names.iter().filter(|n| std::fs::read(dir.join(n)).unwrap() == bytes).count();
+        let asked = names.iter().filter(|n| dir.join(format!("{n}.pedir")).is_file()).count();
+        (twins, asked)
     }
 
     /// The phone's guard copy sealed with the password that left, when the
@@ -8563,9 +8572,11 @@ dia 2026-12-26 Recesso do celular
                 .unwrap_or_else(|e| panic!("{typed}: {e:#}"));
             assert_eq!(answer["asks_previous"], json!(true), "{typed}: {answer}");
             assert_eq!(std::fs::read(&aside).ok().as_ref(), Some(&kept), "{typed}: {answer}");
-            assert_eq!(guard_asides(&dir.0), vec![aside_name.clone()], "{typed}: {answer}");
+            assert_eq!(held_count(&dir.0, &kept), (1, 1), "{typed}: {answer}");
             assert!(answer["notes"].to_string().contains("ou está danificada"), "{answer}");
             assert_eq!(std::fs::read(&spoiled).unwrap(), body);
+            // What the phone wrote is what Drive serves next.
+            std::fs::copy(&work, &g4).unwrap();
         }
         // The guard was written again with this password.
         assert_ne!(std::fs::read(&guard).unwrap(), kept);
@@ -8578,7 +8589,8 @@ dia 2026-12-26 Recesso do celular
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(answer["asks_previous"], json!(true), "{answer}");
         assert!(answer["notes"].to_string().contains(&aside_name), "{answer}");
-        assert_eq!(guard_asides(&dir.0), vec![aside_name.clone()], "{answer}");
+        assert_eq!(held_count(&dir.0, &kept), (1, 1), "{answer}");
+        std::fs::copy(&work, &g4).unwrap();
         // "Continuar sem ela": the copies stay aside as they were, unread,
         // and are not asked for again.
         std::fs::copy(&g4, &work).unwrap();
@@ -8587,10 +8599,11 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(answer["asks_previous"], json!(false), "{answer}");
         assert_eq!(std::fs::read(&aside).unwrap(), kept, "{answer}");
         assert_eq!(std::fs::read(ponteproj::sharedfolder::aside_path(&spoiled).unwrap()).unwrap(), body);
-        std::fs::copy(&g4, &work).unwrap();
+        std::fs::copy(&work, &g4).unwrap();
         let answer = sync_paths_with(&mut phone, &work_s, "", NEW, "", "", false).unwrap();
         assert_eq!(answer["asks_previous"], json!(false), "{answer}");
         assert_eq!(std::fs::read(&aside).unwrap(), kept, "{answer}");
+        assert_eq!(held_count(&dir.0, &kept), (1, 0), "{answer}");
     }
 
     /// While the guard's question stays unanswered, the phone goes on at
@@ -8604,6 +8617,7 @@ dia 2026-12-26 Recesso do celular
         let _reset = ResetHolidays;
         let dir = Dir::new();
         let (mut phone, _g3, g4, _pending) = rotated_with_pending(&dir.0);
+        let held = ponteproj::sharedfolder::aside_path(&dir.0.join("celular.sqlite3-guarda.ponte")).unwrap();
         let work = dir.0.join("work-g4.ponte");
         let work_s = work.display().to_string();
         let exchange = |phone: &mut Store, typed: &str| {
@@ -8645,7 +8659,20 @@ dia 2026-12-26 Recesso do celular
         let answer = exchange(&mut phone, KEY);
         assert_eq!(answer["asks_previous"], json!(false), "{answer}");
         assert_eq!(exchange(&mut phone, "")["asks_previous"], json!(false));
-        assert_eq!(guard_asides(&dir.0).iter().filter(|n| n.ends_with(".ponte")).count(), 1);
+        // The copy kept aside stays, once; nothing is asked any more (the
+        // stale exchange may have kept the guard aside too, as always).
+        assert!(held.is_file());
+        let names: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".pedir")), "{names:?}");
+        let held_bytes = std::fs::read(&held).unwrap();
+        let twins = guard_asides(&dir.0)
+            .iter()
+            .filter(|n| std::fs::read(dir.0.join(n)).unwrap() == held_bytes)
+            .count();
+        assert_eq!(twins, 1, "{names:?}");
     }
 
     /// A pending copy that opens with the previous password but is of
