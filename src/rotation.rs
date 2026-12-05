@@ -137,6 +137,10 @@ pub(crate) struct Session {
     /// Se a varredura de tudo desta troca alcançou cada lugar (m7): só
     /// então a data da senha anterior é marcada.
     pub(crate) scanned: bool,
+    /// As cópias de espelho de outro aparelho que não abriram: por
+    /// caminho, a versão (tamanho:mtime) e as senhas já tentadas nela.
+    pub(crate) foreign_tried:
+        std::cell::RefCell<std::collections::BTreeMap<String, (String, Vec<String>)>>,
 }
 
 /// Uma linha do registro das cópias guardadas à parte.
@@ -543,6 +547,13 @@ impl Store {
             let mut tried: Vec<String> = row
                 .filter(|r| r.seen == seen)
                 .map(|r| r.tried.clone())
+                .or_else(|| {
+                    let foreign = self.rotation.foreign_tried.borrow();
+                    foreign
+                        .get(&key_of)
+                        .filter(|(s, _)| !own && *s == seen)
+                        .map(|(_, t)| t.clone())
+                })
                 .unwrap_or_default();
             let untried: Vec<&String> = keys
                 .iter()
@@ -568,6 +579,11 @@ impl Store {
             // Um arquivo preso agora, ou uma cópia de outro aparelho que não
             // abre: nada registrado.
             if opened.is_none() && (failed || !own) {
+                if !failed {
+                    tried.extend(untried.iter().map(|k| fingerprint(k)));
+                    let mut foreign = self.rotation.foreign_tried.borrow_mut();
+                    foreign.insert(key_of, (seen, tried));
+                }
                 continue;
             }
             let sealed = opened
@@ -587,6 +603,12 @@ impl Store {
                 "cópia da pasta"
             };
             hit("antes-do-registro")?;
+            // "Guardar a senha" desligado no meio desta troca: nada selado.
+            let (sealed, tried) = if remember && !self.load_intranet_config()?.remember_folder_key {
+                (None, None)
+            } else {
+                (sealed, tried)
+            };
             self.conn.execute(
                 "INSERT INTO aside_copies(path,reason,created_at,password,tried,seen) VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(path) DO UPDATE SET password=excluded.password, tried=excluded.tried, seen=excluded.seen",
@@ -1160,7 +1182,9 @@ impl Store {
                 }
                 Err(error) if error.is::<sharedfolder::ChangedMeanwhile>() => {}
                 Err(error) => {
-                    let _ = self.register_kept(&self.config_after_rotation(new_key)?, new_key);
+                    if let Ok(cfg) = self.config_after_rotation(new_key) {
+                        let _ = self.register_kept(&cfg, new_key);
+                    }
                     return Err(error);
                 }
             }
