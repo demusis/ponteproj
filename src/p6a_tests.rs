@@ -360,3 +360,56 @@ fn p6_trimmed_at_1000() {
     assert_eq!(rows.len(), 1000, "{}", rows.len());
     assert!(rows[0].words().contains("Última"), "{}", rows[0].words());
 }
+
+/// Revisão 1: no modo conectado, o que o cliente fez e o computador principal
+/// devolve junto com o retrato não é chegada; o que o anfitrião fez no mesmo
+/// retrato é.
+#[test]
+fn p6_team_client_own_changes_are_not_arrivals() {
+    let mut team = Team::new();
+    task(&mut team.host, "Do anfitrião");
+    let id = task(&mut team.client, "Do cliente");
+    retitle(&mut team.client, id, "Do cliente, revista");
+    team.client
+        .create_manual_document(&fields("Registro do cliente"))
+        .unwrap();
+    let rows = list(&team.client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].words().contains("Do anfitrião"), "{rows:?}");
+    assert!(rows[0].words().contains("por ANFITRIAO"));
+}
+
+/// Revisão 2: um acervo que já sincronizou mas ainda não tem identidades (o
+/// principal acabou de passar a mandá-las) não lista todo o conteúdo como novo.
+#[test]
+fn p6_library_without_identities_lists_nothing() {
+    let mut w = world();
+    task(&mut w.a, "Uma tarefa");
+    w.b.conn.execute_batch("DELETE FROM item_ident").unwrap();
+    adopt(&mut w.b, &exported(&w.a));
+    assert!(list(&w.b).is_empty(), "{:?}", list(&w.b));
+}
+
+/// Revisão 8: projetos e categorias também chegam.
+#[test]
+fn p6_projects_and_categories_are_listed() {
+    let mut w = world();
+    w.b.save_project(&crate::projects::Project::new("Obra X"))
+        .unwrap();
+    w.b.save_category(&crate::categories::Category::new("Urgente", 1))
+        .unwrap();
+    w.b_to_a();
+    let words: Vec<String> = list(&w.a).iter().map(|a| a.words()).collect();
+    assert!(
+        words.iter().any(|w| w.contains("Projeto “Obra X”")
+            && w.contains("novo")
+            && w.contains("por Servidor B")),
+        "{words:?}"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|w| w.contains("Categoria “Urgente”") && w.contains("novo")),
+        "{words:?}"
+    );
+}
