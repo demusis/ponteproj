@@ -13985,6 +13985,8 @@ pub struct FolderSyncReport {
     /// This exchange moved the folder to the shared file of format 9.
     pub promoted: bool,
     /// An old name changed between its reading and its stub (§7.2, step 5).
+    /// How many changes of other devices arrived in this exchange (P6a).
+    pub arrivals: usize,
     pub stub_changed: bool,
 }
 

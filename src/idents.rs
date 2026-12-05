@@ -1870,6 +1870,8 @@ pub mod hooks {
         /// The next adoption of a team client's exchange (after its queue was
         /// sent) fails before it begins.
         pub static FAIL_TEAM_ADOPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The next list of recent arrivals (P6a) fails after its first row.
+        pub static FAIL_ARRIVALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Runs once in this thread right before the transaction of the
         /// next import (`import_capture_core`), on the library it writes:
         /// after whatever resolved the import's record, before it is

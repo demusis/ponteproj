@@ -79,7 +79,7 @@ const Y: &str = "SEFAZ-PRO-2026/07002";
 /// A, B and A exchange, each holds the other's item at the number its own
 /// has (42 is X on A and Y on B). Answers (dir, A, B, the number both
 /// made their item at).
-fn crossed() -> (tempfile::TempDir, Store, Store, i64) {
+pub(crate) fn crossed() -> (tempfile::TempDir, Store, Store, i64) {
     let (dir, _path, mut a, mut b) = two();
     assert!(mapped(&a) && mapped(&b), "both libraries are mapped");
     let x = a
