@@ -378,6 +378,9 @@ pub struct Store {
     /// True while concluding the tasks of joined documents, so the nested
     /// saves do not start cascades of their own.
     pub(crate) cascade_suppressed: bool,
+    /// What the last adoption did with the list of recent arrivals (P6a):
+    /// read once by the exchange that asked for it.
+    pub(crate) arrivals_outcome: Option<crate::recent::Outcome>,
     /// Human-readable results of the last cascade, drained by the UI.
     pub(crate) cascade_notes: Vec<String>,
     /// Results of expensive reads (every row is unsealed with DPAPI), kept
@@ -1008,6 +1011,7 @@ fn lazy_tables_step(tx: &Connection) -> Result<()> {
         CARRY_LOG_SQL,
         GONE_DOCUMENTS_SQL,
         crate::rotation::ROTATION_PLAN_SQL,
+        crate::recent::RECENT_ARRIVALS_SQL,
     ] {
         tx.execute_batch(sql)?;
     }
@@ -1239,6 +1243,7 @@ impl Store {
             host_unreachable_until: None,
             host_level: None,
             cascade_suppressed: false,
+            arrivals_outcome: None,
             cascade_notes: Vec::new(),
             read_cache: Default::default(),
             transport_off: true,
@@ -1400,6 +1405,7 @@ impl Store {
             host_unreachable_until: None,
             host_level: None,
             cascade_suppressed: false,
+            arrivals_outcome: None,
             cascade_notes: Vec::new(),
             read_cache: Default::default(),
             transport_off: false,

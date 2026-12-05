@@ -4000,6 +4000,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Whether the marks of exclusion here stay beside the copy's (F4c).
         let same_epoch = crate::purge_marks::same_epoch(&tx, snapshot)?;
+        // What this library holds of the items the list of recent arrivals
+        // follows, before anything is removed (P6a). Only the library the
+        // person works in keeps the list.
+        let listing = (notices && !lazy).then(|| crate::recent::before(&tx, snapshot, same_epoch));
         // The id floor of each table, before anything is removed (adendo §4).
         let floor = crate::idents::id_floor(&tx)?;
         // What the space of numbers and a proof of deletion compare with.
@@ -4448,10 +4452,12 @@ impl Store {
         finish(&tx)?;
         // As marcas, com as linhas e as identidades já no lugar.
         crate::purge_marks::adopt(&tx, snapshot, same_epoch)?;
+        let arrivals = crate::recent::finish(&tx, listing, snapshot);
         if let Some(before) = before {
             crate::phoneops::after_adoption(&tx, before, &snapshot.ident_epoch)?;
         }
         tx.commit()?;
+        self.arrivals_outcome = Some(arrivals);
         Ok(())
     }
 
@@ -5084,12 +5090,25 @@ impl Store {
         accept_host_history: bool,
     ) -> Result<(bool, String)> {
         let last = self.last_renumber_notice_id();
+        self.arrivals_outcome = None;
         let changed = self.sync_from_host_confirmed(force_full, accept_host_history)?;
         let found = self.renumber_notices_after(last).unwrap_or_default();
-        Ok((
-            changed,
-            crate::renumber::summarize(&found).unwrap_or_default(),
-        ))
+        let mut summary = crate::renumber::summarize(&found).unwrap_or_default();
+        if let Some(arrivals) = self.arrivals_outcome.take() {
+            let line = if arrivals.failed {
+                Some(crate::recent::FAILED.to_owned())
+            } else {
+                arrivals.sentence().map(|s| format!("{s}."))
+            };
+            if let Some(line) = line {
+                summary = if summary.is_empty() {
+                    line
+                } else {
+                    format!("{summary} {line}")
+                };
+            }
+        }
+        Ok((changed, summary))
     }
 
     /// The check a restore requires, on the copy kept before a replacement
@@ -9211,6 +9230,7 @@ impl Store {
             reporter.step("Atualizando o acervo deste computador…");
             let before = self.version_map()?;
             let last_notice = self.last_renumber_notice_id();
+            self.arrivals_outcome = None;
             let applied_here = self.apply_snapshot_and(
                 &final_snapshot,
                 |file_id, capture_id| store.pdf_bytes(file_id, capture_id),
@@ -9229,6 +9249,12 @@ impl Store {
                     None => report.imported_new += 1,
                     Some(before) if before != version => report.imported_changed += 1,
                     _ => {}
+                }
+            }
+            if let Some(arrivals) = self.arrivals_outcome.take() {
+                report.arrivals = arrivals.added;
+                if arrivals.failed {
+                    report.notes.push(crate::recent::FAILED.to_owned());
                 }
             }
             report.changed = true;
@@ -14180,6 +14206,16 @@ impl FolderSyncReport {
                 plural(self.imported_changed, "atualizado", "atualizados")
             ));
         }
+        if self.arrivals > 0 {
+            parts.push(
+                crate::recent::Outcome {
+                    added: self.arrivals,
+                    failed: false,
+                }
+                .sentence()
+                .unwrap_or_default(),
+            );
+        }
         if let Some(sentence) = crate::renumber::summarize(&self.renumbered) {
             parts.push(sentence.trim_end_matches('.').to_owned());
         }
@@ -16702,6 +16738,10 @@ pub struct IntranetPanel {
     pending_dismiss: Option<(i64, usize)>,
     /// A card asked to open the Lixeira; the app takes it (`take_open_trash`).
     open_trash: bool,
+    /// "Alterações recentes" (P6a): all the rows, not only the last 50, and the
+    /// record a row asked to open (the app takes it, `take_open_record`).
+    recent_all: bool,
+    open_record: Option<(String, i64)>,
     /// Development only: the way of working to word the cards for, and
     /// whether the page shows only the conflicts.
     #[cfg(feature = "shots")]
@@ -16765,6 +16805,12 @@ impl IntranetPanel {
     /// A conflict card asked for the Lixeira (Ajustes ▸ Lixeira): true once.
     pub fn take_open_trash(&mut self) -> bool {
         std::mem::take(&mut self.open_trash)
+    }
+
+    /// A row of "Alterações recentes" asked to open its record or task: the
+    /// kind and the number here, once.
+    pub fn take_open_record(&mut self) -> Option<(String, i64)> {
+        self.open_record.take()
     }
 
     pub fn syncing(&self) -> bool {
@@ -18553,6 +18599,7 @@ impl IntranetPanel {
 
         let outbox = store.list_offline_outbox().unwrap_or_default();
         self.conflicts_card(ui, store, db_path, &mut refresh_needed);
+        self.recent_card(ui, store);
 
         if !outbox.is_empty() {
             ui.add_space(theme::S3);
@@ -18706,6 +18753,52 @@ impl IntranetPanel {
 
     /// The card "Edições em conflito": one block per item, with what it is,
     /// where it came from and only the choices that can work.
+    /// "Alterações recentes": what the last exchanges brought from other
+    /// devices, the last 50 or all of them (P6a).
+    fn recent_card(&mut self, ui: &mut egui::Ui, store: &Store) {
+        use crate::theme;
+        use crate::widgets::{self, Tone};
+        let limit = if self.recent_all { 1000 } else { 50 };
+        let rows = store
+            .cached(&format!("recent_arrivals:{limit}"), || {
+                store.recent_arrivals(limit)
+            })
+            .unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        ui.add_space(theme::S3);
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::section(ui, "Alterações recentes");
+                widgets::pill(ui, rows.len().to_string(), Tone::Info);
+            });
+            ui.add_space(theme::S1);
+            for row in &rows {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(row.words());
+                    if matches!(
+                        row.event,
+                        crate::recent::Event::New | crate::recent::Event::Changed
+                    ) {
+                        if let Some(id) = store.recent_arrival_row(row) {
+                            if ui.add(widgets::quiet("Abrir")).clicked() {
+                                self.open_record = Some((row.kind.clone(), id));
+                            }
+                        }
+                    }
+                });
+            }
+            if self.recent_all {
+                if ui.add(widgets::quiet("Ver só as últimas 50")).clicked() {
+                    self.recent_all = false;
+                }
+            } else if rows.len() == limit && ui.add(widgets::quiet("Ver todas")).clicked() {
+                self.recent_all = true;
+            }
+        });
+    }
+
     fn conflicts_card(
         &mut self,
         ui: &mut egui::Ui,

@@ -2147,7 +2147,7 @@ pub mod test_support {
     /// The tables the 0.54 makes when it migrates (the receipts of the plans,
     /// the durable logs of the identities) that a fresh library of 21 or 22
     /// does not have: they are made the first time a command needs them.
-    const LAZY_TABLES: [&str; 8] = [
+    const LAZY_TABLES: [&str; 9] = [
         "plan_import_log",
         "plan_revision_log",
         "ident_meta",
@@ -2156,6 +2156,7 @@ pub mod test_support {
         "ident_alias",
         "gone_documents",
         "rotation_plan",
+        "recent_arrivals",
     ];
 
     fn drop_lazy_tables(tx: &Connection) -> Result<()> {
@@ -2163,7 +2164,8 @@ pub mod test_support {
             "DROP TABLE IF EXISTS plan_import_log; DROP TABLE IF EXISTS plan_revision_log;
              DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS id_high;
              DROP TABLE IF EXISTS carry_log; DROP TABLE IF EXISTS ident_alias;
-             DROP TABLE IF EXISTS gone_documents; DROP TABLE IF EXISTS rotation_plan;",
+             DROP TABLE IF EXISTS gone_documents; DROP TABLE IF EXISTS rotation_plan;
+             DROP TABLE IF EXISTS recent_arrivals;",
         )?;
         Ok(())
     }

@@ -133,7 +133,9 @@ fn p6_arrivals_from_other_device_only() {
     let first = w.b_to_a();
     assert_eq!(first.arrivals, 1, "{first:?}");
     assert!(
-        first.summary().contains("1 alteração chegou de outros aparelhos"),
+        first
+            .summary()
+            .contains("1 alteração chegou de outros aparelhos"),
         "{}",
         first.summary()
     );
@@ -188,11 +190,14 @@ fn p6_removal_author_only_with_proof() {
         };
         w.a.trash_item(target.clone()).unwrap();
         w.a.purge_trash_item(target).unwrap();
+        // A copy as an exclusion of before the marks leaves it: the task is
+        // gone and nothing says who took it.
         if !with_mark {
             w.a.conn.execute("DELETE FROM purge_marks", []).unwrap();
         }
-        sync(&mut w.a);
-        sync(&mut c);
+        let copy = exported(&w.a);
+        assert_eq!(copy.purged.len(), usize::from(with_mark));
+        adopt(&mut c, &copy);
         let gone: Vec<Arrival> = list(&c)
             .into_iter()
             .filter(|a| matches!(a.event, Event::Gone | Event::Purged))
@@ -250,13 +255,23 @@ fn p6_team_client_lists_host_changes() {
     task(&mut team.host, "Responder ofício");
     team.client.sync_from_host(false).unwrap();
     let rows = list(&team.client);
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    // O registro manual, a tarefa de triagem que ele cria sozinho (sem autor)
+    // e a tarefa do anfitrião.
+    assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows.iter().all(|r| r.event == Event::New));
-    assert!(rows.iter().all(|r| r.words().contains("por ANFITRIAO")));
-    assert!(rows.iter().any(|r| r.words().contains("Pedido de material")));
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.words().contains("por ANFITRIAO"))
+            .count(),
+        2,
+        "{rows:?}"
+    );
+    assert!(rows
+        .iter()
+        .any(|r| r.words().contains("Pedido de material")));
     // Nada mudou: a sincronização seguinte não acrescenta nada.
     team.client.sync_from_host(true).unwrap();
-    assert_eq!(list(&team.client).len(), 2);
+    assert_eq!(list(&team.client).len(), 3);
     assert!(list(&team.host).is_empty());
 }
 
@@ -307,7 +322,12 @@ fn p6_failure_in_list_never_aborts_adoption() {
         "{:?}",
         report.notes
     );
-    assert!(w.a.list_tasks().unwrap().iter().any(|t| t.title == "Chega mesmo assim"));
+    assert!(w
+        .a
+        .list_tasks()
+        .unwrap()
+        .iter()
+        .any(|t| t.title == "Chega mesmo assim"));
     assert!(list(&w.a).is_empty(), "{:?}", list(&w.a));
     // A falha não é lembrada: a seguinte lista o que vier.
     task(&mut w.b, "Depois da falha");

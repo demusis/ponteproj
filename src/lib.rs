@@ -271,7 +271,6 @@ mod p4p2_tests;
 /// P6a: alterações recentes, núcleo e computador (tests only).
 #[cfg(test)]
 mod p6a_tests;
-pub(crate) mod recent;
 /// Pacote F2 + F3 (0.52.0): the features of 0.51.0 that create or edit
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]
@@ -287,6 +286,7 @@ mod plano_dois_pcs_tests;
 /// (tests only).
 #[cfg(test)]
 mod plano_projetos_tests;
+pub(crate) mod recent;
 /// A clock behind: an edit of a manual record made on a device whose clock
 /// is behind becomes the current version everywhere (tests only).
 #[cfg(test)]

@@ -309,6 +309,11 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
     ),
     entry("draft_conferences", "payload", ContentType::Lenient),
     entry(
+        "recent_arrivals",
+        "payload",
+        ContentType::Json(json::<crate::recent::Payload>),
+    ),
+    entry(
         "mail_accounts",
         "payload",
         ContentType::Json(json::<crate::imap::MailAccount>),

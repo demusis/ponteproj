@@ -2273,6 +2273,7 @@ mod planning_tests {
                 host_unreachable_until: None,
                 host_level: None,
                 cascade_suppressed: false,
+                arrivals_outcome: None,
                 cascade_notes: Vec::new(),
                 read_cache: Default::default(),
                 transport_off: false,

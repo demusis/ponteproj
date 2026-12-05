@@ -84,6 +84,10 @@ pub const SYNC_TABLES: &[(&str, &str)] = &[
         "applied_mutations",
         "o registro das alterações recebidas de outros computadores",
     ),
+    (
+        "recent_arrivals",
+        "a lista de alterações recentes",
+    ),
     ("client_cache", "o esquema da última cópia da equipe"),
     (
         "ident_state",
@@ -524,6 +528,7 @@ fn table_label(table: &str) -> &'static str {
         "library_settings" => "os ajustes do acervo",
         "personal_templates" => "os modelos pessoais",
         "draft_conferences" => "as conferências das minutas",
+        "recent_arrivals" => "a lista de alterações recentes",
         "offline_outbox"
         | "offline_conflicts"
         | "offline_frame_journal"

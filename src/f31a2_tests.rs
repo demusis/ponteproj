@@ -1189,6 +1189,8 @@ const TABLES: &[(&str, Holds)] = &[
     ("purge_marks", Holds::Nothing),
     // P4p1: the plan of a change of the folder's password, this computer's.
     ("rotation_plan", Holds::Nothing),
+    // P6a: the list of recent arrivals, a display cache of this computer.
+    ("recent_arrivals", Holds::Nothing),
     ("work_template_settings", Holds::Nothing),
 ];
 

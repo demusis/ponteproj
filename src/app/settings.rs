@@ -465,6 +465,23 @@ impl PonteApp {
         if self.intranet.take_open_trash() {
             self.trash.open = true;
         }
+        // "Abrir" on a row of "Alterações recentes".
+        if let Some((kind, id)) = self.intranet.take_open_record() {
+            if kind == "task" {
+                let task = self
+                    .store
+                    .list_tasks()
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|t| t.id == id));
+                match task {
+                    Some(task) if self.tasks.focus_task(&task) => self.area = Area::Tasks,
+                    Some(_) => self.error("Há uma tarefa com alterações não salvas no painel Tarefas. Salve ou descarte antes de abrir outra."),
+                    None => self.error("Esta tarefa não está mais no acervo."),
+                }
+            } else {
+                self.select(id);
+            }
+        }
         if self.trash.open {
             self.trash.open = false;
             self.open_settings(SettingsSection::Trash);
