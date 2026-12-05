@@ -3035,6 +3035,9 @@ impl Store {
         };
         let config = &config;
         write_intranet_config(&self.conn, config)?;
+        if !config.remember_folder_key {
+            self.forget_aside_passwords()?;
+        }
         // Out of the shared-folder mode, this computer's copy of the library
         // (passphrase-protected) has no use and is not left behind.
         if config.mode != IntranetMode::SharedFolder {
@@ -6043,6 +6046,7 @@ impl Store {
             self.rotation.previous_key = Some(last);
             self.rotation.previous_since = None;
         }
+        self.rotation.scanned = false;
         let before = self.rotation.rotated_to.take();
         let notes = self.rotation_before_exchange(cfg, key, reporter);
         let rotated = self.rotation.rotated_to.clone();
@@ -6065,17 +6069,9 @@ impl Store {
         // P4s: every copy kept aside in this exchange, with the password that
         // opens it, even when the exchange stopped; then the password that
         // left, once no local file needs it.
-        let keys: Vec<String> = std::iter::once(key.to_owned())
-            .chain(self.previous_folder_keys(cfg, key))
-            .collect();
-        let kept = crate::sharedfolder::take_kept();
-        let open = self.consulta.is_none()
-            && !self.transport_off
-            && cfg.mode == IntranetMode::SharedFolder
-            && !key.is_empty();
-        let registered = open.then(|| self.register_aside_copies(cfg, key, &keys, false, &kept));
+        let registered = self.register_kept(cfg, key);
         let mut report = report?;
-        let (more, whole) = registered.transpose()?.unwrap_or_default();
+        let (more, whole) = registered?;
         report.notes.extend(notes);
         report.notes.extend(more);
         self.drop_previous_when_unneeded(cfg, key, &report, whole)?;
@@ -6148,7 +6144,8 @@ impl Store {
             let keys: Vec<String> = std::iter::once(key.to_owned())
                 .chain(previous_keys.iter().cloned())
                 .collect();
-            let (notes, _) = self.register_aside_copies(cfg, key, &keys, true, &[])?;
+            let (notes, whole) = self.register_aside_copies(cfg, key, &keys, true, &[])?;
+            self.rotation.scanned |= whole;
             report.notes.extend(notes);
         }
         // What each file read starts with (magic and header, salt and nonce

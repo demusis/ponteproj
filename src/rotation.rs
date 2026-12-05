@@ -134,6 +134,9 @@ pub(crate) struct Session {
     pub(crate) last_key: Option<String>,
     /// Quando a troca concluiu com `previous_key` como anterior (D1).
     pub(crate) previous_since: Option<String>,
+    /// Se a varredura de tudo desta troca alcançou cada lugar (m7): só
+    /// então a data da senha anterior é marcada.
+    pub(crate) scanned: bool,
 }
 
 /// Uma linha do registro das cópias guardadas à parte.
@@ -635,6 +638,37 @@ impl Store {
         Ok((notes, whole))
     }
 
+    /// As cópias que esta troca guardou à parte (`keep_aside`), registradas
+    /// com a senha atual ou uma anterior; também quando a troca parou.
+    pub(crate) fn register_kept(
+        &self,
+        cfg: &IntranetConfig,
+        key: &str,
+    ) -> Result<(Vec<String>, bool)> {
+        let kept = sharedfolder::take_kept();
+        if self.consulta.is_some()
+            || self.transport_off
+            || cfg.mode != crate::intranet::IntranetMode::SharedFolder
+            || key.is_empty()
+        {
+            return Ok(Default::default());
+        }
+        let keys: Vec<String> = std::iter::once(key.to_owned())
+            .chain(self.previous_folder_keys(cfg, key))
+            .collect();
+        self.register_aside_copies(cfg, key, &keys, false, &kept)
+    }
+
+    /// "Guardar a senha" desligado: as senhas e as tentativas do registro
+    /// saem; as linhas ficam (V5).
+    pub(crate) fn forget_aside_passwords(&self) -> Result<()> {
+        if self.has_table("aside_copies")? {
+            self.conn
+                .execute("UPDATE aside_copies SET password=NULL, tried=NULL", [])?;
+        }
+        Ok(())
+    }
+
     /// Se a senha anterior acaba de ser conhecida: nenhuma troca concluída
     /// com ela ainda (m7, a varredura de tudo).
     pub(crate) fn previous_is_fresh(&self, cfg: &IntranetConfig) -> Result<bool> {
@@ -662,14 +696,22 @@ impl Store {
         whole: bool,
     ) -> Result<()> {
         if self.folder_role == crate::formatfloor::FolderRole::Phone {
+            self.rotation.scanned = false;
             return Ok(());
         }
         let now = now_utc();
         let mut stored = self.load_intranet_config()?;
-        if self.rotation.previous_key.is_some() && self.rotation.previous_since.is_none() {
+        // Sem a varredura de tudo completa, nada é marcado: a próxima troca
+        // varre de novo (um espelho fora guarda cópias com a senha que sai).
+        let scanned = std::mem::take(&mut self.rotation.scanned);
+        if scanned && self.rotation.previous_key.is_some() && self.rotation.previous_since.is_none()
+        {
             self.rotation.previous_since = Some(now.to_rfc3339());
         }
-        if !stored.folder_key_previous.is_empty() && stored.folder_key_previous_since.is_empty() {
+        if scanned
+            && !stored.folder_key_previous.is_empty()
+            && stored.folder_key_previous_since.is_empty()
+        {
             stored.folder_key_previous_since = now.to_rfc3339();
             crate::intranet::write_intranet_config(&self.conn, &stored)?;
         }
@@ -1116,9 +1158,18 @@ impl Store {
                     }
                 }
                 Err(error) if error.is::<sharedfolder::ChangedMeanwhile>() => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let _ = self.register_kept(&self.config_after_rotation(new_key)?, new_key);
+                    return Err(error);
+                }
             }
         }
+        // As cópias que a finalização guardou à parte, antes de qualquer
+        // saída (P4s): o `--sync` que parar depois não as perde.
+        notes.extend(
+            self.register_kept(&self.config_after_rotation(new_key)?, new_key)?
+                .0,
+        );
         // 6. Feita quando cada espelho tem o `-g<M>` finalizado e, em cada
         // nome anterior, o marcador da senha nova para ele.
         let done = plan.mirrors.iter().all(|m| {
