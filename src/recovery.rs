@@ -539,6 +539,8 @@ fn table_label(table: &str) -> &'static str {
         "plan_import_log" | "plan_revision_log" => "os recibos da linha de comando",
         "mail_accounts" => "as contas de e-mail",
         "intranet_config" => "a configuração de sincronização",
+        "rotation_plan" => "a troca de senha da pasta",
+        "aside_copies" => "o registro das cópias guardadas à parte",
         "ai_config" => "a configuração da IA",
         "projects" => "os projetos",
         "resources" | "resource_uses" => "os recursos",

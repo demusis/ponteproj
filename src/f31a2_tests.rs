@@ -1191,6 +1191,8 @@ const TABLES: &[(&str, Holds)] = &[
     ("rotation_plan", Holds::Nothing),
     // P6a: the list of recent arrivals, a display cache of this computer.
     ("recent_arrivals", Holds::Nothing),
+    // P4s: the copies this computer kept aside and the password of each.
+    ("aside_copies", Holds::Nothing),
     ("work_template_settings", Holds::Nothing),
 ];
 

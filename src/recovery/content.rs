@@ -328,6 +328,8 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
         "payload",
         ContentType::Json(json::<crate::rotation::Plan>),
     ),
+    // P4s: the password that opens a copy kept aside (sealed text).
+    entry("aside_copies", "password", ContentType::Text),
     entry(
         "item_versions",
         "payload",

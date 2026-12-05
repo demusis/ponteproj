@@ -37,6 +37,11 @@ use std::path::{Path, PathBuf};
 /// A fase fica fora do selo: um plano que passou do ponto sem volta nunca é
 /// descartado por não se ler agora.
 pub(crate) const ROTATION_PLAN_SQL: &str = "CREATE TABLE IF NOT EXISTS rotation_plan(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL, phase TEXT NOT NULL DEFAULT '');";
+/// O registro das cópias guardadas à parte (P4s, RF22): a senha que abre
+/// cada uma, selada como o resto do acervo; nula com "Guardar a senha"
+/// desligado (V5). Nunca vai no retrato, na cópia portátil nem nas
+/// exportações.
+pub(crate) const ASIDE_COPIES_SQL: &str = "CREATE TABLE IF NOT EXISTS aside_copies(path TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at TEXT NOT NULL, password BLOB);";
 /// A fase de um plano que passou do ponto sem volta.
 const COMMITTED: &str = "sem-volta";
 
@@ -112,7 +117,26 @@ pub(crate) struct Session {
     /// No celular, uma senha anterior digitada quando pedida: tentada ao
     /// lado da última sincronizada, nunca no lugar dela.
     pub(crate) phone_typed_old: Option<String>,
+    /// No computador, "Continuar sem ela" para a guarda selada com uma
+    /// senha anterior que não veio (P4s, V5): só nesta troca.
+    pub(crate) guard_without_old: bool,
+    /// A senha da última troca concluída nesta sessão: com "Guardar a
+    /// senha" desligado, vira a anterior quando outra é digitada (V5).
+    pub(crate) last_key: Option<String>,
 }
+
+/// A guarda deste computador só abre com uma senha anterior que não está
+/// guardada nem na sessão (P4s, V5).
+#[derive(Debug)]
+pub(crate) struct AsksGuardPassword;
+
+impl std::fmt::Display for AsksGuardPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(ASK_GUARD)
+    }
+}
+
+impl std::error::Error for AsksGuardPassword {}
 
 #[derive(Clone)]
 pub(crate) struct Finishing {
@@ -354,13 +378,195 @@ impl Store {
     /// As cópias guardadas à parte do registro (P4s): o caminho e se a
     /// linha tem senha. A senha nunca sai daqui.
     pub fn aside_copy_paths(&self) -> Result<Vec<(String, bool)>> {
-        Ok(Vec::new())
+        if !self.has_table("aside_copies")? {
+            return Ok(Vec::new());
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT path, password IS NOT NULL FROM aside_copies ORDER BY path")?;
+        let rows = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     /// A senha do registro da cópia em `path` (só os testes a leem, até E5).
     #[cfg(test)]
-    pub(crate) fn aside_copy_password(&self, _path: &Path) -> Result<Option<String>> {
-        Ok(None)
+    pub(crate) fn aside_copy_password(&self, path: &Path) -> Result<Option<String>> {
+        let sealed: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT password FROM aside_copies WHERE path=?1",
+                [path.display().to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        sealed
+            .map(|s| Ok(String::from_utf8(crate::protection::unseal(&s)?)?))
+            .transpose()
+    }
+
+    /// Registra as cópias guardadas à parte (`-divergente-`) das pastas
+    /// configuradas e da guarda que ainda não estão no registro, com a
+    /// senha de `keys` que abre cada uma (só com "Guardar a senha" ligado),
+    /// e tira a linha da cópia comprovadamente ausente de um lugar
+    /// alcançável (P4s, RF22, V5). `old`: a primeira troca com a senha nova
+    /// (m7), quando uma cópia sem senha é tentada de novo e a que não abre é
+    /// dita. Devolve as notas e se tudo foi conferido.
+    pub(crate) fn register_aside_copies(
+        &self,
+        cfg: &IntranetConfig,
+        current: &str,
+        keys: &[String],
+        old: bool,
+    ) -> Result<(Vec<String>, bool)> {
+        self.conn.execute_batch(ASIDE_COPIES_SQL)?;
+        let (mut notes, mut whole) = (Vec::new(), true);
+        let guard = self.guard_copy_path();
+        let mut places: Vec<(PathBuf, String)> = cfg
+            .folder_paths()
+            .iter()
+            .filter_map(|p| p.parent().map(|d| (d.to_path_buf(), String::new())))
+            .collect();
+        if let Some(guard) = &guard {
+            let stem = guard
+                .file_name()
+                .map(|n| n.to_string_lossy().replace(".ponte", ""));
+            places.extend(guard.parent().zip(stem).map(|(d, s)| (d.to_path_buf(), s)));
+        }
+        places.sort();
+        places.dedup();
+        let known: std::collections::BTreeMap<String, bool> =
+            self.aside_copy_paths()?.into_iter().collect();
+        let mut done = std::collections::BTreeSet::new();
+        for (dir, stem) in places {
+            let Ok(names) = names_in(&dir) else {
+                whole = false;
+                continue;
+            };
+            for name in names {
+                let ours = name.starts_with(&format!("{stem}-divergente-"))
+                    || (stem.is_empty() && name.contains("-divergente-"));
+                let path = dir.join(&name);
+                let key_of = path.display().to_string();
+                let retry = old && cfg.remember_folder_key && known.get(&key_of) == Some(&false);
+                if !ours
+                    || !name.ends_with(".ponte")
+                    || (known.contains_key(&key_of) && !retry)
+                    || !done.insert(key_of.clone())
+                {
+                    continue;
+                }
+                let (mut opened, mut failed) = (None, false);
+                for key in keys {
+                    match sharedfolder::read_any(&path, key) {
+                        Ok(Some(_)) => {
+                            opened = Some(key.as_str());
+                            break;
+                        }
+                        Err(error) if transient(&error) => failed = true,
+                        _ => {}
+                    }
+                }
+                whole &= opened.is_some() || !failed;
+                if opened.is_none() && (retry || failed) {
+                    continue;
+                }
+                let sealed = opened
+                    .filter(|_| cfg.remember_folder_key)
+                    .map(|k| crate::protection::seal(k.as_bytes()))
+                    .transpose()?;
+                let reason = if name.contains("-guarda-divergente-") {
+                    "cópia de segurança deste aparelho"
+                } else if name.contains("pendente") {
+                    "cópia pendente do celular"
+                } else {
+                    "cópia da pasta"
+                };
+                self.conn.execute(
+                    "INSERT INTO aside_copies(path,reason,created_at,password) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(path) DO UPDATE SET password=excluded.password",
+                    rusqlite::params![key_of, reason, chrono::Utc::now().to_rfc3339(), sealed],
+                )?;
+                let shown = path.display();
+                match opened {
+                    Some(key) if key != current && sealed.is_some() => notes.push(format!("Uma cópia foi guardada à parte em {shown}. Ela abre com a senha que este computador guardou junto dela; não apague o acervo deste computador enquanto precisar dela. Essa senha só abre neste computador e neste usuário do Windows: um acervo restaurado em outro computador ou em outro usuário não a lê.")),
+                    Some(key) if key != current => notes.push(format!("Uma cópia foi guardada à parte em {shown}. Ela abre com a senha que a pasta tinha em {}; guarde essa senha.", written_on(&path))),
+                    None if old => notes.push(format!("A cópia guardada à parte em {shown} não abre com a senha atual nem com a anterior deste aparelho; a senha dela não foi registrada.")),
+                    _ => {}
+                }
+            }
+        }
+        // A linha sai só com o lugar alcançável e o arquivo ausente (V5).
+        for path in self
+            .aside_copy_paths()?
+            .into_iter()
+            .map(|(p, _)| PathBuf::from(p))
+        {
+            let reachable = path.parent().is_some_and(|d| std::fs::read_dir(d).is_ok());
+            let gone = std::fs::symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if reachable && gone {
+                self.conn.execute(
+                    "DELETE FROM aside_copies WHERE path=?1",
+                    [path.display().to_string()],
+                )?;
+            }
+        }
+        hit("registro")?;
+        Ok((notes, whole))
+    }
+
+    /// Descarta a "senha da última sincronização" quando nenhum arquivo
+    /// local depende dela (P4s, RF22): sem troca de senha em curso, a guarda
+    /// regravada com a atual, e as cópias guardadas à parte todas
+    /// conferidas no registro (`whole`). Nunca por prazo; nunca no celular,
+    /// onde a senha anterior é do aplicativo (P4q).
+    pub(crate) fn drop_previous_when_unneeded(
+        &mut self,
+        cfg: &IntranetConfig,
+        key: &str,
+        whole: bool,
+    ) -> Result<()> {
+        if !whole
+            || self.folder_role == crate::formatfloor::FolderRole::Phone
+            || self.rotation.finishing.is_some()
+            || self.previous_folder_key(cfg, key).is_none()
+            || (self.plan_table()?
+                && self
+                    .conn
+                    .query_row("SELECT count(*) FROM rotation_plan", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?
+                    > 0)
+        {
+            return Ok(());
+        }
+        if let Some(guard) = self.guard_copy_path().filter(|g| g.exists()) {
+            if !matches!(sharedfolder::read(&guard, key), Ok(Some(_))) {
+                return Ok(());
+            }
+        }
+        self.rotation.previous_key = None;
+        let mut stored = self.load_intranet_config()?;
+        if !stored.folder_key_previous.is_empty() {
+            stored.folder_key_previous.clear();
+            crate::intranet::write_intranet_config(&self.conn, &stored)?;
+        }
+        Ok(())
+    }
+
+    fn has_table(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1",
+                [name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// O celular: "Continuar sem ela" vale para a próxima troca (P4q, V5).
@@ -660,7 +866,15 @@ impl Store {
             plan.committed = true;
             self.write_plan(plan)?;
         }
-        // 3. O piso, a guarda e a configuração.
+        // 3. O piso, as cópias à parte de antes de P4s (m7), a guarda e a
+        // configuração.
+        let mut notes = Vec::new();
+        if let Some(old) = old_key.as_deref() {
+            let cfg = self.load_intranet_config()?;
+            notes = self
+                .register_aside_copies(&cfg, new_key, &[old.to_owned(), key.to_owned()], true)?
+                .0;
+        }
         self.raise_floor(
             &plan.lineage,
             crate::formatfloor::Floor {
@@ -706,7 +920,6 @@ impl Store {
         // 4. e 5. A finalização e os marcadores; de novo se um nome anterior
         // mudou entre a leitura e o marcador.
         reporter.step("Terminando a troca de senha da pasta…");
-        let mut notes = Vec::new();
         for _ in 0..3 {
             self.rotation.finishing = Some(Finishing {
                 plan: plan.id.clone(),
@@ -760,24 +973,29 @@ impl Store {
         match old {
             Some(old) => {
                 // Só vale a senha que abre um nome anterior desta linhagem
-                // ou a guarda deste computador.
-                let plan = self
-                    .read_plan()?
-                    .context("Não há troca de senha em curso.")?;
+                // ou a guarda deste computador; sem plano, só a guarda (P4s).
+                let plan = self.read_plan()?;
                 let opens = |path: &Path| matches!(sharedfolder::read_any(path, old), Ok(Some(_)));
                 let names = plan
-                    .mirrors
                     .iter()
-                    .map(|m| earlier_names(&plan, m))
+                    .flat_map(|plan| plan.mirrors.iter().map(|m| earlier_names(plan, m)))
                     .collect::<Result<Vec<_>>>()?;
+                let ask = if plan.is_some() { ASK_OLD } else { ASK_GUARD };
                 ensure!(
                     names.iter().flatten().any(|p| opens(p))
                         || self.guard_copy_path().is_some_and(|p| opens(&p)),
-                    "A senha digitada não abre os arquivos anteriores da pasta nem a cópia de segurança deste computador. {ASK_OLD}"
+                    "A senha digitada não abre os arquivos anteriores da pasta nem a cópia de segurança deste computador. {ask}"
                 );
-                self.rotation.typed_old = Some(old.to_owned());
+                if plan.is_some() {
+                    self.rotation.typed_old = Some(old.to_owned());
+                } else {
+                    self.rotation.previous_key = Some(old.to_owned());
+                }
             }
-            None => self.rotation.without_old = self.own_plan_id(),
+            None => {
+                self.rotation.without_old = self.own_plan_id();
+                self.rotation.guard_without_old = true;
+            }
         }
         self.resume_folder_rotation(cfg, key, None, reporter)
     }
@@ -828,7 +1046,11 @@ impl Store {
             Ok(Some(RotationOutcome::Desfeita { message })) => Ok(vec![message]),
             Ok(Some(RotationOutcome::Concluida { notes, .. })) => Ok(notes),
             Ok(_) => Ok(Vec::new()),
-            Err(error) if error.is::<AsksNewPassword>() || error.is::<AsksOldPassword>() => {
+            Err(error)
+                if error.is::<AsksNewPassword>()
+                    || error.is::<AsksOldPassword>()
+                    || error.is::<AsksGuardPassword>() =>
+            {
                 Err(error)
             }
             Err(error) => Ok(vec![format!(
@@ -1127,6 +1349,16 @@ fn forgotten_since(written_at: &str) -> Option<String> {
     let now = chrono::Utc::now() + chrono::Duration::days(clock_days());
     (now.signed_duration_since(at) > chrono::Duration::days(FORGOTTEN_DAYS))
         .then(|| at.format("%d/%m/%Y").to_string())
+}
+
+/// A data (dd/mm/aaaa) em que a cópia em `path` foi gravada, pelo
+/// cabeçalho em claro; hoje, se não se lê.
+fn written_on(path: &Path) -> String {
+    sharedfolder::read_hint(path)
+        .and_then(|h| chrono::DateTime::parse_from_rfc3339(&h.written_at).ok())
+        .unwrap_or_else(|| chrono::Local::now().fixed_offset())
+        .format("%d/%m/%Y")
+        .to_string()
 }
 
 /// Se a leitura falhou agora (abrir, travar, ler), e não pelo que o arquivo

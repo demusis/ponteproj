@@ -2157,6 +2157,7 @@ pub mod test_support {
         "gone_documents",
         "rotation_plan",
         "recent_arrivals",
+        "aside_copies",
     ];
 
     fn drop_lazy_tables(tx: &Connection) -> Result<()> {
@@ -2165,7 +2166,8 @@ pub mod test_support {
              DROP TABLE IF EXISTS ident_meta; DROP TABLE IF EXISTS id_high;
              DROP TABLE IF EXISTS carry_log; DROP TABLE IF EXISTS ident_alias;
              DROP TABLE IF EXISTS gone_documents; DROP TABLE IF EXISTS rotation_plan;
-             DROP TABLE IF EXISTS recent_arrivals;",
+             DROP TABLE IF EXISTS recent_arrivals;
+             DROP TABLE IF EXISTS aside_copies;",
         )?;
         Ok(())
     }

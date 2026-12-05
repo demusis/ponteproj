@@ -325,7 +325,12 @@ fn p4_markers_still_followed_after_previous_password_discarded() {
     sync_with(&mut w.b, NEW_A).unwrap();
     // P4s: B já a descartou (nenhum arquivo local dependia dela); A a
     // descarta aqui.
-    assert!(w.b.load_intranet_config().unwrap().folder_key_previous.is_empty());
+    assert!(w
+        .b
+        .load_intranet_config()
+        .unwrap()
+        .folder_key_previous
+        .is_empty());
     for store in [&mut w.a, &mut w.b] {
         let mut cfg = store.load_intranet_config().unwrap();
         cfg.folder_key_previous.clear();

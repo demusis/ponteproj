@@ -1014,6 +1014,7 @@ fn lazy_tables_step(tx: &Connection) -> Result<()> {
         GONE_DOCUMENTS_SQL,
         crate::rotation::ROTATION_PLAN_SQL,
         crate::recent::RECENT_ARRIVALS_SQL,
+        crate::rotation::ASIDE_COPIES_SQL,
     ] {
         tx.execute_batch(sql)?;
     }

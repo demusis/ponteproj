@@ -6011,6 +6011,21 @@ impl Store {
     ) -> Result<FolderSyncReport> {
         // A troca de senha pela metade continua antes (§7.2); se ela passou
         // do ponto sem volta agora, a troca segue com a senha nova.
+        // P4s (V5): with "Guardar a senha" off, the password of the last
+        // exchange of this session is the previous one when another is
+        // typed, if the guard is sealed with it.
+        let phone = self.folder_role == crate::formatfloor::FolderRole::Phone;
+        if let Some(last) = self.rotation.last_key.clone().filter(|last| {
+            !phone
+                && !cfg.remember_folder_key
+                && self.rotation.previous_key.is_none()
+                && last != key
+                && self
+                    .guard_copy_path()
+                    .is_some_and(|g| matches!(crate::sharedfolder::read(&g, last), Ok(Some(_))))
+        }) {
+            self.rotation.previous_key = Some(last);
+        }
         let before = self.rotation.rotated_to.take();
         let notes = self.rotation_before_exchange(cfg, key, reporter);
         let rotated = self.rotation.rotated_to.clone();
@@ -6028,8 +6043,25 @@ impl Store {
             }
             None => (cfg, key),
         };
-        let mut report = self.sync_with_folders_inner(cfg, key, allow_replace, reporter)?;
+        let report = self.sync_with_folders_inner(cfg, key, allow_replace, reporter);
+        self.rotation.guard_without_old = false;
+        // P4s: every copy kept aside in this exchange, with the password that
+        // opens it, even when the exchange stopped; then the password that
+        // left, once no local file needs it.
+        let keys: Vec<String> = std::iter::once(key.to_owned())
+            .chain(self.previous_folder_key(cfg, key))
+            .collect();
+        let open = self.consulta.is_none()
+            && !self.transport_off
+            && cfg.mode == IntranetMode::SharedFolder
+            && !key.is_empty();
+        let registered = open.then(|| self.register_aside_copies(cfg, key, &keys, false));
+        let mut report = report?;
+        let (more, whole) = registered.transpose()?.unwrap_or_default();
         report.notes.extend(notes);
+        report.notes.extend(more);
+        self.drop_previous_when_unneeded(cfg, key, whole)?;
+        self.rotation.last_key = Some(key.to_owned());
         // The phone's guard copies kept aside that this exchange settled:
         // asked no more (the copies stay where they are).
         for marker in &report.held_settled {
@@ -6091,6 +6123,16 @@ impl Store {
         let mut sealed_pendings: Vec<PathBuf> = Vec::new();
         let mut foreign_pendings: Vec<PathBuf> = Vec::new();
         let own_plan = (!phone).then(|| self.own_plan_id()).flatten();
+        // P4s (m7): the copies kept aside before the registry that open with
+        // the password that left, registered before the guard is written
+        // again with this one.
+        if !previous_keys.is_empty() {
+            let keys: Vec<String> = std::iter::once(key.to_owned())
+                .chain(previous_keys.iter().cloned())
+                .collect();
+            let (notes, _) = self.register_aside_copies(cfg, key, &keys, true)?;
+            report.notes.extend(notes);
+        }
         // What each file read starts with (magic and header, salt and nonce
         // included): a writer compares it, byte for byte, right before it
         // replaces the file (design F2b §3.2).
@@ -6975,6 +7017,13 @@ impl Store {
         // again, so the phone's new writes stay covered.
         let mut guard_from_previous = false;
         let mut guard_set_aside = false;
+        // On the phone, the questions asked before this exchange: only those
+        // can be ended by "Continuar sem ela" now (P4s).
+        let held_before = guard_path
+            .as_deref()
+            .filter(|_| phone)
+            .map(held_copies)
+            .unwrap_or_default();
         if let (Some(path), Some(h)) = (&guard_path, &guard_header) {
             let sealed_before = h.lineage == lineage
                 && h.format >= sharedfolder::FORMAT_9
@@ -7017,12 +7066,21 @@ impl Store {
                         // a new destination, never within one.
                         guard_set_aside = at_destination && h.destino < destino;
                     }
+                    // The person is asked for the previous password first (V5);
+                    // only "Continuar sem ela" keeps the guard aside unread.
+                    None if !self.rotation.guard_without_old => {
+                        return Err(anyhow::Error::new(crate::rotation::AsksGuardPassword))
+                    }
                     None => {
                         let aside = sharedfolder::keep_aside(path).with_context(|| {
                             "A cópia de segurança deste computador, gravada com outra senha da pasta, não pôde ser guardada à parte; nada foi substituído.".to_owned()
                         })?;
+                        let date = chrono::DateTime::parse_from_rfc3339(&h.written_at).map_or_else(
+                            |_| h.written_at.clone(),
+                            |at| at.format("%d/%m/%Y").to_string(),
+                        );
                         report.notes.push(format!(
-                            "A cópia de segurança deste computador foi gravada com a senha anterior da pasta e não abre com a atual; ela foi guardada em {} sem ser lida. O que só ela tinha não entrou: guarde a senha anterior.",
+                            "A cópia de segurança deste computador foi gravada com a senha anterior da pasta e não abre com a atual; ela foi guardada à parte em {} sem ser lida. O que só ela tinha não entrou. Ela abre com a senha que a pasta tinha em {date}; guarde essa senha.",
                             aside.display()
                         ));
                         guard_set_aside = true;
@@ -7041,7 +7099,7 @@ impl Store {
             .unwrap_or_default()
         {
             let marker = held_marker(&aside).display().to_string();
-            if self.rotation.phone_without_old {
+            if self.rotation.phone_without_old && held_before.contains(&aside) {
                 report.held_settled.push(marker);
                 report.notes.push(format!(
                     "A cópia de segurança deste aparelho guardada em {} foi gravada com uma senha anterior da pasta (ou está danificada); ela fica guardada ali, sem ser lida. O que só ela tinha não entrou.",
@@ -16747,6 +16805,8 @@ pub struct IntranetPanel {
     rotation_next: Option<RotationAsk>,
     /// The change asks the password that left ("Continuar sem ela").
     rotation_old: bool,
+    /// What is asked is the previous password of this computer's guard (P4s).
+    rotation_guard: bool,
     /// The new password, typed twice: nothing in the folder proves it.
     rotation_twice: bool,
     rotation_asks: bool,
@@ -17441,7 +17501,14 @@ impl IntranetPanel {
                     widgets::small_muted(ui, *line);
                 }
                 if self.rotation_old {
-                    widgets::small_muted(ui, crate::rotation::ASK_OLD);
+                    widgets::small_muted(
+                        ui,
+                        if self.rotation_guard {
+                            crate::rotation::ASK_GUARD
+                        } else {
+                            crate::rotation::ASK_OLD
+                        },
+                    );
                 }
                 widgets::field_label(
                     ui,
@@ -17468,10 +17535,12 @@ impl IntranetPanel {
                 ui.horizontal_wrapped(|ui| {
                     let mut ask = None;
                     if self.rotation_old {
-                        if ui
-                            .add_enabled(idle, widgets::primary("Continuar a troca"))
-                            .clicked()
-                        {
+                        let go = if self.rotation_guard {
+                            "Continuar"
+                        } else {
+                            "Continuar a troca"
+                        };
+                        if ui.add_enabled(idle, widgets::primary(go)).clicked() {
                             ask = Some(RotationAsk::Old(Some(self.rotation_new.clone())));
                         }
                         if ui
@@ -17939,7 +18008,9 @@ impl IntranetPanel {
                     self.rotation_twice = error.contains(crate::rotation::ASK_TWICE);
                     self.rotation_asks =
                         self.rotation_twice || error.contains(crate::rotation::ASK_NEW);
-                    self.rotation_old = error.contains(crate::rotation::ASK_OLD);
+                    self.rotation_guard = error.contains(crate::rotation::ASK_GUARD);
+                    self.rotation_old =
+                        self.rotation_guard || error.contains(crate::rotation::ASK_OLD);
                     if let Some(rest) = error.strip_prefix(CONFIRM_BAD_COPY) {
                         self.replace_confirmation = Some(rest.trim().to_owned());
                         self.replace_bad_copy = true;

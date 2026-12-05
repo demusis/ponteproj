@@ -183,20 +183,22 @@ fn p4s_aside_copy_password_kept_with_copy() {
     assert_eq!(row_of(&w.a, &aside), Some(true), "a linha com a senha");
     assert_eq!(rotate(&mut w.a, NEW_A, NEW_5), 5);
     sync_with(&mut w.a, NEW_5).unwrap();
-    assert!(previous_of(&w.a).is_empty(), "a senha anterior foi descartada");
+    assert!(
+        previous_of(&w.a).is_empty(),
+        "a senha anterior foi descartada"
+    );
     let password = w.a.aside_copy_password(&aside).unwrap();
     assert_eq!(password.as_deref(), Some(KEY));
     assert!(matches!(sharedfolder::read_any(&aside, KEY), Ok(Some(_))));
     // A senha fica selada no acervo, nunca em claro.
-    let raw: Vec<u8> = w
-        .a
-        .conn
-        .query_row(
-            "SELECT password FROM aside_copies WHERE path=?1",
-            [aside.display().to_string()],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let raw: Vec<u8> =
+        w.a.conn
+            .query_row(
+                "SELECT password FROM aside_copies WHERE path=?1",
+                [aside.display().to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
     assert!(!raw.windows(KEY.len()).any(|win| win == KEY.as_bytes()));
 }
 
@@ -208,7 +210,11 @@ fn p4s_previous_password_dropped_when_no_local_file_needs_it() {
     assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
     type_key(&mut w.b, WRONG);
     type_key(&mut w.b, NEW_A);
-    assert_eq!(previous_of(&w.b), KEY, "digitar duas senhas não a substitui");
+    assert_eq!(
+        previous_of(&w.b),
+        KEY,
+        "digitar duas senhas não a substitui"
+    );
     // Uma troca que não chega a regravar a guarda não a descarta.
     assert!(sync_with(&mut w.b, WRONG).is_err());
     assert_eq!(previous_of(&w.b), KEY);
@@ -234,11 +240,12 @@ fn p4s_every_device_registers_old_aside_copies() {
     let mut w = world();
     let guard = w.b.guard_copy_path().unwrap();
     let dir = guard.parent().unwrap().to_path_buf();
-    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
-    // Cópias de antes do registro, seladas com a senha 3: uma da guarda de
-    // B, ao lado dela, e uma da pasta.
-    let old_guard = sharedfolder::keep_aside(&guard).unwrap();
+    // Cópias de antes do registro, seladas com a senha 3: uma da pasta
+    // (antes da troca, quando o `-g3` ainda é a cópia) e uma da guarda de B,
+    // ao lado dela.
     let old_folder = sharedfolder::keep_aside(&g(&w.folder, 3)).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    let old_guard = sharedfolder::keep_aside(&guard).unwrap();
     assert!(row_of(&w.b, &old_guard).is_none());
     type_key(&mut w.b, NEW_A);
     let (seen, g2) = (std::rc::Rc::new(std::cell::Cell::new(false)), guard.clone());
@@ -325,7 +332,10 @@ fn p4s_nothing_persisted_when_remember_off() {
         .unwrap_or_else(|| panic!("a guarda não ficou à parte: {:?}", report.notes));
     assert_eq!(row_of(&w.b, &kept), Some(false));
     assert!(
-        report.notes.iter().any(|n| n.contains(&kept.display().to_string())),
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains(&kept.display().to_string())),
         "{:?}",
         report.notes
     );
@@ -423,7 +433,11 @@ fn p4s_row_kept_while_mirror_unreachable() {
     let away = w.dir.path().join("Pendrive-fora");
     std::fs::rename(&second, &away).unwrap();
     let _ = sync_with(&mut w.a, KEY);
-    assert_eq!(row_of(&w.a, &aside), Some(true), "espelho fora: a linha fica");
+    assert_eq!(
+        row_of(&w.a, &aside),
+        Some(true),
+        "espelho fora: a linha fica"
+    );
     // Volta, sem a cópia.
     std::fs::rename(&away, &second).unwrap();
     std::fs::remove_file(&aside).unwrap();
@@ -476,7 +490,9 @@ fn p4s_password_tables_never_leave_the_library() {
         }
         for secret in &secrets {
             assert!(
-                !bytes.windows(secret.len()).any(|win| win == secret.as_slice()),
+                !bytes
+                    .windows(secret.len())
+                    .any(|win| win == secret.as_slice()),
                 "{what} leva uma senha ou uma linha selada"
             );
         }
@@ -484,7 +500,9 @@ fn p4s_password_tables_never_leave_the_library() {
     // O retrato (o que vai para a pasta).
     let snapshot = w.a.export_snapshot().unwrap();
     leaks("o retrato", &serde_json::to_vec(&snapshot).unwrap());
-    let copy = sharedfolder::read(&g(&w.folder, 4), NEW_A).unwrap().unwrap();
+    let copy = sharedfolder::read(&g(&w.folder, 4), NEW_A)
+        .unwrap()
+        .unwrap();
     leaks(
         "a cópia da pasta",
         &serde_json::to_vec(&copy.payload.snapshot).unwrap(),
@@ -493,10 +511,28 @@ fn p4s_password_tables_never_leave_the_library() {
     let db = w.dir.path().join("a.sqlite3");
     let portable = w.dir.path().join("copia.pontecopia");
     crate::portable_copy::export(&db, &portable, "senha-da-copia-portatil").unwrap();
-    let opened = crate::portable_copy::open(&portable, "senha-da-copia-portatil").unwrap();
+    let other = w.dir.path().join("outro").join("PonteProj");
+    std::fs::create_dir_all(&other).unwrap();
+    let now =
+        chrono::NaiveDateTime::parse_from_str("2026-11-22 10:15:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let built = crate::portable_copy::import(
+        &portable,
+        "senha-da-copia-portatil",
+        &crate::recovery::Place::new(Some(&other), &other),
+        now,
+    )
+    .unwrap();
+    let restored = Store::open(&crate::paths::db_path_in(&built.folder)).unwrap();
+    for table in ["aside_copies", "rotation_plan"] {
+        let rows: i64 = restored
+            .conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap_or(0);
+        assert_eq!(rows, 0, "a cópia portátil leva {table}");
+    }
     leaks(
         "a cópia portátil",
-        &serde_json::to_vec(&opened.snapshot).unwrap(),
+        &serde_json::to_vec(&restored.export_snapshot().unwrap()).unwrap(),
     );
     // A exportação aberta.
     let target = w.dir.path().join("exportacao");
