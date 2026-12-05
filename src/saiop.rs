@@ -2259,6 +2259,26 @@ impl Store {
         Ok((task_id > 0).then_some(task_id))
     }
 
+    /// The final effect of an atendimento purged from the Lixeira (RF7): it
+    /// goes with its attachments and every use linked to it loses the link,
+    /// in the same transaction. Returns how many uses lost it.
+    pub(crate) fn purge_attendance_tx(
+        tx: &rusqlite::Connection,
+        actor: &str,
+        id: i64,
+    ) -> Result<usize> {
+        tx.execute(
+            "DELETE FROM trash WHERE kind='attachment' AND item_id IN (SELECT id FROM attachments WHERE owner_kind='saiop' AND owner_id=?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM attachments WHERE owner_kind='saiop' AND owner_id=?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM saiop_attendances WHERE id = ?1", params![id])?;
+        crate::resources::unlink_attendance(tx, actor, id)
+    }
+
     /// Removes one atendimento for good, with its attachments (there is no
     /// trash for atendimentos). Tasks it created stay (with their documents, or without one).
     /// On a client computer the request goes to the main computer.
@@ -2292,6 +2312,10 @@ impl Store {
             params![id],
         )?;
         tx.execute("DELETE FROM saiop_attendances WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM trash WHERE kind='saiop' AND item_id=?1",
+            params![id],
+        )?;
         tx.execute(
             "DELETE FROM item_versions WHERE kind = 'saiop' AND item_id = ?1",
             params![id],

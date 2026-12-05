@@ -193,6 +193,54 @@ fn new_uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// The name of the category `uid`.
+pub(crate) fn name_of(conn: &Connection, uid: &str) -> Result<String> {
+    Ok(read_all(conn)?
+        .into_iter()
+        .find(|c| c.uid == uid)
+        .context("Categoria não encontrada (já apagada?).")?
+        .name)
+}
+
+/// The final effect of a category purged from the Lixeira (RF7): the row
+/// goes and every task and document that has it (in the Lixeira or not)
+/// loses it, with a new version each. Returns how many lost it.
+pub(crate) fn purge_category_tx(tx: &Connection, actor: &str, uid: &str) -> Result<usize> {
+    tx.execute("DELETE FROM categories WHERE uid=?1", [uid])?;
+    let mut count = crate::trash::rewrite_tasks(tx, actor, "unlink_category", |task| {
+        let before = task.categories.len();
+        task.categories.retain(|u| u != uid);
+        task.categories.len() != before
+    })?;
+    let contexts = tx
+        .prepare("SELECT document_id,payload FROM work_context")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (document_id, blob) in contexts {
+        if let Some(blob) = without_uid::<WorkContext>(&blob, uid, |c| &mut c.categories)? {
+            crate::trash::with_lifted(tx, &[("document", document_id)], || {
+                tx.execute(
+                    "UPDATE work_context SET payload=?1 WHERE document_id=?2",
+                    params![blob, document_id],
+                )?;
+                Ok(())
+            })?;
+            record_mutation(
+                tx,
+                actor,
+                "work_context",
+                document_id,
+                None,
+                "unlink_category",
+                Some(document_id),
+                "Tirou a categoria apagada de vez do documento",
+            )?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Every category with its uid, by name; read inside a transaction or not.
 fn read_all(conn: &Connection) -> Result<Vec<Category>> {
     let mut statement = conn.prepare("SELECT uid,payload FROM categories")?;
@@ -273,10 +321,12 @@ impl Store {
         self.cached("categories", || read_all(&self.conn))
     }
 
-    /// The categories to list and to choose from: those in the Lixeira are
-    /// left out (RF7). A link to one is read with [`Store::list_categories`].
+    /// The categories to list and choose from, without the Lixeira (RF7).
     pub fn list_categories_active(&self) -> Result<Vec<Category>> {
-        self.list_categories()
+        let trashed = crate::trash::trashed_uids(&self.conn, crate::trash::Kind::Category)?;
+        let mut all = self.list_categories()?;
+        all.retain(|c| !trashed.contains(&c.uid));
+        Ok(all)
     }
 
     /// The version a screen hands back as `expected_version`; 0 when new.
@@ -605,6 +655,7 @@ impl Store {
             .find(|c| c.uid == uid)
             .context("Categoria não encontrada (já apagada?).")?;
         tx.execute("DELETE FROM categories WHERE uid=?1", [uid])?;
+        tx.execute("DELETE FROM trash WHERE kind='category' AND uid=?1", [uid])?;
         // Items in the trash cannot be edited and are left as they are.
         let tasks = tx
             .prepare("SELECT t.id,t.payload FROM tasks t WHERE NOT EXISTS(SELECT 1 FROM trash x WHERE x.kind='task' AND x.item_id=t.id) AND NOT EXISTS(SELECT 1 FROM trash x WHERE x.kind='document' AND x.item_id=t.document_id)")?

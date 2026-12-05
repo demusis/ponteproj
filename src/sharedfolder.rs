@@ -688,7 +688,7 @@ pub(crate) fn write_stamped(
         path,
         password,
         request,
-        pack(payload, blobs)?,
+        pack_8(payload, blobs)?,
         &Shape {
             format: FORMAT,
             level: 0,
@@ -747,7 +747,11 @@ pub fn write_checked(
         path,
         password,
         request,
-        pack(payload, blobs)?,
+        if nine {
+            pack(payload, blobs)?
+        } else {
+            pack_8(payload, blobs)?
+        },
         &Shape {
             format: if nine { FORMAT_9 } else { FORMAT },
             level: if nine { LEVEL } else { 0 },
@@ -1030,7 +1034,16 @@ fn put_i64(out: &mut Vec<u8>, value: i64) {
 }
 
 pub(crate) fn pack(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(payload)?;
+    pack_json(serde_json::to_vec(payload)?, blobs)
+}
+
+/// [`pack`] of a copy of format 8, the one of 0.51: the passages of the
+/// Lixeira (F6a, level 3 only) stay out of its journal.
+fn pack_8(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
+    crate::intranet::writing_format_8(|| pack(payload, blobs))
+}
+
+fn pack_json(json: Vec<u8>, blobs: &Blobs) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(json.len() + 1024);
     out.push(CONTAINER_VERSION);
     put_u64(&mut out, json.len() as u64);

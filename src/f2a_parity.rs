@@ -246,9 +246,9 @@ pub(crate) fn every_variant(store: &mut Store, tag: &str) {
 
 /// The variants the script makes: those of 0.51, whose published content it
 /// is compared with. The newer ones have tests of their own
-/// (`ConfirmSameMail`: `f5a_tests.rs`).
+/// (`ConfirmSameMail`: `f5a_tests.rs`; the Lixeira by uid: `f6a_tests.rs`).
 pub(crate) fn scripted_variant_count() -> usize {
-    enum_variant_count() - 1
+    enum_variant_count() - 4
 }
 
 /// The name of each variant, by an exhaustive match: a variant added to

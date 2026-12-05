@@ -597,6 +597,24 @@ pub struct TrashRow {
     pub aliases: Vec<String>,
 }
 
+thread_local! {
+    static WRITING_8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A passage of the Lixeira stays out when empty, and out of a copy of
+/// format 8 (the one of 0.51; the passages are of level 3 only, F6a).
+fn skip_passage(passage: &str) -> bool {
+    passage.is_empty() || WRITING_8.with(std::cell::Cell::get)
+}
+
+/// Runs `write` serializing as a copy of format 8 ([`skip_passage`]).
+pub(crate) fn writing_format_8<T>(write: impl FnOnce() -> T) -> T {
+    WRITING_8.with(|w| w.set(true));
+    let out = write();
+    WRITING_8.with(|w| w.set(false));
+    out
+}
+
 /// Uma marca de exclusão definitiva (F4c).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeMark {
@@ -890,16 +908,15 @@ pub enum IntranetMutation {
     TrashItem {
         kind: String,
         id: i64,
-        /// The passage of this stay in the Lixeira (RF9), made by whoever
-        /// moves the item; empty in a change queued before 0.54.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
+        /// The passage of this stay in the Lixeira (RF9); empty before 0.54.
+        #[serde(default, skip_serializing_if = "skip_passage")]
         passage: String,
     },
     RestoreItem {
         kind: String,
         id: i64,
         /// The passage the restorer saw; empty before 0.54.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[serde(default, skip_serializing_if = "skip_passage")]
         expected_passage: String,
     },
     DeleteDocument {
@@ -955,7 +972,7 @@ pub enum IntranetMutation {
         kind: String,
         id: i64,
         /// The passage the purger saw; empty before 0.54 (never purges).
-        #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[serde(default, skip_serializing_if = "skip_passage")]
         expected_passage: String,
     },
     /// The Lixeira of the kinds addressed by uid (F6a): no number to
@@ -3623,7 +3640,9 @@ impl Store {
         let trash = self
             .conn
             .prepare(if n3b1_columns {
-                "SELECT kind,item_id,document_id,deleted_at,uid,passage,aliases FROM trash ORDER BY kind,item_id"
+                // A kind addressed by uid goes by its uid alone (F6a): each
+                // library has its own row for it.
+                "SELECT kind,CASE WHEN uid IS NULL THEN item_id ELSE 0 END,document_id,deleted_at,uid,passage,aliases FROM trash ORDER BY kind,item_id"
             } else {
                 "SELECT kind,item_id,document_id,deleted_at,NULL,'','' FROM trash ORDER BY kind,item_id"
             })?
@@ -4433,10 +4452,23 @@ impl Store {
             .collect();
         // A passage that comes with the row is kept (m1).
         for t in &snapshot.trash {
+            // A kind by uid: this library's row of it (none: nothing to keep).
+            let item_id = match (&t.uid, TrashKind::parse(&t.kind)) {
+                (Some(uid), Ok(kind)) if kind.by_uid() => {
+                    match crate::trash::row_of_uid(&tx, kind, uid)? {
+                        Some(row) => row,
+                        None => continue,
+                    }
+                }
+                _ => t.item_id,
+            };
             let passage = if t.passage.is_empty() {
-                let key = idents
-                    .get(&(t.kind.as_str(), t.item_id))
-                    .map_or_else(|| format!("sem-ident:{}", t.item_id), |i| (*i).to_owned());
+                let key = match &t.uid {
+                    Some(uid) => uid.clone(),
+                    None => idents
+                        .get(&(t.kind.as_str(), t.item_id))
+                        .map_or_else(|| format!("sem-ident:{}", t.item_id), |i| (*i).to_owned()),
+                };
                 crate::storage::legacy_passage(&t.kind, &key, &t.deleted_at)
             } else {
                 t.passage.clone()
@@ -4446,7 +4478,7 @@ impl Store {
                 "INSERT INTO trash(kind,item_id,document_id,deleted_at,uid,passage,aliases) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     t.kind,
-                    t.item_id,
+                    item_id,
                     t.document_id,
                     t.deleted_at,
                     t.uid,
@@ -4872,19 +4904,51 @@ impl Store {
             IntranetMutation::SetLinkActive { id, active } => self
                 .set_link_active(id, active)
                 .map(|()| MutationReply::Unit),
-            IntranetMutation::TrashByUid { .. }
-            | IntranetMutation::RestoreByUid { .. }
-            | IntranetMutation::PurgeByUid { .. } => Err(anyhow::anyhow!("F6a")),
-            IntranetMutation::TrashItem { kind, id, .. } => {
-                let parsed = TrashKind::parse(&kind)?;
-                self.trash_item(TrashTarget { kind: parsed, id })
+            IntranetMutation::TrashItem { kind, id, passage } => {
+                let kind = TrashKind::parse_by_number(&kind)?;
+                self.trash_item_as(TrashTarget { kind, id }, &passage, None, true)
                     .map(|document| MutationReply::Id(document.unwrap_or(0)))
             }
-            IntranetMutation::RestoreItem { kind, id, .. } => {
-                let parsed = TrashKind::parse(&kind)?;
-                self.restore_item(TrashTarget { kind: parsed, id })
+            IntranetMutation::RestoreItem {
+                kind,
+                id,
+                expected_passage,
+            } => {
+                let kind = TrashKind::parse_by_number(&kind)?;
+                self.restore_item_as(TrashTarget { kind, id }, &expected_passage)
                     .map(|document| MutationReply::Id(document.unwrap_or(0)))
             }
+            IntranetMutation::TrashByUid {
+                kind,
+                uid,
+                expected_version,
+                passage,
+            } => {
+                let (kind, row) = TrashKind::row_by_uid(&self.conn, &kind, &uid)?;
+                let id = row.context("Item não encontrado (já apagado?).")?;
+                self.trash_item_as(TrashTarget { kind, id }, &passage, expected_version, true)
+                    .map(|_| MutationReply::Unit)
+            }
+            IntranetMutation::RestoreByUid {
+                kind,
+                uid,
+                expected_passage,
+            } => match TrashKind::row_by_uid(&self.conn, &kind, &uid)? {
+                (_, None) => Err(crate::trash::restore_gone(&self.conn, &kind, &uid)),
+                (kind, Some(id)) => self
+                    .restore_item_as(TrashTarget { kind, id }, &expected_passage)
+                    .map(|_| MutationReply::Unit),
+            },
+            IntranetMutation::PurgeByUid {
+                kind,
+                uid,
+                expected_passage,
+            } => match TrashKind::row_by_uid(&self.conn, &kind, &uid)? {
+                (_, None) => Ok(MutationReply::Unit),
+                (kind, Some(id)) => self
+                    .purge_found(TrashTarget { kind, id }, &expected_passage)
+                    .map(|_| MutationReply::Unit),
+            },
             IntranetMutation::AddAttachment {
                 owner_kind,
                 owner_id,
@@ -4910,24 +4974,18 @@ impl Store {
             IntranetMutation::DeleteAttachment { id } => {
                 self.delete_attachment(id).map(|()| MutationReply::Unit)
             }
-            IntranetMutation::PurgeTrash { kind, id, .. } => {
-                let parsed = TrashKind::parse(&kind)?;
+            IntranetMutation::PurgeTrash {
+                kind,
+                id,
+                expected_passage,
+            } => {
+                let kind = TrashKind::parse_by_number(&kind)?;
                 // A purge replayed or sent from another device: its effect
                 // already holds when the item is gone (purged here too, or a
                 // record `Refs::resolve` proved gone: id 0), and it never
                 // deletes an item that is no longer in the Lixeira.
-                match crate::trash::purge_finds(&self.conn, parsed, id)? {
-                    crate::trash::PurgeFinds::InTrash => self
-                        .purge_trash_item(TrashTarget { kind: parsed, id })
-                        .map(|document| MutationReply::Id(document.unwrap_or(0))),
-                    crate::trash::PurgeFinds::Gone => Ok(MutationReply::Id(0)),
-                    crate::trash::PurgeFinds::Live => {
-                        Err(anyhow::anyhow!("{}", crate::trash::PURGE_RESTORED))
-                    }
-                    crate::trash::PurgeFinds::UnderTrashed => {
-                        Err(anyhow::anyhow!("{}", crate::trash::PURGE_UNDER_TRASHED))
-                    }
-                }
+                self.purge_found(TrashTarget { kind, id }, &expected_passage)
+                    .map(|document| MutationReply::Id(document.unwrap_or(0)))
             }
             IntranetMutation::DeleteDocument { id } => {
                 self.delete_document(id).map(|()| MutationReply::Unit)
@@ -13051,19 +13109,8 @@ impl Store {
             }
             M::UpdateAttachment { .. } => s.title = "Descrição de um anexo".into(),
             M::DeleteAttachment { .. } => s.title = "Exclusão de um anexo".into(),
-            M::TrashByUid { kind, .. } => {
-                s.title = format!("Excluir {}", crate::labels::item_kind(kind));
-                s.lenient = true;
-            }
-            M::RestoreByUid { kind, .. } => {
-                s.title = format!("Restaurar {} da Lixeira", crate::labels::item_kind(kind));
-                s.lenient = true;
-            }
-            M::PurgeByUid { kind, .. } => {
-                s.title = format!(
-                    "Apagar de vez da Lixeira: {}",
-                    crate::labels::item_kind(kind)
-                );
+            M::TrashByUid { .. } | M::RestoreByUid { .. } | M::PurgeByUid { .. } => {
+                s.title = mutation_label(mutation);
                 s.lenient = true;
             }
             M::PurgeTrash { kind, .. } => {
@@ -15016,7 +15063,13 @@ fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
     if let Some(new) = crate::idents::hooks::NEW_VARIANT.with(|h| h.get()) {
         return new(mutation);
     }
-    matches!(mutation, IntranetMutation::ConfirmSameMail { .. })
+    matches!(
+        mutation,
+        IntranetMutation::ConfirmSameMail { .. }
+            | IntranetMutation::TrashByUid { .. }
+            | IntranetMutation::RestoreByUid { .. }
+            | IntranetMutation::PurgeByUid { .. }
+    )
 }
 
 /// O nível que o retrato de um principal mostra: o esquema 23 só sai de um

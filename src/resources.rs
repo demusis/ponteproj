@@ -711,6 +711,45 @@ fn uses_of(conn: &Connection, resource_uid: &str) -> Result<Vec<ResourceUse>> {
     Ok(out)
 }
 
+/// The final effect of an atendimento purged (RF7): every use linked to it
+/// loses the link, with a new version each. Returns how many.
+pub(crate) fn unlink_attendance(tx: &Connection, actor: &str, id: i64) -> Result<usize> {
+    let rows = tx
+        .prepare("SELECT uid,document_id,payload FROM resource_uses")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut count = 0;
+    for (uid, document, blob) in rows {
+        let mut item: ResourceUse = decode(&blob)?;
+        if item.saiop_id != Some(id) {
+            continue;
+        }
+        item.saiop_id = None;
+        tx.execute(
+            "UPDATE resource_uses SET payload=?1 WHERE uid=?2",
+            params![encode(&item)?, uid],
+        )?;
+        record_mutation(
+            tx,
+            actor,
+            "resource_use",
+            version_key(&uid),
+            None,
+            "unlink_attendance",
+            document,
+            "Tirou o atendimento apagado de vez do uso",
+        )?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 fn load_resource(conn: &Connection, uid: &str) -> Result<Option<Resource>> {
     let blob: Option<Vec<u8>> = conn
         .query_row("SELECT payload FROM resources WHERE uid=?1", [uid], |r| {
@@ -1361,6 +1400,10 @@ impl Store {
             .map(|r| r.name)
             .unwrap_or_default();
         tx.execute("DELETE FROM resource_uses WHERE uid=?1", [uid])?;
+        tx.execute(
+            "DELETE FROM trash WHERE kind='resource_use' AND uid=?1",
+            [uid],
+        )?;
         record_mutation(
             &tx,
             &actor,

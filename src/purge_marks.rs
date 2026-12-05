@@ -398,13 +398,35 @@ pub(crate) fn record(tx: &Connection, actor: &str, kind: &str, id: i64) -> Resul
             .collect::<rusqlite::Result<_>>()?;
         gone.extend(tasks.into_iter().map(|task| ("task", task)));
     }
-    let at = moment(Utc::now());
+    let mut keyed = Vec::new();
     for (kind, id) in gone {
-        let Some(key) = crate::idents::ident_of(tx, kind, id)? else {
-            continue;
+        if let Some(key) = crate::idents::ident_of(tx, kind, id)? {
+            keyed.push((kind, id, key));
+        }
+    }
+    mark_all(tx, actor, keyed)
+}
+
+/// Marca o item `uid` de um tipo endereçado por uid (F6a), com o uid
+/// verdadeiro como chave, na transação que o apaga de vez.
+pub(crate) fn record_uid(tx: &Connection, actor: &str, kind: &str, uid: &str) -> Result<()> {
+    if !ready(tx)? || !BY_UID.contains(&kind) {
+        return Ok(());
+    }
+    mark_all(tx, actor, vec![(kind, 0, uid.to_owned())])
+}
+
+/// As marcas de `gone` (tipo, linha, chave), antes de as linhas saírem.
+fn mark_all(tx: &Connection, actor: &str, gone: Vec<(&str, i64, String)>) -> Result<()> {
+    let at = moment(Utc::now());
+    for (kind, id, key) in gone {
+        let uid = if BY_UID.contains(&kind) {
+            key.as_str()
+        } else {
+            ""
         };
         // O que há do registro agora, antes de sair.
-        let held = held_here(tx, kind, id, "")?;
+        let held = held_here(tx, kind, id, uid)?;
         let mut seen = PurgeSeen {
             updated_at: held.meta.updated_at,
             updated_by: held.meta.updated_by,

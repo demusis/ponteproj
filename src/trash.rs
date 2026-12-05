@@ -59,6 +59,22 @@ impl Kind {
             .find(|k| k.key() == value)
             .context("Tipo de item inválido na lixeira.")
     }
+    /// A kind a change names by number (`TrashItem`, `RestoreItem`,
+    /// `PurgeTrash`): never one addressed by uid.
+    pub(crate) fn parse_by_number(value: &str) -> Result<Self> {
+        let kind = Self::parse(value)?;
+        ensure!(!kind.by_uid(), "Tipo de item inválido na lixeira.");
+        Ok(kind)
+    }
+    /// A kind a change names by uid, and the local row of `uid` (if any).
+    pub(crate) fn row_by_uid(
+        conn: &Connection,
+        value: &str,
+        uid: &str,
+    ) -> Result<(Self, Option<i64>)> {
+        let kind = Self::parse(value)?;
+        Ok((kind, row_of_uid(conn, kind, uid)?))
+    }
     /// The table of the item's own row.
     pub fn table(self) -> &'static str {
         match self {
@@ -80,7 +96,6 @@ impl Kind {
 
 /// The local row of the item `uid` of a kind addressed by uid.
 pub fn row_of_uid(conn: &Connection, kind: Kind, uid: &str) -> Result<Option<i64>> {
-    ensure!(kind.by_uid(), "Tipo de item sem uid.");
     Ok(conn
         .query_row(
             &format!("SELECT id FROM {} WHERE uid=?1", kind.table()),
@@ -90,9 +105,75 @@ pub fn row_of_uid(conn: &Connection, kind: Kind, uid: &str) -> Result<Option<i64
         .optional()?)
 }
 
+/// Runs `write` in the caller's transaction with the Lixeira rows of `items`
+/// lifted and put back unchanged, so that the guards let the final effect
+/// clear a link in an item in the Lixeira (RF7).
+pub(crate) fn with_lifted<T>(
+    tx: &Connection,
+    items: &[(&str, i64)],
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS lifted_trash AS SELECT * FROM main.trash WHERE 0",
+    )?;
+    for (kind, id) in items {
+        for sql in [
+            "INSERT INTO temp.lifted_trash SELECT * FROM main.trash WHERE kind=?1 AND item_id=?2",
+            "DELETE FROM main.trash WHERE kind=?1 AND item_id=?2",
+        ] {
+            tx.execute(sql, params![kind, id])?;
+        }
+    }
+    let out = write()?;
+    tx.execute_batch(
+        "INSERT INTO main.trash SELECT * FROM temp.lifted_trash; DELETE FROM temp.lifted_trash;",
+    )?;
+    Ok(out)
+}
+/// The final effect on every task (RF7), in the Lixeira or not: one `change`
+/// edits gets a new version. Returns how many.
+pub(crate) fn rewrite_tasks(
+    tx: &Connection,
+    actor: &str,
+    action: &str,
+    change: impl Fn(&mut Task) -> bool,
+) -> Result<usize> {
+    let rows = tx
+        .prepare("SELECT id,document_id,payload FROM tasks")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, Option<i64>, Vec<u8>)>>>()?;
+    let mut count = 0;
+    for (id, document, blob) in rows {
+        let mut task: Task = serde_json::from_slice(&protection::unseal(&blob)?)?;
+        if !change(&mut task) {
+            continue;
+        }
+        let blob = protection::seal(&serde_json::to_vec(&task)?)?;
+        with_lifted(
+            tx,
+            &[("task", id), ("document", document.unwrap_or(0))],
+            || {
+                tx.execute("UPDATE tasks SET payload=?1 WHERE id=?2", params![blob, id])?;
+                Ok(())
+            },
+        )?;
+        let details = format!(
+            "Tirou um vínculo apagado de vez da tarefa \"{}\"",
+            task.title
+        );
+        crate::intranet::record_mutation(tx, actor, "task", id, None, action, document, &details)?;
+        count += 1;
+    }
+    Ok(count)
+}
+/// The uids in the Lixeira of a kind by uid (lists leave them out, RF7).
+pub fn trashed_uids(conn: &Connection, kind: Kind) -> Result<BTreeSet<String>> {
+    let mut statement = conn.prepare("SELECT uid FROM trash WHERE kind=?1 AND uid IS NOT NULL")?;
+    let rows = statement.query_map([kind.key()], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 /// The uid of the local row `id` of a kind addressed by uid.
 pub fn uid_of_row(conn: &Connection, kind: Kind, id: i64) -> Result<Option<String>> {
-    ensure!(kind.by_uid(), "Tipo de item sem uid.");
     Ok(conn
         .query_row(
             &format!("SELECT uid FROM {} WHERE id=?1", kind.table()),
@@ -227,6 +308,119 @@ pub fn contains(conn: &Connection, kind: Kind, id: i64) -> Result<bool> {
         params![kind.key(), id],
         |r| r.get(0),
     )?)
+}
+/// The order of the expiry and of "Esvaziar" (§6.2).
+const PURGE_ORDER: &str = "CASE kind WHEN 'document' THEN 0 WHEN 'task' THEN 1 WHEN 'saiop' THEN 3 WHEN 'resource_use' THEN 4 WHEN 'project' THEN 5 WHEN 'category' THEN 6 ELSE 2 END";
+/// A new passage through the Lixeira (RF9), made by whoever moves the item.
+pub fn new_passage() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+/// The passage and the aliases of the stay of an item in the Lixeira.
+pub fn stay(conn: &Connection, kind: Kind, id: i64) -> Result<Option<(String, Vec<String>)>> {
+    Ok(stay_of(conn, kind, id)?.map(|(_, stay)| stay))
+}
+/// [`stay`], with the document the item hangs from in the Lixeira.
+type Stay = (Option<i64>, (String, Vec<String>));
+fn stay_of(conn: &Connection, kind: Kind, id: i64) -> Result<Option<Stay>> {
+    Ok(conn
+        .query_row(
+            "SELECT document_id,passage,aliases FROM trash WHERE kind=?1 AND item_id=?2",
+            params![kind.key(), id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)),
+        )
+        .optional()?
+        .map(|(document, passage, aliases)| {
+            let aliases = aliases.split_whitespace().map(str::to_owned).collect();
+            (document, (passage, aliases))
+        }))
+}
+/// Whether `expected` names this stay: its passage or one of its aliases.
+fn same_stay(stay: &(String, Vec<String>), expected: &str) -> bool {
+    !expected.is_empty() && (stay.0 == expected || stay.1.iter().any(|a| a == expected))
+}
+/// The key of the versions of an item: its number, or the key of its uid.
+fn version_id(conn: &Connection, kind: Kind, id: i64) -> Result<i64> {
+    if !kind.by_uid() {
+        return Ok(id);
+    }
+    Ok(uid_of_row(conn, kind, id)?.map_or(id, |uid| crate::work_templates::version_key(&uid)))
+}
+/// "O item já foi apagado de vez em outro aparelho em <data>.", with the
+/// moment of its purge mark when there is one.
+pub(crate) fn restore_gone(conn: &Connection, kind: &str, key: &str) -> anyhow::Error {
+    let at: Option<String> = conn
+        .query_row(
+            "SELECT purged_at FROM purge_marks WHERE kind=?1 AND key=?2",
+            [kind, key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match at {
+        Some(at) => anyhow::anyhow!("{RESTORE_GONE} em {}.", crate::labels::datetime(&at)),
+        None => anyhow::anyhow!("{RESTORE_GONE}."),
+    }
+}
+/// Which change of the Lixeira a [`mutation_of`] builds.
+#[derive(Clone, Copy)]
+enum Step {
+    Trash,
+    Restore,
+    Purge,
+}
+/// The change of `step` on `target` with `passage`, by uid where it applies.
+fn mutation_of(
+    conn: &Connection,
+    target: &Target,
+    step: Step,
+    passage: String,
+) -> Result<crate::intranet::IntranetMutation> {
+    use crate::intranet::IntranetMutation as M;
+    let kind = target.kind.key().to_owned();
+    let id = target.id;
+    if target.kind.by_uid() {
+        let uid = uid_of_row(conn, target.kind, id)?.context("Item não encontrado.")?;
+        return Ok(match step {
+            Step::Trash => M::TrashByUid {
+                kind,
+                uid,
+                expected_version: None,
+                passage,
+            },
+            Step::Restore => M::RestoreByUid {
+                kind,
+                uid,
+                expected_passage: passage,
+            },
+            Step::Purge => M::PurgeByUid {
+                kind,
+                uid,
+                expected_passage: passage,
+            },
+        });
+    }
+    Ok(match step {
+        Step::Trash => M::TrashItem { kind, id, passage },
+        Step::Restore => M::RestoreItem {
+            kind,
+            id,
+            expected_passage: passage,
+        },
+        Step::Purge => M::PurgeTrash {
+            kind,
+            id,
+            expected_passage: passage,
+        },
+    })
+}
+/// The document in the main computer's answer (none for the kinds by uid).
+fn replied(reply: crate::intranet::MutationReply, what: &str) -> Result<Option<i64>> {
+    match reply {
+        crate::intranet::MutationReply::Id(doc) => Ok((doc != 0).then_some(doc)),
+        crate::intranet::MutationReply::Unit => Ok(None),
+        _ => anyhow::bail!("Resposta inesperada do computador principal ao {what}."),
+    }
 }
 pub fn require_active_document(conn: &Connection, id: i64) -> Result<()> {
     ensure!(
@@ -423,8 +617,21 @@ fn label(conn: &Connection, kind: Kind, id: i64) -> Result<(Option<i64>, String)
             };
             Ok((doc, format!("Anexo “{}” {owner}", meta.name)))
         }
-        _ => anyhow::bail!("F6a"),
+        // Hung from no document: a document purged never takes them along.
+        _ => Ok((None, other_label(conn, kind, id)?)),
     }
+}
+/// The label of an atendimento and of the kinds addressed by uid.
+fn other_label(conn: &Connection, kind: Kind, id: i64) -> Result<String> {
+    if kind == Kind::Saiop {
+        return Ok(format!("Atendimento #{id}"));
+    }
+    let uid = uid_of_row(conn, kind, id)?.context("Item não encontrado.")?;
+    Ok(match kind {
+        Kind::Project => format!("Projeto “{}”", crate::projects::name_of(conn, &uid)?),
+        Kind::Category => format!("Categoria “{}”", crate::categories::name_of(conn, &uid)?),
+        _ => format!("Reserva/uso {}", &uid[..uid.len().min(8)]),
+    })
 }
 /// "ORG-… — title" of a document, whether or not it is in the Lixeira.
 fn document_text(conn: &Connection, id: i64) -> Option<String> {
@@ -504,7 +711,7 @@ fn describe(conn: &Connection, kind: Kind, id: i64) -> Result<(String, String)> 
             };
             (meta.name, owner)
         }
-        _ => anyhow::bail!("F6a"),
+        _ => (other_label(conn, kind, id)?, String::new()),
     })
 }
 /// Lowercase without accents, for searching.
@@ -767,10 +974,10 @@ impl Store {
     pub fn expired_trash(&self, days: u32) -> Result<Vec<Target>> {
         ensure!(days > 0, "Sem prazo, nada vence.");
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(i64::from(days))).to_rfc3339();
-        let mut statement = self.conn.prepare(
+        let mut statement = self.conn.prepare(&format!(
             "SELECT kind,item_id FROM trash WHERE deleted_at < ?1
-             ORDER BY CASE kind WHEN 'document' THEN 0 ELSE 1 END, deleted_at, item_id",
-        )?;
+             ORDER BY {PURGE_ORDER}, deleted_at, item_id"
+        ))?;
         let rows = statement.query_map([cutoff], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
@@ -808,10 +1015,10 @@ impl Store {
     /// its reason is returned; the others still go.
     pub fn purge_all_trash(&mut self) -> Result<(usize, Vec<String>)> {
         let targets: Vec<Target> = {
-            let mut statement = self.conn.prepare(
+            let mut statement = self.conn.prepare(&format!(
                 "SELECT kind,item_id FROM trash
-                 ORDER BY CASE kind WHEN 'document' THEN 0 WHEN 'task' THEN 1 ELSE 2 END, deleted_at, item_id",
-            )?;
+                 ORDER BY {PURGE_ORDER}, deleted_at, item_id"
+            ))?;
             let rows =
                 statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             rows.map(|row| {
@@ -841,44 +1048,49 @@ impl Store {
     /// holds, a capture with its files, a task with its attachments, or one
     /// attachment. On a client computer the request goes to the main one.
     pub fn purge_trash_item(&mut self, target: Target) -> Result<Option<i64>> {
+        // An item no longer in this Lixeira is refused here, never queued
+        // nor sent; it names the passage shown (RF9).
+        let (passage, _) =
+            stay(&self.conn, target.kind, target.id)?.context("O item não está na lixeira.")?;
         if let Some(cfg) = self.client_config()? {
-            // The Lixeira on the screen is this library's (in a shared
-            // folder, and on a team client too, whose library mirrors the
-            // main computer's): an item no longer in it (a screen not
-            // refreshed yet, a click on what was already purged here) is
-            // refused here and never queued nor sent. Only the replay of a
-            // purge made on another device takes an item already gone as
-            // done (see `execute_mutation`).
-            ensure!(
-                contains(&self.conn, target.kind, target.id)?,
-                "O item não está na lixeira."
-            );
-            match self.remote_mutate(
-                &cfg,
-                crate::intranet::IntranetMutation::PurgeTrash {
-                    kind: target.kind.key().into(),
-                    id: target.id,
-                    expected_passage: String::new(),
-                },
-            )? {
-                crate::intranet::MutationReply::Id(doc) => return Ok((doc != 0).then_some(doc)),
-                _ => anyhow::bail!("Resposta inesperada do computador principal ao apagar o item."),
-            }
+            let mutation = mutation_of(&self.conn, &target, Step::Purge, passage)?;
+            return replied(self.remote_mutate(&cfg, mutation)?, "apagar o item");
         }
+        self.purge_trash_as(target, &passage)
+    }
+    /// A purge met here, as another device or the queue sent it: done when
+    /// the item is gone, never applied to an item out of the Lixeira.
+    pub(crate) fn purge_found(&mut self, target: Target, expected: &str) -> Result<Option<i64>> {
+        match purge_finds(&self.conn, target.kind, target.id)? {
+            PurgeFinds::InTrash => self.purge_trash_as(target, expected),
+            PurgeFinds::Gone => Ok(None),
+            PurgeFinds::Live => anyhow::bail!("{PURGE_RESTORED}"),
+            PurgeFinds::UnderTrashed => anyhow::bail!("{PURGE_UNDER_TRASHED}"),
+        }
+    }
+    /// The purge of the stay `expected` names, checked in the transaction of
+    /// its effect: without a passage, or of another stay, nothing goes.
+    pub(crate) fn purge_trash_as(&mut self, target: Target, expected: &str) -> Result<Option<i64>> {
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
-        let document: Option<i64> = tx
-            .query_row(
-                "SELECT document_id FROM trash WHERE kind=?1 AND item_id=?2",
-                params![target.kind.key(), target.id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .context("O item não está na lixeira.")?;
+        let (document, seen) =
+            stay_of(&tx, target.kind, target.id)?.context("O item não está na lixeira.")?;
+        ensure!(!expected.is_empty(), "{PURGE_UNPROVEN}");
+        ensure!(same_stay(&seen, expected), "{PURGE_OTHER_PASSAGE}");
         let (_, text) = label(&tx, target.kind, target.id)?;
+        let versions = version_id(&tx, target.kind, target.id)?;
+        let uid = if target.kind.by_uid() {
+            uid_of_row(&tx, target.kind, target.id)?.context("Item não encontrado.")?
+        } else {
+            String::new()
+        };
         // A marca sai com o item, nesta transação (F4c); o que for recusado
-        // adiante desfaz as duas.
-        crate::purge_marks::record(&tx, &actor, target.kind.key(), target.id)?;
+        // adiante desfaz as duas. Os tipos por uid, com o uid verdadeiro.
+        if target.kind.by_uid() {
+            crate::purge_marks::record_uid(&tx, &actor, target.kind.key(), &uid)?;
+        } else {
+            crate::purge_marks::record(&tx, &actor, target.kind.key(), target.id)?;
+        }
         match target.kind {
             Kind::Document => {
                 tx.execute(
@@ -926,7 +1138,13 @@ impl Store {
             Kind::Attachment => {
                 tx.execute("DELETE FROM attachments WHERE id=?1", [target.id])?;
             }
-            _ => anyhow::bail!("F6a"),
+            // The final effect (RF7), on every dependent.
+            Kind::Saiop => _ = Store::purge_attendance_tx(&tx, &actor, target.id)?,
+            Kind::Project => _ = crate::projects::purge_project_tx(&tx, &actor, &uid)?,
+            Kind::Category => _ = crate::categories::purge_category_tx(&tx, &actor, &uid)?,
+            Kind::ResourceUse => {
+                _ = tx.execute("DELETE FROM resource_uses WHERE uid=?1", [&uid])?
+            }
         }
         tx.execute(
             "DELETE FROM trash WHERE kind=?1 AND item_id=?2",
@@ -934,13 +1152,13 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM item_versions WHERE kind=?1 AND item_id=?2",
-            params![target.kind.key(), target.id],
+            params![target.kind.key(), versions],
         )?;
         crate::intranet::record_mutation(
             &tx,
             &actor,
             target.kind.key(),
-            target.id,
+            versions,
             None,
             "purge_trash",
             if target.kind != Kind::Document {
@@ -959,46 +1177,80 @@ impl Store {
     /// document the item belongs to; on a client computer it is sent to the
     /// main one.
     pub fn trash_item(&mut self, target: Target) -> Result<Option<i64>> {
+        let passage = new_passage();
         if let Some(cfg) = self.client_config()? {
-            match self.remote_mutate(
-                &cfg,
-                crate::intranet::IntranetMutation::TrashItem {
-                    kind: target.kind.key().into(),
-                    id: target.id,
-                    passage: String::new(),
-                },
-            )? {
-                crate::intranet::MutationReply::Id(doc) => return Ok((doc != 0).then_some(doc)),
-                _ => {
-                    anyhow::bail!("Resposta inesperada do computador principal ao excluir o item.")
-                }
-            }
+            // A second click is refused here, never queued.
+            ensure!(
+                !contains(&self.conn, target.kind, target.id)?,
+                "O item já está na lixeira."
+            );
+            let mutation = mutation_of(&self.conn, &target, Step::Trash, passage)?;
+            return replied(self.remote_mutate(&cfg, mutation)?, "excluir o item");
         }
+        self.trash_item_as(target, &passage, None, false)
+    }
+    /// The move with `passage` (none before 0.54: the passage of legacy). A
+    /// change from elsewhere that finds the item in the Lixeira keeps the
+    /// passage present, keeps its own as an alias, and is done (§6.2, m1).
+    pub(crate) fn trash_item_as(
+        &mut self,
+        target: Target,
+        passage: &str,
+        expected_version: Option<i64>,
+        replayed: bool,
+    ) -> Result<Option<i64>> {
+        ensure!(
+            passage.len() <= 64
+                && passage
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "A passagem pela Lixeira desta alteração é inválida."
+        );
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
+        if let (true, Some((document, (kept, mut aliases)))) =
+            (replayed, stay_of(&tx, target.kind, target.id)?)
+        {
+            if !passage.is_empty() && kept != passage && !aliases.iter().any(|a| a == passage) {
+                aliases.push(passage.to_owned());
+                tx.execute(
+                    "UPDATE trash SET aliases=?1 WHERE kind=?2 AND item_id=?3",
+                    params![aliases.join(" "), target.kind.key(), target.id],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(document);
+        }
         let plan = deletion_plan(&tx, target.clone())?;
         ensure!(
             plan.blocker.is_none(),
             "{}",
             plan.blocker.as_deref().unwrap_or("Exclusão bloqueada.")
         );
-        // Until the passage of a stay is made by whoever moves the item (F6a),
-        // the stay carries the passage of legacy of its own row: the item's
-        // identity and the moment (the same function the update uses).
         let moved_at = chrono::Utc::now().to_rfc3339();
-        let passage = crate::storage::legacy_passage(
-            target.kind.key(),
-            &crate::idents::ident_of(&tx, target.kind.key(), target.id)?
-                .unwrap_or_else(|| format!("sem-ident:{}", target.id)),
-            &moved_at,
-        );
+        let uid = if target.kind.by_uid() {
+            uid_of_row(&tx, target.kind, target.id)?
+        } else {
+            None
+        };
+        let passage = if passage.is_empty() {
+            let key = match &uid {
+                Some(uid) => uid.clone(),
+                None => crate::idents::ident_of(&tx, target.kind.key(), target.id)?
+                    .unwrap_or_else(|| format!("sem-ident:{}", target.id)),
+            };
+            crate::storage::legacy_passage(target.kind.key(), &key, &moved_at)
+        } else {
+            passage.to_owned()
+        };
         tx.execute(
-            "INSERT INTO trash(kind,item_id,document_id,deleted_at,passage) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO trash(kind,item_id,document_id,deleted_at,uid,passage) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 target.kind.key(),
                 target.id,
                 plan.document,
                 moved_at,
+                uid,
                 passage
             ],
         )?;
@@ -1012,8 +1264,8 @@ impl Store {
             &tx,
             &actor,
             target.kind.key(),
-            target.id,
-            None,
+            version_id(&tx, target.kind, target.id)?,
+            expected_version,
             "trash_item",
             plan.document,
             &format!("Moveu para a lixeira: {}", plan.label),
@@ -1110,31 +1362,37 @@ impl Store {
         .collect()
     }
     pub fn restore_item(&mut self, target: Target) -> Result<Option<i64>> {
+        let (passage, _) =
+            stay(&self.conn, target.kind, target.id)?.context("O item não está na lixeira.")?;
         if let Some(cfg) = self.client_config()? {
-            match self.remote_mutate(
-                &cfg,
-                crate::intranet::IntranetMutation::RestoreItem {
-                    kind: target.kind.key().into(),
-                    id: target.id,
-                    expected_passage: String::new(),
-                },
-            )? {
-                crate::intranet::MutationReply::Id(doc) => return Ok((doc != 0).then_some(doc)),
-                _ => {
-                    anyhow::bail!("Resposta inesperada do computador principal ao restaurar item.")
-                }
-            }
+            let mutation = mutation_of(&self.conn, &target, Step::Restore, passage)?;
+            return replied(self.remote_mutate(&cfg, mutation)?, "restaurar item");
         }
+        self.restore_item_as(target, &passage)
+    }
+    /// The restoration of the stay `expected` names, checked in the
+    /// transaction of its effect; without a passage, only a stay of legacy.
+    pub(crate) fn restore_item_as(
+        &mut self,
+        target: Target,
+        expected: &str,
+    ) -> Result<Option<i64>> {
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
-        let document: Option<i64> = tx
-            .query_row(
-                "SELECT document_id FROM trash WHERE kind=?1 AND item_id=?2",
-                params![target.kind.key(), target.id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .context("O item não está na lixeira.")?;
+        let Some((document, seen)) = stay_of(&tx, target.kind, target.id)? else {
+            if purge_finds(&tx, target.kind, target.id)? == PurgeFinds::Gone {
+                anyhow::bail!("{RESTORE_GONE}.");
+            }
+            anyhow::bail!("O item não está na lixeira.");
+        };
+        ensure!(
+            if expected.is_empty() {
+                seen.0.starts_with("l-")
+            } else {
+                same_stay(&seen, expected)
+            },
+            "{RESTORE_OTHER_PASSAGE}"
+        );
         if let (true, Some(document)) = (target.kind != Kind::Document, document) {
             require_active_document(&tx, document)?;
         }
@@ -1142,7 +1400,7 @@ impl Store {
             ensure_tasks_readable(&tx, target.id)?;
         }
         let mut repaired_tasks = Vec::new();
-        if !matches!(target.kind, Kind::Capture | Kind::Attachment) {
+        if matches!(target.kind, Kind::Task | Kind::Document) {
             let all = all_tasks(&tx)?;
             // Include unreadable archived rows: they still exist and must not
             // be mistaken for purged dependencies.
@@ -1222,7 +1480,7 @@ impl Store {
             &tx,
             &actor,
             target.kind.key(),
-            target.id,
+            version_id(&tx, target.kind, target.id)?,
             None,
             "restore_item",
             document,

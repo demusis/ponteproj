@@ -95,6 +95,7 @@ impl IdKind {
             "capture" => Some(IdKind::Capture),
             "task" => Some(IdKind::Task),
             "attachment" => Some(IdKind::Attachment),
+            "saiop" => Some(IdKind::Saiop),
             _ => None,
         }
     }

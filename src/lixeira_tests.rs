@@ -535,10 +535,14 @@ fn lixeira_old_copy_purge_already_done_is_no_card() {
 fn lixeira_keep_mine_still_purges_the_proven_record_in_the_lixeira() {
     let Folder { mut a, mut b, .. } = folder(true);
     let xb = x_of(&b);
+    // Made by 0.54: it names the passage B shows (F6a).
     let mutation = IntranetMutation::PurgeTrash {
         kind: "document".into(),
         id: xb,
-        expected_passage: String::new(),
+        expected_passage: crate::trash::stay(&b.conn, Kind::Document, xb)
+            .unwrap()
+            .unwrap()
+            .0,
     };
     let refs = crate::idrefs::Refs::capture(&b.conn, &mutation, None).unwrap();
     assert!(refs.is_some(), "proofs captured on B");

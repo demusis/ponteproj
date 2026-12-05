@@ -257,6 +257,13 @@ fn ensure_trash_is_whole(snapshot: &CabinetSnapshot) -> Result<()> {
                 snapshot.attachments.iter().any(|a| a.id == row.item_id),
                 "o anexo",
             ),
+            "saiop" => (
+                snapshot
+                    .saiop_attendances
+                    .iter()
+                    .any(|a| a.attendance.id == row.item_id),
+                "o atendimento",
+            ),
             _ => (true, ""),
         };
         ensure!(
@@ -1075,6 +1082,19 @@ mod tests {
                 id: second.document_id,
             })
             .unwrap();
+        // A project in the Lixeira, addressed by uid (F6a).
+        let trashed = store
+            .save_project(&crate::projects::Project::new("Projeto na Lixeira"))
+            .unwrap();
+        let row = crate::trash::row_of_uid(&store.conn, crate::trash::Kind::Project, &trashed.uid)
+            .unwrap()
+            .unwrap();
+        store
+            .trash_item(crate::trash::Target {
+                kind: crate::trash::Kind::Project,
+                id: row,
+            })
+            .unwrap();
         store
     }
 
@@ -1138,6 +1158,13 @@ mod tests {
             team_events
         );
         assert!(!before.trash.is_empty());
+        assert!(
+            before
+                .trash
+                .iter()
+                .any(|t| t.kind == "project" && t.item_id == 0 && t.uid.is_some()),
+            "a row by uid travels"
+        );
         assert!(!before.templates.templates.is_empty() && !before.templates.blocks.is_empty());
         assert!(before.notes.len() >= 2 && before.drafts.len() >= 2);
         assert!(!before.projects.is_empty() && !before.categories.is_empty());

@@ -507,6 +507,30 @@ fn new_uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// The name of the project `uid`.
+pub(crate) fn name_of(conn: &Connection, uid: &str) -> Result<String> {
+    Ok(read_all(conn)?
+        .into_iter()
+        .find(|p| p.uid == uid)
+        .context("Projeto não encontrado (já apagado?).")?
+        .name)
+}
+
+/// The final effect of a project purged from the Lixeira (RF7): the row goes
+/// and every task that has it (active, in the Lixeira or hidden under a
+/// document in it) loses the link, with a new version each, so that the
+/// snapshot carries the clean payload. Returns how many tasks lost it.
+pub(crate) fn purge_project_tx(tx: &Connection, actor: &str, uid: &str) -> Result<usize> {
+    tx.execute("DELETE FROM projects WHERE uid=?1", [uid])?;
+    crate::trash::rewrite_tasks(tx, actor, "unlink_project", |task| {
+        let had = task.project_uid == uid;
+        if had {
+            task.project_uid.clear();
+        }
+        had
+    })
+}
+
 /// Every project with its uid, by name; read inside a transaction or not.
 fn read_all(conn: &Connection) -> Result<Vec<Project>> {
     let mut statement = conn.prepare("SELECT uid,payload FROM projects")?;
@@ -602,10 +626,12 @@ impl Store {
         self.cached("projects", || read_all(&self.conn))
     }
 
-    /// The projects to list and to choose from: those in the Lixeira are
-    /// left out (RF7). A link to one is read with [`Store::list_projects`].
+    /// The projects to list and choose from, without the Lixeira (RF7).
     pub fn list_projects_active(&self) -> Result<Vec<Project>> {
-        self.list_projects()
+        let trashed = crate::trash::trashed_uids(&self.conn, crate::trash::Kind::Project)?;
+        let mut all = self.list_projects()?;
+        all.retain(|p| !trashed.contains(&p.uid));
+        Ok(all)
     }
 
     /// The project with this uid, if it exists.
@@ -848,6 +874,7 @@ impl Store {
             .find(|p| p.uid == uid)
             .context("Projeto não encontrado (já apagado?).")?;
         tx.execute("DELETE FROM projects WHERE uid=?1", [uid])?;
+        tx.execute("DELETE FROM trash WHERE kind='project' AND uid=?1", [uid])?;
         // Tasks in the trash cannot be edited and are left as they are: the
         // uid they keep means nothing once the project is gone, and a task
         // read from the library never shows it.
