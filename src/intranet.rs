@@ -9481,7 +9481,11 @@ impl Store {
         }
         if let Some(store) = &temp {
             reporter.step("Atualizando o acervo deste computador…");
-            let before = self.version_map()?;
+            // A copy of format 8 carries no identities: its adoption draws
+            // new ones for every row, so there the items are compared by
+            // their numbers, as before the identities.
+            let by_ident = !final_snapshot.idents.is_empty();
+            let before = self.version_map(by_ident)?;
             let last_notice = self.last_renumber_notice_id();
             self.arrivals_outcome = None;
             let applied_here = self.apply_snapshot_and(
@@ -9494,7 +9498,7 @@ impl Store {
                 self.keep_conflicts(&conflicts)?;
                 return Err(error);
             }
-            for (key, version) in &self.version_map()? {
+            for (key, version) in &self.version_map(by_ident)? {
                 if key.0 == "cabinet" {
                     continue;
                 }
@@ -9934,8 +9938,9 @@ impl Store {
     /// The version of each item here, keyed by its kind and its key: for a
     /// row key of a mapped kind, the identity of the row (v2 §2.6: before
     /// and after an adoption that may give it another number), otherwise
-    /// the key as it is.
-    fn version_map(&self) -> Result<BTreeMap<(String, String), i64>> {
+    /// the key as it is. Without `by_ident` (the adoption of a copy of
+    /// format 8, which draws new identities), every key as it is.
+    fn version_map(&self, by_ident: bool) -> Result<BTreeMap<(String, String), i64>> {
         let mut statement = self
             .conn
             .prepare("SELECT kind,item_id,version FROM item_versions")?;
@@ -9949,7 +9954,8 @@ impl Store {
         let mut out = BTreeMap::new();
         for row in rows {
             let (kind, id, version) = row?;
-            let ident = match crate::mapper::row_kind(&kind).filter(|k| crate::mapper::addressed(k))
+            let ident = match crate::mapper::row_kind(&kind)
+                .filter(|k| by_ident && crate::mapper::addressed(k))
             {
                 Some(row_kind) => crate::idents::ident_of(&self.conn, row_kind, id)?,
                 None => None,
