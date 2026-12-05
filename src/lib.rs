@@ -268,12 +268,12 @@ mod p4p1_tests;
 /// P4p2: a troca de senha da pasta do ponto sem volta em diante (tests only).
 #[cfg(test)]
 mod p4p2_tests;
-/// P6a: alterações recentes, núcleo e computador (tests only).
-#[cfg(test)]
-mod p6a_tests;
 /// P4s: as senhas guardadas das cópias à parte (tests only).
 #[cfg(test)]
 mod p4s_tests;
+/// P6a: alterações recentes, núcleo e computador (tests only).
+#[cfg(test)]
+mod p6a_tests;
 /// Pacote F2 + F3 (0.52.0): the features of 0.51.0 that create or edit
 /// records, under the rules of F3 (tests only).
 #[cfg(test)]

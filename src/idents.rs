@@ -2147,7 +2147,7 @@ pub mod test_support {
     /// The tables the 0.54 makes when it migrates (the receipts of the plans,
     /// the durable logs of the identities) that a fresh library of 21 or 22
     /// does not have: they are made the first time a command needs them.
-    const LAZY_TABLES: [&str; 9] = [
+    const LAZY_TABLES: [&str; 10] = [
         "plan_import_log",
         "plan_revision_log",
         "ident_meta",
