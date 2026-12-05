@@ -5861,12 +5861,14 @@ mod tests {
         assert!(create_task(&mut store, &json!({"title": "Ruim", "project_uid": "abc"})).is_err());
         assert!(create_task(&mut store, &json!({"title": "Ruim", "project_uid": 5})).is_err());
 
-        // Deleting keeps the tasks, with no project.
+        // Deleting moves it to the Lixeira (F6b): the tasks keep it, and the
+        // passage is told for the "Desfazer".
         let gone = delete_project(&mut store, &uid).unwrap();
-        assert_eq!(gone["released"], 4);
+        assert_eq!(gone["trashed"], true);
+        assert_eq!(gone["passage"].as_str().unwrap().len(), 32);
         assert!(list_projects(&store, today).unwrap()["projects"].as_array().unwrap().is_empty());
         assert_eq!(store.list_tasks().unwrap().len(), 6, "the triage task of the document too");
-        assert!(store.list_tasks().unwrap().iter().all(|t| t.project_uid.is_empty()));
+        assert_eq!(store.list_tasks().unwrap().iter().filter(|t| t.project_uid == uid).count(), 4);
         assert_eq!(get_project(&store, &uid, today).unwrap_err().to_string(), PROJECT_GONE);
         assert_eq!(delete_project(&mut store, &uid).unwrap_err().to_string(), PROJECT_GONE);
         assert_eq!(
@@ -6635,12 +6637,13 @@ mod tests {
         assert_eq!(computer.list_projects().unwrap().len(), 2);
         let pintar = computer.list_tasks().unwrap().into_iter().find(|t| t.title == "Pintar").unwrap();
         assert_eq!(pintar.project_uid, uid);
-        // The computer deletes the first project: its task stays on the phone.
+        // The computer deletes the first project (to the Lixeira, F6b): the
+        // phone no longer lists it, and its task stays on the phone.
         computer.delete_project(&project.uid).unwrap();
         computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
         std::fs::copy(&drive, &work).unwrap();
         sync_paths(&mut phone, &work_s, "", KEY).unwrap();
-        assert_eq!(phone.list_projects().unwrap().len(), 1);
+        assert_eq!(list_projects(&phone, today).unwrap()["projects"].as_array().unwrap().len(), 1);
         assert_eq!(phone.list_tasks().unwrap().len(), 2, "the tasks stay");
     }
 

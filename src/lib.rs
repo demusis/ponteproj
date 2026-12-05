@@ -231,6 +231,9 @@ mod f4c_tests;
 /// F6a: a passagem pela Lixeira, os tipos por uid e o vínculo (tests only).
 #[cfg(test)]
 mod f6a_tests;
+/// F6b: projetos e categorias na Lixeira; exclusões antigas (tests only).
+#[cfg(test)]
+mod f6b_tests;
 /// The queue of changes made here: a change applied to this library and
 /// its queue entry survive a crash together (tests only).
 #[cfg(test)]
