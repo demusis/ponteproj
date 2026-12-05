@@ -204,8 +204,9 @@ fn f6_local_move_writes_a_new_passage_each_stay() {
 /// m1: A e B mandam X para a Lixeira sem rede. Fica a passagem de quem foi
 /// aplicado primeiro; a de B vira apelido, sem cartão; a purga e a
 /// restauração de B, com a passagem dele, valem pelo apelido. No terceiro
-/// ensaio, A restaura e manda de novo antes de B voltar: o apelido saiu com
-/// a estadia anterior e a purga de B vira o cartão de passagem.
+/// ensaio, B manda e apaga de vez sem rede, e A, antes de B voltar, manda,
+/// restaura e manda de novo: a alteração de B viu outra versão de X, não
+/// vira apelido da estadia nova, e a purga de B vira o cartão de passagem.
 #[test]
 fn f6_move_to_trash_already_trashed_keeps_first_passage_and_alias() {
     // Ensaio 1: purga pelo apelido.
@@ -249,22 +250,24 @@ fn f6_move_to_trash_already_trashed_keeps_first_passage_and_alias() {
         assert!(store.document_state(id).unwrap() == crate::trash::ItemState::Active);
     }
 
-    // Ensaio 3: o apelido sai com a estadia.
+    // Ensaio 3: a estadia nova não é a que B viu (§6.5, ordem sem rede).
     let mut w = world();
     let (xa, xb) = (x(&w.a), x(&w.b));
-    w.a.trash_item(doc(xa)).unwrap();
     w.b.trash_item(doc(xb)).unwrap();
-    w.sa();
-    w.sb();
-    let xb = x(&w.b);
     w.b.purge_trash_item(doc(xb)).unwrap();
+    w.a.trash_item(doc(xa)).unwrap();
     w.a.restore_item(doc(xa)).unwrap();
     w.a.trash_item(doc(xa)).unwrap();
     w.sa();
     w.sb();
-    let xb = x(&w.b);
-    assert!(exists(&w.b, "documents", xb), "nada apagado");
-    assert!(in_trash(&w.b, Kind::Document, xb), "X continua na Lixeira");
+    w.sa();
+    for store in [&w.a, &w.b] {
+        let id = x(store);
+        assert!(exists(store, "documents", id), "nada apagado");
+        assert!(in_trash(store, Kind::Document, id), "X continua na Lixeira");
+        let (_, aliases) = passage(store, Kind::Document, id).unwrap();
+        assert!(aliases.is_empty(), "sem apelido: {aliases}");
+    }
     let said = reasons(&w.b);
     assert!(
         said.iter()
@@ -314,6 +317,38 @@ fn f6_purge_second_passage_refused() {
             "{said:?}"
         );
     }
+}
+
+/// §6.4: B manda X para a Lixeira e apaga de vez sem rede; A manda,
+/// restaura e deixa X em uso. B volta: X continua em uso nos dois, o
+/// "mover" de B vira o cartão de edição e a purga o de restaurado.
+#[test]
+fn f6_stale_move_and_purge_never_touch_an_item_restored_elsewhere() {
+    let mut w = world();
+    let (xa, xb) = (x(&w.a), x(&w.b));
+    w.b.trash_item(doc(xb)).unwrap();
+    w.b.purge_trash_item(doc(xb)).unwrap();
+    w.a.trash_item(doc(xa)).unwrap();
+    w.a.restore_item(doc(xa)).unwrap();
+    w.sa();
+    w.sb();
+    w.sa();
+    for store in [&w.a, &w.b] {
+        let id = x(store);
+        assert!(exists(store, "documents", id), "nada apagado");
+        assert!(!in_trash(store, Kind::Document, id), "X segue em uso");
+    }
+    let said = reasons(&w.b);
+    assert!(
+        said.iter()
+            .any(|r| r.contains(crate::trash::PURGE_RESTORED)),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|r| r.contains(crate::intranet::EDIT_CONFLICT)),
+        "{said:?}"
+    );
 }
 
 /// O mesmo numa equipe: o cliente pede "Apagar de vez" fora de alcance; o
@@ -700,4 +735,78 @@ fn f6_expiry_purges_new_kinds_and_writes_marks() {
         marks,
         vec![("category".to_owned(), k), ("project".to_owned(), p)]
     );
+}
+
+// ------------------------------------------------------------ revisão --
+
+/// "Por uid" só para os tipos endereçados por uid: uma tarefa (que também
+/// tem uid) não vai para a Lixeira por essa via.
+#[test]
+fn f6_trash_by_uid_takes_only_kinds_by_uid() {
+    let (_dir, mut c) = local();
+    let id = task(&mut c, "Tarefa", None, "");
+    let uid = task_payload(&c, id).uid;
+    assert!(!uid.is_empty());
+    let by_uid = IntranetMutation::TrashByUid {
+        kind: "task".into(),
+        uid,
+        expected_version: None,
+        passage: crate::trash::new_passage(),
+    };
+    assert!(c.execute_mutation("Servidor A", by_uid).is_err());
+    assert!(!in_trash(&c, Kind::Task, id));
+}
+
+/// Um atendimento na Lixeira só vai a um principal de nível 3 (um anterior
+/// não conhece o tipo); os tipos de antes seguem como sempre.
+#[test]
+fn f6_attendance_in_the_lixeira_waits_for_a_host_of_level_3() {
+    let purge = |kind: &str| IntranetMutation::PurgeTrash {
+        kind: kind.into(),
+        id: 1,
+        expected_passage: String::new(),
+    };
+    assert!(crate::intranet::needs_host_level_3(&purge("saiop")));
+    assert!(!crate::intranet::needs_host_level_3(&purge("task")));
+}
+
+/// A marca de "cópia de formato 8" volta ao valor de antes ao sair, mesmo
+/// aninhada ou depois de um pânico.
+#[test]
+fn f6_writing_format_8_restores_the_previous_value() {
+    let purge = IntranetMutation::PurgeTrash {
+        kind: "task".into(),
+        id: 1,
+        expected_passage: "abc".into(),
+    };
+    let shown = || serde_json::to_string(&purge).unwrap().contains("abc");
+    crate::intranet::writing_format_8(|| {
+        crate::intranet::writing_format_8(|| ());
+        assert!(!shown(), "ainda numa cópia de formato 8");
+    });
+    assert!(shown());
+    let _ = std::panic::catch_unwind(|| crate::intranet::writing_format_8(|| panic!("teste")));
+    assert!(shown(), "o pânico não deixa a marca ligada");
+}
+
+/// Uma tarefa ilegível não segura para sempre a exclusão definitiva de um
+/// projeto: ela fica como está, e as outras perdem o vínculo.
+#[test]
+fn f6_unreadable_task_does_not_block_the_purge_of_a_project() {
+    let (_dir, mut c) = local();
+    let (uid, prow) = project(&mut c, "Projeto");
+    let linked = task(&mut c, "Tarefa ligada", None, &uid);
+    let broken = task(&mut c, "Tarefa ilegível", None, "");
+    c.conn
+        .execute("UPDATE tasks SET payload=X'00' WHERE id=?1", [broken])
+        .unwrap();
+    let target = Target {
+        kind: Kind::Project,
+        id: prow,
+    };
+    c.trash_item(target.clone()).unwrap();
+    c.purge_trash_item(target).unwrap();
+    assert!(c.list_projects().unwrap().iter().all(|p| p.uid != uid));
+    assert!(task_payload(&c, linked).project_uid.is_empty());
+    assert!(exists(&c, "tasks", broken), "a ilegível fica");
 }

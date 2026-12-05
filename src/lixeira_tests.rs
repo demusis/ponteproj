@@ -368,10 +368,14 @@ fn lixeira_card_never_purges_another_record() {
     let card = store_card_of_queued_purge(&b, crate::idrefs::UNPROVEN, true);
     sync(&mut b);
     let mut moved = card.clone();
+    // With Y's own passage: only the proof guards Y.
+    let (y_passage, _) = crate::trash::stay(&b.conn, Kind::Document, yb)
+        .unwrap()
+        .unwrap();
     moved.mutation = IntranetMutation::PurgeTrash {
         kind: "document".into(),
         id: yb,
-        expected_passage: String::new(),
+        expected_passage: y_passage,
     };
     moved.refs = card.refs.clone().map(|mut refs| {
         refs.mutation[0].row = yb;
@@ -733,4 +737,100 @@ fn lixeira_team_client_purge_of_an_item_gone_here_is_refused_and_not_queued() {
             .collect::<Vec<_>>()
     );
     assert!(t.host.trash_entries().unwrap().is_empty(), "purged once");
+}
+
+// ------------------------------------------- F6a in a folder of format 8 --
+
+/// A folder still at format 8 (no passages in it): a purge made only on A
+/// reaches B, with no card anywhere.
+#[test]
+fn lixeira_f6_format_8_purge_by_one_reaches_the_other() {
+    let Folder { mut a, mut b, .. } = folder(false);
+    let xa = x_of(&a);
+    a.purge_trash_item(target(xa)).unwrap();
+    sync(&mut a);
+    sync(&mut b);
+    sync(&mut a);
+    for store in [&a, &b] {
+        assert!(gone(store, X));
+        assert!(cards(store).is_empty(), "no card");
+    }
+}
+
+/// The same with a restoration made only on A.
+#[test]
+fn lixeira_f6_format_8_restore_by_one_reaches_the_other() {
+    let Folder { mut a, mut b, .. } = folder(false);
+    let xa = x_of(&a);
+    a.restore_item(target(xa)).unwrap();
+    sync(&mut a);
+    sync(&mut b);
+    sync(&mut a);
+    for store in [&a, &b] {
+        let x = x_of(store);
+        assert!(!in_trash(store, x), "X restored");
+        assert!(cards(store).is_empty(), "no card");
+    }
+}
+
+/// The mover of X purges it before the folder is promoted: the purge is
+/// replayed on a copy of format 8 (whose passages are not known) and goes
+/// through, with no card.
+#[test]
+fn lixeira_f6_purge_queued_across_the_promotion_by_the_mover() {
+    let Folder { mut a, mut b, .. } = folder(false);
+    let xa = x_of(&a);
+    a.purge_trash_item(target(xa)).unwrap();
+    on(true);
+    sync(&mut a);
+    sync(&mut b);
+    sync(&mut a);
+    for store in [&a, &b] {
+        assert!(gone(store, X));
+        assert!(cards(store).is_empty(), "no card");
+    }
+}
+
+/// In a folder of format 8 both computers end with the same passage for a
+/// stay, one function of the row's own data.
+#[test]
+fn lixeira_f6_format_8_passages_agree() {
+    let Folder { mut a, mut b, .. } = folder(false);
+    let ya = doc(&a, Y).unwrap();
+    a.trash_item(target(ya)).unwrap();
+    for _ in 0..2 {
+        sync(&mut a);
+        sync(&mut b);
+    }
+    let yb = any_doc(&b, Y).unwrap();
+    let on_a = crate::trash::stay(&a.conn, Kind::Document, ya).unwrap();
+    let on_b = crate::trash::stay(&b.conn, Kind::Document, yb).unwrap();
+    assert!(on_a.is_some());
+    assert_eq!(on_a, on_b);
+}
+
+/// The kinds by uid never go into a copy of format 8 (a Ponte before 0.54
+/// does not know them): a project is not moved to the Lixeira there.
+#[test]
+fn lixeira_f6_format_8_folder_keeps_projects_out_of_the_lixeira() {
+    let Folder { mut a, .. } = folder(false);
+    let uid = a
+        .save_project(&crate::projects::Project::new("Projeto"))
+        .unwrap()
+        .uid;
+    let id = crate::trash::row_of_uid(&a.conn, Kind::Project, &uid)
+        .unwrap()
+        .unwrap();
+    let queued = a.list_offline_outbox().unwrap().len();
+    assert!(a
+        .trash_item(Target {
+            kind: Kind::Project,
+            id
+        })
+        .is_err());
+    assert!(crate::trash::trashed_uids(&a.conn, Kind::Project)
+        .unwrap()
+        .is_empty());
+    assert_eq!(a.list_offline_outbox().unwrap().len(), queued);
+    sync(&mut a);
 }

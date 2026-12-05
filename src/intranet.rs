@@ -15058,7 +15058,7 @@ fn send_rpc(cfg: &IntranetConfig, request: &RpcRequest) -> Result<RpcResponse> {
 /// aqui. O número pedido de uma criação (F4b) não segura nada: para um
 /// principal anterior ela sai sem ele ([`Store::as_sent`]), que numera como
 /// sempre fez, com o aviso de sempre; segurá-la pararia a fila inteira.
-fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
+pub(crate) fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(new) = crate::idents::hooks::NEW_VARIANT.with(|h| h.get()) {
         return new(mutation);
