@@ -56,6 +56,7 @@ pub(crate) const V1_CARD: &str = "abre com a senha que este computador já usava
 pub(crate) const TWO_ROTATIONS: &str = "Duas trocas de senha foram feitas ao mesmo tempo, em aparelhos que não se viam, e a pasta ficou com a senha definida no outro aparelho. Digite neste computador a senha definida lá; o trabalho deste computador entra a partir da cópia de segurança dele.";
 pub(crate) const OLD_COPY: &str = "Um aparelho gravou na pasta com a senha antiga depois da troca.";
 pub(crate) const ASK_OLD: &str = "Outro aparelho gravou na pasta com a senha anterior durante a troca. Digite a senha anterior para que esse trabalho entre.";
+pub(crate) const ASK_GUARD: &str = "A cópia de segurança deste computador foi gravada com a senha anterior da pasta. Digite essa senha para que o trabalho dela entre.";
 pub(crate) const ASK_TWICE: &str = "Nenhuma cópia desta troca de senha na pasta confere a senha digitada. Digite a senha nova escolhida para ela duas vezes.";
 
 /// O texto da tela de troca de senha (§7.2): o que a troca faz e o que não.
@@ -350,6 +351,18 @@ fn clock_days() -> i64 {
 }
 
 impl Store {
+    /// As cópias guardadas à parte do registro (P4s): o caminho e se a
+    /// linha tem senha. A senha nunca sai daqui.
+    pub fn aside_copy_paths(&self) -> Result<Vec<(String, bool)>> {
+        Ok(Vec::new())
+    }
+
+    /// A senha do registro da cópia em `path` (só os testes a leem, até E5).
+    #[cfg(test)]
+    pub(crate) fn aside_copy_password(&self, _path: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// O celular: "Continuar sem ela" vale para a próxima troca (P4q, V5).
     pub fn phone_continue_without_previous(&mut self, on: bool) {
         self.rotation.phone_without_old = on;

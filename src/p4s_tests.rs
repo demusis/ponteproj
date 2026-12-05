@@ -1,0 +1,530 @@
+//! P4s (`desenho-fechamento-v4.md` §7.2 "P4s: senhas guardadas"; RF22, m7,
+//! V5, V11): o registro das cópias guardadas à parte com a senha que abre
+//! cada uma, o descarte da "senha da última sincronização" por dependência
+//! (nunca por prazo), nada gravado com "Guardar a senha" desligado, e as
+//! tabelas de senha que nunca saem do acervo.
+#![allow(clippy::all)]
+
+use crate::intranet::{FolderSyncReport, IntranetConfig, IntranetMode};
+use crate::rotation::{hooks, RotationOutcome};
+use crate::sharedfolder;
+use crate::storage::Store;
+use std::path::{Path, PathBuf};
+
+const KEY: &str = "senha-atual-de-teste";
+const NEW_A: &str = "senha-nova-de-A-123";
+const NEW_5: &str = "senha-quinta-de-teste";
+const WRONG: &str = "senha-que-ninguem-usa";
+
+fn folder_config(member: &str, files: Vec<String>, key: &str) -> IntranetConfig {
+    IntranetConfig {
+        mode: IntranetMode::SharedFolder,
+        member_name: member.into(),
+        folder_files: files,
+        folder_key: key.into(),
+        ..IntranetConfig::default()
+    }
+}
+
+fn silent() -> crate::ai::Reporter {
+    crate::ai::Reporter::silent()
+}
+
+fn sync_with(store: &mut Store, key: &str) -> anyhow::Result<FolderSyncReport> {
+    let cfg = store.load_intranet_config().unwrap();
+    store.sync_with_folders(&cfg, key, false, &silent())
+}
+
+fn type_key(store: &mut Store, key: &str) {
+    let mut cfg = store.load_intranet_config().unwrap();
+    cfg.folder_key = key.into();
+    store.save_intranet_config(&cfg).unwrap();
+}
+
+fn rotate(store: &mut Store, key: &str, nova: &str) -> u32 {
+    let cfg = store.load_intranet_config().unwrap();
+    match store.rotate_folder_password(&cfg, key, nova, &silent()) {
+        Ok(RotationOutcome::Concluida { destino, .. }) => destino,
+        Ok(_) => panic!("a troca de senha não terminou"),
+        Err(error) => panic!("a troca de senha falhou: {error:#}"),
+    }
+}
+
+fn error_of<T>(result: anyhow::Result<T>) -> String {
+    match result {
+        Ok(_) => panic!("deveria ter parado"),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+fn g(folder: &Path, k: u32) -> PathBuf {
+    folder.join(format!("ponte-sync-g{k}.ponte"))
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn add_task(store: &mut Store, title: &str) {
+    let mut task = crate::tasks::Task::standalone();
+    task.title = title.into();
+    store.save_task(&task).unwrap();
+}
+
+fn has_task(store: &Store, title: &str) -> bool {
+    store.list_tasks().unwrap().iter().any(|t| t.title == title)
+}
+
+fn remember_off(store: &mut Store) {
+    let mut cfg = store.load_intranet_config().unwrap();
+    cfg.remember_folder_key = false;
+    store.save_intranet_config(&cfg).unwrap();
+}
+
+fn previous_of(store: &Store) -> String {
+    store.load_intranet_config().unwrap().folder_key_previous
+}
+
+/// A linha do registro de `path`: se existe, e se tem senha.
+fn row_of(store: &Store, path: &Path) -> Option<bool> {
+    store
+        .aside_copy_paths()
+        .unwrap()
+        .into_iter()
+        .find(|(p, _)| Path::new(p) == path)
+        .map(|(_, has)| has)
+}
+
+/// As cópias guardadas à parte (`-divergente-`) de uma pasta.
+fn asides_in(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    files_in(dir)
+        .into_iter()
+        .filter(|n| n.starts_with(stem) && n.contains("-divergente-") && n.ends_with(".ponte"))
+        .map(|n| dir.join(n))
+        .collect()
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    folder: PathBuf,
+    a: Store,
+    b: Store,
+}
+
+impl World {
+    fn files(&self) -> Vec<String> {
+        vec![self.folder.join("ponte-sync.ponte").display().to_string()]
+    }
+}
+
+/// A e B em dia numa pasta de um espelho, no destino 3, com a senha 3.
+fn world() -> World {
+    crate::idents::hooks::PROMOTION.with(|c| c.set(true));
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Drive");
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = vec![folder.join("ponte-sync.ponte").display().to_string()];
+    let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
+    a.save_intranet_config(&folder_config("Servidor A", files.clone(), KEY))
+        .unwrap();
+    a.import_capture(&crate::model::sample_capture()).unwrap();
+    sync_with(&mut a, KEY).unwrap();
+    let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
+    b.save_intranet_config(&folder_config("Servidor B", files, KEY))
+        .unwrap();
+    sync_with(&mut b, KEY).unwrap();
+    assert!(g(&folder, 3).exists());
+    World { dir, folder, a, b }
+}
+
+/// Uma sessão nova de B: a senha da sessão se perde.
+fn reopen_b(w: World) -> World {
+    let World { dir, folder, a, b } = w;
+    drop(b);
+    let b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
+    World { dir, folder, a, b }
+}
+
+/// Depois que A trocou a senha 3 → 4, um escritor com a senha 3 grava o
+/// `-g3` (lido antes da troca): A guarda a cópia dele à parte. Devolve o
+/// caminho da cópia guardada.
+fn old_writer_copy_kept_by_a(w: &mut World) -> PathBuf {
+    let f = w.folder.clone();
+    let before = std::fs::read(g(&f, 3)).unwrap();
+    add_task(&mut w.b, "Tarefa do escritor antigo");
+    sync_with(&mut w.b, KEY).unwrap();
+    let in_flight = std::fs::read(g(&f, 3)).unwrap();
+    std::fs::write(g(&f, 3), before).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    std::fs::write(g(&f, 3), &in_flight).unwrap();
+    let report = sync_with(&mut w.a, NEW_A).unwrap();
+    let aside = asides_in(&f, "ponte-sync")
+        .into_iter()
+        .find(|p| std::fs::read(p).ok().as_ref() == Some(&in_flight))
+        .unwrap_or_else(|| panic!("a cópia não ficou à parte: {:?}", report.notes));
+    aside
+}
+
+// ------------------------------------------------------------------ P4s --
+
+/// m7: uma cópia guardada à parte com a senha 3, depois as trocas 3 → 4 → 5
+/// e o descarte da senha da última sincronização. A cópia continua abrindo
+/// pela senha do registro.
+#[test]
+fn p4s_aside_copy_password_kept_with_copy() {
+    let mut w = world();
+    let aside = old_writer_copy_kept_by_a(&mut w);
+    assert_eq!(row_of(&w.a, &aside), Some(true), "a linha com a senha");
+    assert_eq!(rotate(&mut w.a, NEW_A, NEW_5), 5);
+    sync_with(&mut w.a, NEW_5).unwrap();
+    assert!(previous_of(&w.a).is_empty(), "a senha anterior foi descartada");
+    let password = w.a.aside_copy_password(&aside).unwrap();
+    assert_eq!(password.as_deref(), Some(KEY));
+    assert!(matches!(sharedfolder::read_any(&aside, KEY), Ok(Some(_))));
+    // A senha fica selada no acervo, nunca em claro.
+    let raw: Vec<u8> = w
+        .a
+        .conn
+        .query_row(
+            "SELECT password FROM aside_copies WHERE path=?1",
+            [aside.display().to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!raw.windows(KEY.len()).any(|win| win == KEY.as_bytes()));
+}
+
+/// A senha da última sincronização some depois da guarda regravada, não
+/// antes. Digitar duas senhas seguidas não a substitui.
+#[test]
+fn p4s_previous_password_dropped_when_no_local_file_needs_it() {
+    let mut w = world();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    type_key(&mut w.b, WRONG);
+    type_key(&mut w.b, NEW_A);
+    assert_eq!(previous_of(&w.b), KEY, "digitar duas senhas não a substitui");
+    // Uma troca que não chega a regravar a guarda não a descarta.
+    assert!(sync_with(&mut w.b, WRONG).is_err());
+    assert_eq!(previous_of(&w.b), KEY);
+    let guard = w.b.guard_copy_path().unwrap();
+    assert!(matches!(sharedfolder::read(&guard, KEY), Ok(Some(_))));
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert!(matches!(sharedfolder::read(&guard, NEW_A), Ok(Some(_))));
+    assert!(
+        previous_of(&w.b).is_empty(),
+        "nenhum arquivo local depende mais dela"
+    );
+    // O computador que trocou a senha também, na troca seguinte.
+    assert_eq!(previous_of(&w.a), KEY);
+    sync_with(&mut w.a, NEW_A).unwrap();
+    assert!(previous_of(&w.a).is_empty());
+}
+
+/// V5, m7: B não troca a senha; só digita a nova. Uma cópia à parte de
+/// antes de P4s, selada com a senha que sai, entra no registro na primeira
+/// troca concluída de B, antes de a guarda ser regravada.
+#[test]
+fn p4s_every_device_registers_old_aside_copies() {
+    let mut w = world();
+    let guard = w.b.guard_copy_path().unwrap();
+    let dir = guard.parent().unwrap().to_path_buf();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    // Cópias de antes do registro, seladas com a senha 3: uma da guarda de
+    // B, ao lado dela, e uma da pasta.
+    let old_guard = sharedfolder::keep_aside(&guard).unwrap();
+    let old_folder = sharedfolder::keep_aside(&g(&w.folder, 3)).unwrap();
+    assert!(row_of(&w.b, &old_guard).is_none());
+    type_key(&mut w.b, NEW_A);
+    let (seen, g2) = (std::rc::Rc::new(std::cell::Cell::new(false)), guard.clone());
+    let flag = seen.clone();
+    hooks::at("registro", move || {
+        // Na hora do registro, a guarda ainda é a selada com a senha 3.
+        assert!(matches!(sharedfolder::read(&g2, KEY), Ok(Some(_))));
+        flag.set(true);
+        Ok(())
+    });
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert!(seen.get(), "o registro não aconteceu antes da guarda");
+    for path in [&old_guard, &old_folder] {
+        assert_eq!(row_of(&w.b, path), Some(true), "{}", path.display());
+        assert_eq!(
+            w.b.aside_copy_password(path).unwrap().as_deref(),
+            Some(KEY),
+            "{}",
+            path.display()
+        );
+    }
+    // As cópias de A, na mesma pasta do acervo, não são de B.
+    assert!(asides_in(&dir, "a.sqlite3")
+        .iter()
+        .all(|p| row_of(&w.b, p).is_none()));
+}
+
+/// V5: "Guardar a senha" desligado. Depois de uma troca de senha e de uma
+/// cópia guardada à parte, nem a configuração, nem `rotation_plan`, nem
+/// `aside_copies` contêm senha; o aviso da cópia diz a data da senha; numa
+/// sessão nova, a guarda selada com a senha anterior faz a troca pedi-la, e
+/// "Continuar sem ela" a guarda à parte.
+#[test]
+fn p4s_nothing_persisted_when_remember_off() {
+    let mut w = world();
+    remember_off(&mut w.a);
+    remember_off(&mut w.b);
+    add_task(&mut w.b, "Tarefa de B antes da troca");
+    sync_with(&mut w.b, KEY).unwrap();
+    let f = w.folder.clone();
+    let before = std::fs::read(g(&f, 3)).unwrap();
+    add_task(&mut w.b, "Tarefa do escritor antigo");
+    sync_with(&mut w.b, KEY).unwrap();
+    let in_flight = std::fs::read(g(&f, 3)).unwrap();
+    std::fs::write(g(&f, 3), before).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    std::fs::write(g(&f, 3), &in_flight).unwrap();
+    let report = sync_with(&mut w.a, NEW_A).unwrap();
+    let aside = asides_in(&f, "ponte-sync")
+        .into_iter()
+        .find(|p| std::fs::read(p).ok().as_ref() == Some(&in_flight))
+        .expect("a cópia do escritor antigo ficou à parte");
+    assert_eq!(row_of(&w.a, &aside), Some(false), "a linha sem senha");
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("Ela abre com a senha que a pasta tinha em")
+                && n.contains("guarde essa senha")),
+        "{:?}",
+        report.notes
+    );
+    for store in [&w.a, &w.b] {
+        assert_no_password(store);
+    }
+    // Sessão nova de B, que só digita a senha nova.
+    let mut w = reopen_b(w);
+    let guard = w.b.guard_copy_path().unwrap();
+    let old_guard = std::fs::read(&guard).unwrap();
+    let error = error_of(sync_with(&mut w.b, NEW_A));
+    assert!(error.contains(crate::rotation::ASK_GUARD), "{error}");
+    assert_eq!(std::fs::read(&guard).unwrap(), old_guard, "nada regravado");
+    let cfg = w.b.load_intranet_config().unwrap();
+    assert!(w
+        .b
+        .resume_with_old_folder_password(&cfg, NEW_A, None, &silent())
+        .unwrap()
+        .is_none());
+    let report = sync_with(&mut w.b, NEW_A).unwrap();
+    let dir = guard.parent().unwrap();
+    let kept = asides_in(dir, "b.sqlite3-guarda")
+        .into_iter()
+        .find(|p| std::fs::read(p).ok().as_ref() == Some(&old_guard))
+        .unwrap_or_else(|| panic!("a guarda não ficou à parte: {:?}", report.notes));
+    assert_eq!(row_of(&w.b, &kept), Some(false));
+    assert!(
+        report.notes.iter().any(|n| n.contains(&kept.display().to_string())),
+        "{:?}",
+        report.notes
+    );
+    assert_no_password(&w.a);
+    assert_no_password(&w.b);
+}
+
+/// Nenhuma senha de teste em nada que o acervo guarda (aberto do selo).
+fn assert_no_password(store: &Store) {
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    for sql in [
+        "SELECT payload FROM intranet_config",
+        "SELECT payload FROM rotation_plan",
+        "SELECT password FROM aside_copies WHERE password IS NOT NULL",
+    ] {
+        let Ok(mut statement) = store.conn.prepare(sql) else {
+            continue;
+        };
+        let rows: Vec<Vec<u8>> = statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        blobs.extend(rows);
+    }
+    for blob in blobs {
+        let plain = crate::protection::unseal(&blob).unwrap_or(blob);
+        for key in [KEY, NEW_A] {
+            assert!(
+                !plain.windows(key.len()).any(|w| w == key.as_bytes()),
+                "uma senha foi gravada"
+            );
+        }
+    }
+}
+
+/// Com "Guardar a senha" desligado, na mesma sessão: B só digita a senha
+/// nova, e a anterior, da sessão, abre a guarda (nada é pedido nem fica à
+/// parte); numa sessão nova, a senha anterior digitada quando pedida entra.
+#[test]
+fn p4s_remember_off_previous_lives_in_the_session() {
+    let mut w = world();
+    remember_off(&mut w.b);
+    add_task(&mut w.b, "Tarefa de B na sessão");
+    sync_with(&mut w.b, KEY).unwrap();
+    let guard = w.b.guard_copy_path().unwrap();
+    let saved = std::fs::read(&guard).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    // Sessão nova: a senha anterior é pedida e, digitada, a guarda entra.
+    let mut w = reopen_b(w);
+    assert!(error_of(sync_with(&mut w.b, NEW_A)).contains(crate::rotation::ASK_GUARD));
+    let cfg = w.b.load_intranet_config().unwrap();
+    assert!(w
+        .b
+        .resume_with_old_folder_password(&cfg, NEW_A, Some(WRONG), &silent())
+        .is_err());
+    assert_eq!(std::fs::read(&guard).unwrap(), saved);
+    assert!(w
+        .b
+        .resume_with_old_folder_password(&cfg, NEW_A, Some(KEY), &silent())
+        .unwrap()
+        .is_none());
+    sync_with(&mut w.b, NEW_A).unwrap();
+    assert!(has_task(&w.b, "Tarefa de B na sessão"));
+    assert!(asides_in(guard.parent().unwrap(), "b.sqlite3-guarda").is_empty());
+    assert_no_password(&w.b);
+    // Na mesma sessão: A troca de novo; B digita a nova, a anterior é a da
+    // sessão.
+    assert_eq!(rotate(&mut w.a, NEW_A, NEW_5), 5);
+    add_task(&mut w.b, "Tarefa de B depois");
+    sync_with(&mut w.b, NEW_5).unwrap();
+    assert!(asides_in(guard.parent().unwrap(), "b.sqlite3-guarda").is_empty());
+    assert!(has_task(&w.b, "Tarefa de B depois"));
+}
+
+/// V5: o espelho da cópia desligado; a linha fica. O espelho volta sem o
+/// arquivo; a linha sai.
+#[test]
+fn p4s_row_kept_while_mirror_unreachable() {
+    let mut w = world();
+    let second = w.dir.path().join("Pendrive");
+    std::fs::create_dir_all(&second).unwrap();
+    let mut cfg = w.a.load_intranet_config().unwrap();
+    cfg.folder_files = vec![
+        w.files()[0].clone(),
+        second.join("ponte-sync.ponte").display().to_string(),
+    ];
+    w.a.save_intranet_config(&cfg).unwrap();
+    sync_with(&mut w.a, KEY).unwrap();
+    assert!(g(&second, 3).is_file());
+    let aside = sharedfolder::keep_aside(&g(&second, 3)).unwrap();
+    sync_with(&mut w.a, KEY).unwrap();
+    assert_eq!(row_of(&w.a, &aside), Some(true));
+    // O espelho sai do alcance.
+    let away = w.dir.path().join("Pendrive-fora");
+    std::fs::rename(&second, &away).unwrap();
+    let _ = sync_with(&mut w.a, KEY);
+    assert_eq!(row_of(&w.a, &aside), Some(true), "espelho fora: a linha fica");
+    // Volta, sem a cópia.
+    std::fs::rename(&away, &second).unwrap();
+    std::fs::remove_file(&aside).unwrap();
+    sync_with(&mut w.a, KEY).unwrap();
+    assert_eq!(row_of(&w.a, &aside), None, "comprovadamente ausente: sai");
+}
+
+/// V5: com linhas em `aside_copies` e `rotation_plan`, o retrato, a cópia
+/// portátil, a exportação aberta e `--export-state` não contêm nenhuma das
+/// duas.
+#[test]
+fn p4s_password_tables_never_leave_the_library() {
+    let mut w = world();
+    let aside = old_writer_copy_kept_by_a(&mut w);
+    assert_eq!(row_of(&w.a, &aside), Some(true));
+    // Um plano pela metade (queda logo depois do passo 1).
+    hooks::at("plano", || anyhow::bail!("queda simulada"));
+    let cfg = w.a.load_intranet_config().unwrap();
+    assert!(w
+        .a
+        .rotate_folder_password(&cfg, NEW_A, NEW_5, &silent())
+        .is_err());
+    let plan: i64 =
+        w.a.conn
+            .query_row("SELECT count(*) FROM rotation_plan", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(plan, 1);
+    let secrets: Vec<Vec<u8>> = {
+        let mut all: Vec<Vec<u8>> = vec![KEY.into(), NEW_5.into()];
+        for sql in [
+            "SELECT payload FROM rotation_plan",
+            "SELECT password FROM aside_copies WHERE password IS NOT NULL",
+        ] {
+            let mut statement = w.a.conn.prepare(sql).unwrap();
+            let rows: Vec<Vec<u8>> = statement
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            all.extend(rows);
+        }
+        all
+    };
+    let leaks = |what: &str, bytes: &[u8]| {
+        for name in ["aside_copies", "rotation_plan"] {
+            assert!(
+                !bytes.windows(name.len()).any(|win| win == name.as_bytes()),
+                "{what} leva {name}"
+            );
+        }
+        for secret in &secrets {
+            assert!(
+                !bytes.windows(secret.len()).any(|win| win == secret.as_slice()),
+                "{what} leva uma senha ou uma linha selada"
+            );
+        }
+    };
+    // O retrato (o que vai para a pasta).
+    let snapshot = w.a.export_snapshot().unwrap();
+    leaks("o retrato", &serde_json::to_vec(&snapshot).unwrap());
+    let copy = sharedfolder::read(&g(&w.folder, 4), NEW_A).unwrap().unwrap();
+    leaks(
+        "a cópia da pasta",
+        &serde_json::to_vec(&copy.payload.snapshot).unwrap(),
+    );
+    // A cópia portátil.
+    let db = w.dir.path().join("a.sqlite3");
+    let portable = w.dir.path().join("copia.pontecopia");
+    crate::portable_copy::export(&db, &portable, "senha-da-copia-portatil").unwrap();
+    let opened = crate::portable_copy::open(&portable, "senha-da-copia-portatil").unwrap();
+    leaks(
+        "a cópia portátil",
+        &serde_json::to_vec(&opened.snapshot).unwrap(),
+    );
+    // A exportação aberta.
+    let target = w.dir.path().join("exportacao");
+    std::fs::create_dir_all(&target).unwrap();
+    crate::open_export::export_open(&w.a, &target, &|_| {}, &|| false).unwrap();
+    fn walk(dir: &Path, out: &mut Vec<u8>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.extend(path.display().to_string().into_bytes());
+                out.extend(std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut exported = Vec::new();
+    walk(&target, &mut exported);
+    leaks("a exportação aberta", &exported);
+    // --export-state.
+    let answer = crate::state_export::export(
+        &w.a,
+        &crate::state_export::CliOptions {
+            filter: crate::state_export::Filter::All,
+            with_text: true,
+            output: String::new(),
+        },
+    )
+    .unwrap();
+    leaks("--export-state", &serde_json::to_vec(&answer).unwrap());
+}

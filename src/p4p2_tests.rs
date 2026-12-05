@@ -323,9 +323,11 @@ fn p4_markers_still_followed_after_previous_password_discarded() {
     assert_eq!(finished(rotate(&mut w.a, KEY, NEW_A)), 4);
     type_key(&mut w.b, NEW_A);
     sync_with(&mut w.b, NEW_A).unwrap();
+    // P4s: B já a descartou (nenhum arquivo local dependia dela); A a
+    // descarta aqui.
+    assert!(w.b.load_intranet_config().unwrap().folder_key_previous.is_empty());
     for store in [&mut w.a, &mut w.b] {
         let mut cfg = store.load_intranet_config().unwrap();
-        assert_eq!(cfg.folder_key_previous, KEY);
         cfg.folder_key_previous.clear();
         store.save_intranet_config(&cfg).unwrap();
     }
@@ -740,7 +742,8 @@ fn p4p2_resume_in_normal_sync_keeps_new_password() {
     assert!(!has_plan(&w.a));
     let cfg = w.a.load_intranet_config().unwrap();
     assert_eq!(cfg.folder_key, NEW_A);
-    assert_eq!(cfg.folder_key_previous, KEY);
+    // P4s: descartada na mesma troca, já que nada local depende dela.
+    assert!(cfg.folder_key_previous.is_empty());
     sync_with(&mut w.a, NEW_A).unwrap();
 }
 
@@ -778,7 +781,8 @@ fn resume_after(step: &'static str, remember: bool) {
     let cfg = w.a.load_intranet_config().unwrap();
     if remember {
         assert_eq!(cfg.folder_key, NEW_A);
-        assert_eq!(cfg.folder_key_previous, KEY);
+        // P4s: descartada quando nada local depende dela.
+        assert!(cfg.folder_key_previous.is_empty());
     } else {
         assert!(cfg.folder_key.is_empty() && cfg.folder_key_previous.is_empty());
     }
@@ -991,6 +995,25 @@ fn p4p2_typed_password_proved_by_plan() {
     assert_eq!(preparation(&g(&f, 4), NEW_A), Some(String::new()));
 }
 
+/// P4s: uma sessão nova de B (a senha da sessão se perde); a troca pede a
+/// senha anterior da guarda, sem gravar nada, e B escolhe "Continuar sem ela".
+fn continue_without_in_new_session_of_b(w: World) -> World {
+    let World { dir, folder, a, b } = w;
+    drop(b);
+    let mut b = Store::open(&dir.path().join("b.sqlite3")).unwrap();
+    let guard = b.guard_copy_path().unwrap();
+    let saved = std::fs::read(&guard).unwrap();
+    let error = error_of(sync_with(&mut b, NEW_A));
+    assert!(error.contains(crate::rotation::ASK_GUARD), "{error}");
+    assert_eq!(std::fs::read(&guard).unwrap(), saved);
+    let cfg = b.load_intranet_config().unwrap();
+    assert!(b
+        .resume_with_old_folder_password(&cfg, NEW_A, None, &silent())
+        .unwrap()
+        .is_none());
+    World { dir, folder, a, b }
+}
+
 /// Revisão 6: com "Guardar a senha" desligado, B só digita a senha nova; a
 /// guarda dele, selada com a anterior, fica à parte antes de ser regravada.
 #[test]
@@ -1003,6 +1026,8 @@ fn p4p2_guard_sealed_with_other_password_kept_aside() {
     let guard = w.b.guard_copy_path().unwrap();
     let old_guard = std::fs::read(&guard).unwrap();
     type_key(&mut w.b, NEW_A);
+    // P4s: numa sessão nova a senha anterior é pedida; "Continuar sem ela".
+    let mut w = continue_without_in_new_session_of_b(w);
     add_task(&mut w.b, "Tarefa de B com a senha nova");
     let report = sync_with(&mut w.b, NEW_A).unwrap();
     assert_ne!(std::fs::read(&guard).unwrap(), old_guard);
@@ -1131,6 +1156,7 @@ fn p4p2_guard_only_work_kept_when_only_new_password_typed() {
     let guard = w.b.guard_copy_path().unwrap();
     let old_guard = std::fs::read(&guard).unwrap();
     type_key(&mut w.b, NEW_A);
+    let mut w = continue_without_in_new_session_of_b(w);
     let report = sync_with(&mut w.b, NEW_A).unwrap();
     assert!(
         report

@@ -8644,6 +8644,38 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(held_count(&dir.0, &kept), (1, 0), "{answer}");
     }
 
+    /// P4s (carry-over of P4q): "Continuar sem ela" ends only a question
+    /// asked before this sync. The guard copy kept aside in this same sync
+    /// stays asked for, and the registry of copies kept aside has a line for
+    /// it, without a password (the phone keeps none, V5).
+    #[test]
+    fn p4s_phone_continue_without_never_ends_a_question_made_in_the_same_sync() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, g4, _pending) = rotated_with_pending(&dir.0);
+        let guard = dir.0.join("celular.sqlite3-guarda.ponte");
+        let kept = std::fs::read(&guard).unwrap();
+        let aside = ponteproj::sharedfolder::aside_path(&guard).unwrap();
+        let work = dir.0.join("work-g4.ponte");
+        let work_s = work.display().to_string();
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work_s, "", NEW, "", "", true)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(answer["asks_previous"], json!(true), "{answer}");
+        assert_eq!(held_count(&dir.0, &kept), (1, 1), "{answer}");
+        let rows = phone.aside_copy_paths().unwrap();
+        assert!(rows.iter().any(|(path, has)| Path::new(path) == aside && !has), "{rows:?}");
+        std::fs::copy(&work, &g4).unwrap();
+        // Asked in the sync before: now "Continuar sem ela" ends it.
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work_s, "", NEW, "", "", true)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(answer["asks_previous"], json!(false), "{answer}");
+        assert_eq!(held_count(&dir.0, &kept), (1, 0), "{answer}");
+        assert!(phone.aside_copy_paths().unwrap().iter().any(|(path, _)| Path::new(path) == aside));
+    }
+
     /// While the guard's question stays unanswered, the phone goes on at
     /// the same destination (two exchanges after it, the outbox empty) and
     /// Drive then serves an older cached copy: the phone waits, or takes
