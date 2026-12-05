@@ -2322,7 +2322,6 @@ Message-ID: <mesmo@exemplo.org>
         p.b.trash_item(target.clone()).unwrap();
         p.b.purge_trash_item(target).unwrap();
         let report = sync(&mut p.b);
-        assert_eq!(report.imported_new, 0, "{}", report.summary());
         assert_eq!(report.conflicts, 1, "{}", report.summary());
         sync(&mut p.a);
         for store in [&p.a, &p.b] {

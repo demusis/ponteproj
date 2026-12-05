@@ -350,6 +350,73 @@ pub(crate) fn seen_version(conn: &Connection, kind: &str, id: i64) -> Result<i64
     let versions = version_id(conn, Kind::parse(kind)?, id)?;
     crate::intranet::version_of(conn, kind, versions)
 }
+/// The versions of every item here, by kind and the key of its versions:
+/// the frame [`own_move_in_frame`] compares with.
+pub(crate) type FrameVersions = std::collections::BTreeMap<(String, i64), i64>;
+/// [`FrameVersions`] of the library on `conn`, as it is now.
+pub(crate) fn frame_versions(conn: &Connection) -> Result<FrameVersions> {
+    let mut statement = conn.prepare("SELECT kind,item_id,version FROM item_versions")?;
+    let rows = statement.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+/// A move of this computer replayed on the very copy this computer last
+/// matched (`frame`: the versions of that copy, before the replay; F6a,
+/// §6.4). The move carries the version it saw here, which counts this
+/// computer's own earlier changes of the item; when one of them became a
+/// card, that version exists nowhere else. An item still at the version it
+/// had in that copy was changed by nobody since (nor by a change replayed
+/// before), so the move holds against what it is now. Anything else, or no
+/// frame, goes as it came.
+pub(crate) fn own_move_in_frame(
+    conn: &Connection,
+    mutation: crate::intranet::IntranetMutation,
+    frame: Option<&FrameVersions>,
+) -> Result<crate::intranet::IntranetMutation> {
+    use crate::intranet::IntranetMutation as M;
+    let Some(frame) = frame else {
+        return Ok(mutation);
+    };
+    let unchanged = |kind: Kind, id: i64| -> Result<Option<i64>> {
+        let key = version_id(conn, kind, id)?;
+        let now = crate::intranet::version_of(conn, kind.key(), key)?;
+        let then = frame
+            .get(&(kind.key().to_owned(), key))
+            .copied()
+            .unwrap_or(0);
+        Ok((then == now).then_some(now))
+    };
+    Ok(match mutation {
+        M::TrashItem {
+            kind,
+            id,
+            passage,
+            expected_version: Some(seen),
+        } => M::TrashItem {
+            expected_version: Some(unchanged(Kind::parse_by_number(&kind)?, id)?.unwrap_or(seen)),
+            kind,
+            id,
+            passage,
+        },
+        M::TrashByUid {
+            kind,
+            uid,
+            passage,
+            expected_version: Some(seen),
+        } => {
+            let now = match Kind::row_by_uid(conn, &kind, &uid)? {
+                (found, Some(id)) => unchanged(found, id)?,
+                (_, None) => None,
+            };
+            M::TrashByUid {
+                expected_version: Some(now.unwrap_or(seen)),
+                kind,
+                uid,
+                passage,
+            }
+        }
+        other => other,
+    })
+}
 /// The key of the versions of an item: its number, or the key of its uid.
 fn version_id(conn: &Connection, kind: Kind, id: i64) -> Result<i64> {
     if !kind.by_uid() {

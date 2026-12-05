@@ -8411,6 +8411,13 @@ impl Store {
             let own_copy = own_frame
                 && cfg.folder_lineage == lineage
                 && best.header.revision == cfg.synced_revision;
+            // The versions of that very copy, before anything is replayed on
+            // it: what a move of this queue is checked with (F6a).
+            let frame_versions = if own_frame {
+                Some(crate::trash::frame_versions(&store.conn)?)
+            } else {
+                None
+            };
             // Files of messages that went into their question.
             let mut gathered = std::collections::BTreeSet::new();
             for entry in &outbox {
@@ -8556,11 +8563,24 @@ impl Store {
                     Ok((_, base, refs)) => (base.clone(), refs.clone()),
                     Err(_) => (None, None),
                 };
-                let remapped = routed.map(|(mutation, ..)| mutation).and_then(|mutation| {
-                    store
-                        .keep_unseen_fields(mutation, crate::storage::FOLDER_CONTENT_SCHEMA)
+                let remapped = routed
+                    .map(|(mutation, ..)| mutation)
+                    .and_then(|mutation| {
+                        store
+                            .keep_unseen_fields(mutation, crate::storage::FOLDER_CONTENT_SCHEMA)
+                            .map_err(|e| e.to_string())
+                    })
+                    // A move whose item nobody changed since that copy holds
+                    // against what it is there (an own edit refused before
+                    // it left its version only here).
+                    .and_then(|mutation| {
+                        crate::trash::own_move_in_frame(
+                            &store.conn,
+                            mutation,
+                            frame_versions.as_ref(),
+                        )
                         .map_err(|e| e.to_string())
-                });
+                    });
                 // A failure of the identities after the change may have been
                 // applied in the temporary library is not a refusal of the
                 // change: the whole exchange stops here, before anything is
