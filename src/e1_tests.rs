@@ -154,9 +154,10 @@ fn e1_confirmation_bound_to_shown_copy() {
     assert_eq!(backups(dir.path()), 1);
 }
 
-/// A queue of a computer that never synchronized: the creations go in, the
-/// edit of an item the folder already has (and its import), a project and an
-/// exclusion become cards.
+/// A queue of a computer that never synchronized: the creations go in, with
+/// what was done to them (a note, a task, the exclusion of one); the edit of
+/// an item the folder already has (and its import) and a project become
+/// cards.
 #[test]
 fn e1_queue_edit_of_folder_item_becomes_card() {
     let dir = tempfile::tempdir().unwrap();
@@ -195,10 +196,12 @@ fn e1_queue_edit_of_folder_item_becomes_card() {
     // The creation came in, with its note and task, and went to the folder.
     let folder = folder_titles(&current_file(&file));
     assert!(folder.contains(&"Registro de B".to_owned()), "{folder:?}");
-    assert!(
-        !folder.contains(&"Registro apagado".to_owned()),
-        "{folder:?}"
-    );
+    // The record made and excluded here stays excluded (in the Lixeira).
+    assert!(b
+        .list_documents("")
+        .unwrap()
+        .iter()
+        .all(|d| d.title != "Registro apagado"));
     let doc = b
         .list_documents("")
         .unwrap()

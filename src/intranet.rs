@@ -5383,13 +5383,17 @@ impl Store {
         } else {
             None
         };
+        // Asked before the main computer is contacted (an unconfirmed join
+        // contacts none): its token names no copy, and the "sim" takes the
+        // main computer's library as it is then (E1, §7.3: the binding is
+        // the folder's, and the team's when its history broke).
         if let Some(items) = &joining_with_items {
             let unknown = ReplaceToken::Team {
                 generation: String::new(),
                 epoch: String::new(),
                 revision: 0,
             };
-            crate::replace::confirm(accept_host_history, &unknown, || {
+            crate::replace::confirm(accept_host_history.map(|_| &unknown), &unknown, || {
                 format!(
                 "Este computador ainda não sincronizou com este computador principal e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo do computador principal; o que só existe aqui deixa de aparecer. Nada foi enviado nem substituído. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
                 self.replacement_backup_dir()
@@ -7482,9 +7486,19 @@ impl Store {
             };
             if let Some(items) = &local_items {
                 let shown = crate::replace::folder_token(best);
+                // What the queue created goes in (E1, §7.3).
+                let queued = !restored
+                    && outbox
+                        .iter()
+                        .any(|e| !matches!(e.mutation, IntranetMutation::SaveSetting { .. }));
+                let kept_queue = if queued {
+                    ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que entram na pasta (as outras alterações que esperam envio ficam em Conflitos de edição)"
+                } else {
+                    ""
+                };
                 crate::replace::confirm(allow_replace, &shown, || {
                     format!(
-                    "Este computador ainda não sincronizou com esta pasta e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo da pasta ({}); o que só existe aqui deixa de aparecer. Nada foi gravado na pasta nem substituído aqui. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
+                    "Este computador ainda não sincronizou com esta pasta e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo da pasta ({}); o que só existe aqui deixa de aparecer{kept_queue}. Nada foi gravado na pasta nem substituído aqui. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
                     crate::replace::folder_shown(best),
                     self.replacement_backup_dir()
                         .map(|dir| format!(" em {}", dir.display()))
@@ -8516,6 +8530,8 @@ impl Store {
             };
             // Files of messages that went into their question.
             let mut gathered = std::collections::BTreeSet::new();
+            // What the queue of a library joining created here (E1).
+            let mut joined = crate::idmap::IdMap::strict();
             for entry in &outbox {
                 processed_outbox.push((entry.id, entry.uid.clone()));
                 if gathered.contains(&entry.uid) {
@@ -8587,9 +8603,63 @@ impl Store {
                         applied.insert(entry.uid.clone());
                         continue;
                     }
+                    // E1 (§7.3): what the queue created goes in, with the
+                    // proofs it carries; the rest is a card.
+                    let refused = if pure || read_only {
+                        String::new()
+                    } else {
+                        match self.replay_joining(&mut store, entry, &mut joined)? {
+                            Ok((mutation, reply, created)) => {
+                                ids.relearn(&entry.created, &created);
+                                if let (Some(doc), Some(outcome)) = (
+                                    crate::renumber::creation_document(
+                                        &entry.mutation,
+                                        &entry.created,
+                                    ),
+                                    crate::renumber::creation_outcome(Some(&created)),
+                                ) {
+                                    creation_results.insert(doc, outcome);
+                                }
+                                report.pushed += 1;
+                                applied.insert(entry.uid.clone());
+                                journal.push(JournalEntry {
+                                    uid: entry.uid.clone(),
+                                    created_at: entry.created_at.clone(),
+                                    actor: entry.actor.clone(),
+                                    writer: cfg.folder_writer.clone(),
+                                    label: entry.label.clone(),
+                                    mutation: crate::renumber::claimed(
+                                        &store.conn,
+                                        mutation,
+                                        &reply,
+                                    )?,
+                                    base: None,
+                                    revision: store.cabinet_revision()?,
+                                    created,
+                                    idents: entry.idents.clone(),
+                                    // In this copy's numbers, proved by the
+                                    // insert log: legacy, as an old copy's.
+                                    refs: None,
+                                    legacy: true,
+                                    leaves: None,
+                                });
+                                continue;
+                            }
+                            Err(reason) => format!(" ({reason})"),
+                        }
+                    };
+                    if self.folder_role == crate::formatfloor::FolderRole::Phone {
+                        // The phone shows no cards: its words carry it.
+                        report.notes.push(format!(
+                            "Uma alteração feita neste aparelho antes de ele entrar na pasta não entrou ({}){refused}. Para refazê-la, se ainda for preciso:
+{}",
+                            entry.label,
+                            old_change_content(&entry.mutation)
+                        ));
+                    }
                     conflicts.push(conflict_for(
                         entry,
-                        "Alteração feita antes de este computador entrar na pasta; o acervo daqui foi substituído pelo da pasta.",
+                        &format!("Alteração feita antes de este computador entrar na pasta; o acervo daqui foi substituído pelo da pasta{refused}."),
                         base_snapshot,
                         true,
                         Named::Gone,

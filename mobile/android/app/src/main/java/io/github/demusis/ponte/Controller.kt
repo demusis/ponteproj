@@ -162,6 +162,9 @@ internal sealed class AppDialog {
 
     /** A pending copy of this phone needs the folder's previous password (P4q, V5). */
     data class PreviousPassword(val request: PreviousRequest) : AppDialog()
+
+    /** Joining the folder replaces this phone's library: the person confirms what will come in (E1). */
+    data class JoinFolder(val request: JoinRequest) : AppDialog()
 }
 
 /**
@@ -988,8 +991,10 @@ internal object Controller {
         val folder = SyncRunner.folder
         val pick = folder.pickRequest
         val asked = folder.previousAsked
+        val join = folder.joinAsked
         folder.pickRequest = null
         folder.previousAsked = null
+        folder.joinAsked = null
         if (offerRememberNew && text.startsWith("Sincronizado")) {
             offerRememberNew = false
             say("A senha guardada neste aparelho ainda é a anterior.", "Guardar a nova", long = true) { setRemember(true) }
@@ -998,6 +1003,8 @@ internal object Controller {
             dialog = AppDialog.PickFile(pick)
         } else if (asked != null && dialog == null) {
             dialog = AppDialog.PreviousPassword(asked)
+        } else if (join != null && dialog == null) {
+            dialog = AppDialog.JoinFolder(join)
         } else if (SyncRunner.statusError && stack.lastOrNull() != Route.Setup) {
             say(text.lineSequence().firstOrNull() ?: text, long = true)
         }
@@ -3224,6 +3231,13 @@ internal object Controller {
     fun usePreviousPassword(pass: String) {
         dialog = null
         SyncRunner.folder.typedPrevious = pass
+        requestSync(null)
+    }
+
+    /** "Entrar e substituir": the next sync sends the token of the question; the core checks the copy is the same. */
+    fun confirmJoin(request: JoinRequest) {
+        dialog = null
+        SyncRunner.folder.joinToken = request.token
         requestSync(null)
     }
 

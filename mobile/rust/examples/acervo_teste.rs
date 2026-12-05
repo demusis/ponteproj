@@ -42,12 +42,12 @@ fn main() -> Result<()> {
                 ..store.load_intranet_config()?
             };
             store.save_intranet_config(&cfg)?;
-            let report = store.sync_with_folders(&cfg, passphrase, false, &reporter)?;
+            let report = store.sync_with_folders(&cfg, passphrase, None, &reporter)?;
             println!("Criado: {}", report.summary());
         }
         "ver" => {
             let cfg = store.load_intranet_config()?;
-            let report = store.sync_with_folders(&cfg, passphrase, false, &reporter)?;
+            let report = store.sync_with_folders(&cfg, passphrase, None, &reporter)?;
             println!("Sincronizado: {}", report.summary());
             if report.conflicts > 0 {
                 println!("Conflitos: {}", report.conflicts);

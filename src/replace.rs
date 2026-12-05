@@ -85,9 +85,32 @@ pub(crate) fn confirm(
     text: impl FnOnce() -> String,
 ) -> Result<()> {
     match given {
-        Some(_) => Ok(()),
+        Some(given) if given == now => Ok(()),
+        Some(given) => bail!(
+            "{}",
+            ask(&format!("{} {}", changed(given, now), text()), now)
+        ),
         None => bail!("{}", ask(&text(), now)),
     }
+}
+
+/// "A cópia da pasta mudou desde a pergunta (era a revisão 41, agora é a
+/// 44). Confirme de novo para continuar."
+fn changed(was: &ReplaceToken, now: &ReplaceToken) -> String {
+    let what = match now {
+        ReplaceToken::Folder { .. } => "A cópia da pasta",
+        ReplaceToken::Team { .. } => "O acervo do computador principal",
+    };
+    let how = if was.revision() == now.revision() {
+        format!("a revisão {} agora tem outro conteúdo", now.revision())
+    } else {
+        format!(
+            "era a revisão {}, agora é a {}",
+            was.revision(),
+            now.revision()
+        )
+    };
+    format!("{what} mudou desde a pergunta ({how}). Confirme de novo para continuar.")
 }
 
 /// "1.203 documentos".
@@ -95,7 +118,7 @@ pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
     let digits = n.to_string();
     let mut grouped = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             grouped.push('.');
         }
         grouped.push(c);
@@ -131,6 +154,139 @@ pub(crate) fn folder_token(copy: &crate::sharedfolder::Copy) -> ReplaceToken {
         destination: copy.header.destino,
         revision: copy.header.revision,
         content: copy.content_identity(),
+    }
+}
+
+/// What became of one queued change of a library joining a folder (E1).
+pub(crate) type Joined = std::result::Result<
+    (
+        crate::intranet::IntranetMutation,
+        crate::intranet::MutationReply,
+        Vec<crate::idmap::CreatedId>,
+    ),
+    String,
+>;
+
+/// The table of §7.3: what of the queue of a library that never synchronized
+/// enters the folder's copy. A creation that carries the identities it gave
+/// its rows (a manual record to be numbered, a new task), and a change of
+/// what the same queue created (the kinds Q6 takes from an old copy); the
+/// numbers it names are proved by the insert log of this replay
+/// (`IdMap::strict`). Anything else is a card.
+fn joins(mutation: &crate::intranet::IntranetMutation, carried: bool) -> Result<(), String> {
+    use crate::intranet::IntranetMutation as M;
+    match mutation {
+        M::ImportCapture { capture, .. } | M::ImportBundle { capture, .. }
+            if capture.is_pending_manual() && carried =>
+        {
+            Ok(())
+        }
+        M::SaveTask { task, .. } if task.id <= 0 && (!carried || task.uid.is_empty()) => {
+            Err(NOT_HERE.into())
+        }
+        // The changes addressed by row numbers of Q6 (`take_from_old_copy`).
+        M::SaveTask { .. }
+        | M::SaveNote { .. }
+        | M::SaveDraft { .. }
+        | M::SaveAnalysis { .. }
+        | M::RelinkTask { .. }
+        | M::SaveWorkContext { .. }
+        | M::SavePageText { .. }
+        | M::AddDocumentLink { .. }
+        | M::SetLinkActive { .. }
+        | M::TrashItem { .. }
+        | M::RestoreItem { .. }
+        | M::DeleteDocument { .. }
+        | M::AddAttachment { .. }
+        | M::UpdateAttachment { .. }
+        | M::DeleteAttachment { .. }
+        | M::PurgeTrash { .. }
+        | M::ExtractAttachmentText { .. }
+        | M::ReviewAttachmentText { .. } => Ok(()),
+        _ => Err(NOT_HERE.into()),
+    }
+}
+
+const NOT_HERE: &str =
+    "só os registros, tarefas e anexos criados aqui, e o que se fez neles, entram na pasta";
+
+impl crate::storage::Store {
+    /// Replays `entry`, of the queue of this library joining a folder, on
+    /// `store`, the folder's copy adopted (E1, §7.3), with the identities it
+    /// carries; `joined` learns what it inserted. `Ok(Err(reason))` is a
+    /// card; `Err`, a failure of the insert log or of the identities, stops
+    /// the exchange before anything is written.
+    pub(crate) fn replay_joining(
+        &self,
+        store: &mut crate::storage::Store,
+        entry: &crate::intranet::OutboxEntry,
+        joined: &mut crate::idmap::IdMap,
+    ) -> Result<Joined> {
+        let ready = joins(&entry.mutation, !entry.idents.is_empty())
+            .and_then(|()| joined.remap(&entry.mutation, self, Some(&*store)));
+        let ready = match (ready, &entry.mutation) {
+            (Ok(_), crate::intranet::IntranetMutation::SaveTask { task, .. })
+                if task.id <= 0
+                    && store.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tasks WHERE uid=?1)",
+                        [&task.uid],
+                        |r| r.get::<_, bool>(0),
+                    )? =>
+            {
+                Err("a tarefa já existe na pasta".to_owned())
+            }
+            (ready, _) => ready,
+        };
+        let mutation = match ready {
+            Ok(mutation) => mutation,
+            Err(reason) => {
+                joined.relearn(&entry.created, &[]);
+                return Ok(Err(reason));
+            }
+        };
+        // The rows it inserted are the only proof of what it created: the
+        // ones that took the identities it carried, or, carrying none, the
+        // insert log.
+        let execute = |s: &mut crate::storage::Store| {
+            s.execute_carrying(&entry.actor, mutation.clone(), &entry.idents, None)
+        };
+        let (carried, inserted): (_, std::collections::BTreeSet<(String, i64)>) =
+            if entry.idents.is_empty() {
+                let logged = crate::intranet::replaying_to(&mutation, entry.leaves, || {
+                    store.run_logged(execute)
+                })?;
+                let carried = logged.result?;
+                let inserted = logged.closed.and(logged.inserted)?;
+                (carried, inserted.into_keys().collect())
+            } else {
+                match crate::intranet::replaying_to(&mutation, entry.leaves, || execute(store))? {
+                    crate::idents::Carried::Applied(reply, rekeyed) => {
+                        let rows = rekeyed
+                            .applied
+                            .into_iter()
+                            .map(|(slot, row)| (slot.kind, row));
+                        (
+                            crate::idents::Carried::Applied(reply, Default::default()),
+                            rows.collect(),
+                        )
+                    }
+                    refused => (refused, Default::default()),
+                }
+            };
+        let reply = match carried {
+            crate::idents::Carried::Applied(reply, _) => reply,
+            crate::idents::Carried::Refused(error) => {
+                joined.relearn(&entry.created, &[]);
+                return Ok(Err(format!("{error:#}")));
+            }
+        };
+        let created: Vec<crate::idmap::CreatedId> =
+            crate::idmap::created_ids(&*store, &mutation, &reply)?
+                .into_iter()
+                .filter(|c| inserted.contains(&(crate::idents::kind_of(c.kind).to_owned(), c.id)))
+                .collect();
+        joined.relearn(&entry.created, &created);
+        Ok(Ok((mutation, reply, created)))
     }
 }
 

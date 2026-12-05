@@ -62,7 +62,8 @@ internal object FolderJoin {
     const val CONFIRM = "Entrar e substituir"
 
     /** The request in the core's answer, or null when it is something else. */
-    fun request(code: String, token: String, message: String): JoinRequest? = null
+    fun request(code: String, token: String, message: String): JoinRequest? =
+        if (code == CODE && token.isNotEmpty()) JoinRequest(message, token) else null
 }
 
 /** The core asked for the password the folder had before (a pending copy of this phone needs it). */
@@ -95,6 +96,7 @@ internal class FolderPasswordState {
         lastSynced = ""
         typedPrevious = ""
         withoutPrevious = false
+        joinToken = ""
         syncStarted()
     }
 
@@ -102,6 +104,7 @@ internal class FolderPasswordState {
     fun syncStarted() {
         pickRequest = null
         previousAsked = null
+        joinAsked = null
     }
 
     fun released(pass: String) {
@@ -115,8 +118,12 @@ internal class FolderPasswordState {
         return taken
     }
 
-    /** The token of the "sim", taken by the sync that sends it. */
-    fun takeJoinToken(): String = joinToken
+    /** The token of the "sim", taken by the sync that sends it (a sync that fails does not answer again). */
+    fun takeJoinToken(): String {
+        val taken = joinToken
+        joinToken = ""
+        return taken
+    }
 
     /** The last password, sent beside [typedPrevious] (one typed never displaces it). */
     fun previousFor(pass: String): String = FolderPassword.previous(lastSynced, pass)

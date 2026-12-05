@@ -153,7 +153,8 @@ fn with_store<T>(work: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
 /// errors the app tells apart: `target_changed`; `target_gone` with the
 /// `card_id` that keeps the refused file (F3.1b2); `file_refused`, the file
 /// itself, which no record would take. Any other error carries no code: the
-/// app keeps the file it holds (`revisao-f3-1b2.md` finding 1).
+/// app keeps the file it holds (`revisao-f3-1b2.md` finding 1);
+/// `confirm_replace` with the `token` of the question of joining (E1).
 fn error_answer(error: &anyhow::Error) -> Value {
     use ponteproj::attachments::{FileRefused, TargetChanged, TargetGone};
     let mut value = json!({"ok": false, "error": format!("{error:#}")});
@@ -174,6 +175,14 @@ fn error_answer(error: &anyhow::Error) -> Value {
     if let Some(gone) = error.chain().find_map(|e| e.downcast_ref::<TargetGone>()) {
         value["code"] = json!("target_gone");
         value["card_id"] = json!(gone.card_id);
+    }
+    // E1: the question of joining the folder, asked on the screen; the "sim"
+    // sends the token back. The text goes without it.
+    let text = format!("{error:#}");
+    if let Some((_, token)) = ponteproj::replace::question(&text) {
+        value["code"] = json!("confirm_replace");
+        value["token"] = json!(token.to_text());
+        value["error"] = json!(ponteproj::replace::shown(&text));
     }
     value
 }

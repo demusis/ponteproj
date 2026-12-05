@@ -29,8 +29,10 @@ class PonteCore {
      * withoutPrevious is "Continuar sem ela": a pending copy or the guard that needs a previous password not given is set aside
      * (otherwise it is kept and the answer says "asks_previous":true).
      * A marker in the Drive file answers {"ok":false,"code":"pick_file","points_to":name,"new_password":bool}.
+     * Joining the folder with work waiting answers {"ok":false,"code":"confirm_replace","token":...}: replaceToken is
+     * that token, sent back by the person's "sim" ("" otherwise).
      */
-    external fun sync(transportPath: String, pendingPath: String, passphrase: String, previousPassphrase: String, typedPreviousPassphrase: String, withoutPrevious: Boolean): String
+    external fun sync(transportPath: String, pendingPath: String, passphrase: String, previousPassphrase: String, typedPreviousPassphrase: String, withoutPrevious: Boolean, replaceToken: String): String
 
     /** May answer {"ok":false,"error":...}; a document may carry "note_error" instead of "note". */
     external fun listDocuments(): String

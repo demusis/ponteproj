@@ -154,9 +154,16 @@ internal object PhoneWords {
             "O Drive ainda não entregou a versão mais recente do arquivo de sincronização. " +
             "Espere o Drive terminar de sincronizar e tente de novo.",
         // src/intranet.rs:2396
-        Regex("""\[confirmar-substituicao\] Este computador ainda não sincronizou com esta pasta e tem (.+?) no acervo\..*""", any) to
-            "Este aparelho ainda não sincronizou com este arquivo e já tem $1 no acervo. " +
-            "Em Ajustes, recomece o acervo deste aparelho e sincronize de novo.",
+        // E1: asked on the screen ("Entrar na pasta"); what changed since the last question, if anything, goes first.
+        Regex(
+            """\[confirmar-substituicao\] (A cópia da pasta mudou desde a pergunta \(.+?\)\. Confirme de novo para continuar\. )?""" +
+                """Este computador ainda não sincronizou com esta pasta e tem (.+?) no acervo\. .*?pelo da pasta \(Pasta “[^”]*”, (.+?)\);.*""",
+            any
+        ) to "$1Este aparelho ainda não sincronizou com este arquivo e tem $2 no acervo. " +
+            "Ao entrar, o acervo daqui passa a ser o do arquivo ($3). " +
+            "Os registros, tarefas e fotos criados aqui que esperam envio entram nele; o que não puder entrar fica anotado no fim da sincronização. " +
+            "Antes, uma cópia do acervo daqui é guardada neste aparelho.",
+        Regex("""A cópia da pasta mudou desde a pergunta""") to "O arquivo mudou desde a pergunta",
         // src/intranet.rs:2271
         Regex("""A pasta compartilhada não está ativa neste computador\.""") to
             "A sincronização não está ativa neste aparelho. Em Ajustes, toque em Trocar arquivo e escolha-o de novo.",

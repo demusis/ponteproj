@@ -1243,7 +1243,12 @@ mod tests {
             })
             .unwrap();
         let cfg = folder_store.load_intranet_config().unwrap();
-        let asked = crate::replace::asked_folder(&mut folder_store, &cfg, PASSWORD);
+        // Even with a "sim": the file is refused before any question.
+        let asked = crate::replace::ReplaceToken::Team {
+            generation: String::new(),
+            epoch: String::new(),
+            revision: 1,
+        };
         let error = folder_store
             .sync_with_folders(&cfg, PASSWORD, Some(&asked), &crate::ai::Reporter::silent())
             .unwrap_err()

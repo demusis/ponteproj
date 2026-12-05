@@ -58,7 +58,9 @@ internal data class Doc(
 internal class CoreException(
     message: String, val code: String = "", val cardId: Long = 0L,
     /** With [FolderPassword.CODE]: the file to pick, and whether the new password must be typed first. */
-    val pointsTo: String = "", val newPassword: Boolean = false
+    val pointsTo: String = "", val newPassword: Boolean = false,
+    /** With [FolderJoin.CODE]: the token of the question, sent back by the "sim". */
+    val token: String = ""
 ) : PonteException(message)
 
 /** Raised when the Keystore cannot decrypt the stored library key. */
@@ -352,7 +354,7 @@ internal object SyncRunner {
             // "code" is optional (an older core never sends it): a machine-readable reason next to the text.
             throw CoreException(
                 PhoneWords.adapt(o.optString("error", "Não foi possível concluir a operação.")), o.s("code"), o.optLong("card_id"),
-                o.s("points_to"), o.optBoolean("new_password", false)
+                o.s("points_to"), o.optBoolean("new_password", false), o.s("token")
             )
         }
         return o
@@ -406,9 +408,10 @@ internal object SyncRunner {
             // b. let the core merge; it may rewrite the working file (atomically)
             val r = try {
                 check(core.sync(work.absolutePath, pendings.joinToString("\n") { it.absolutePath }, pass,
-                    folder.previousFor(pass), folder.typedPrevious, folder.takeWithoutPrevious()))
+                    folder.previousFor(pass), folder.typedPrevious, folder.takeWithoutPrevious(), folder.takeJoinToken()))
             } catch (e: CoreException) {
                 FolderPassword.request(e.code, e.pointsTo, e.newPassword, e.message ?: "")?.let { folder.pickRequest = it }
+                FolderJoin.request(e.code, e.token, e.message ?: "")?.let { folder.joinAsked = it }
                 throw e
             }
             // Only once no pending copy may still need the previous password (they were rewritten or sent).

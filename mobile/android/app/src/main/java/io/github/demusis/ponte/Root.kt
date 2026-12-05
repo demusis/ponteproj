@@ -456,6 +456,13 @@ private fun Dialogs() {
                 dismissButton = { TextButton(onClick = close) { Text("Agora não") } }
             )
         }
+        is AppDialog.JoinFolder -> AlertDialog(
+            onDismissRequest = close,
+            title = { Text(FolderJoin.TITLE) },
+            text = { Text(d.request.message, style = MaterialTheme.typography.bodyMedium) },
+            confirmButton = { TextButton(onClick = { c.confirmJoin(d.request) }) { Text(FolderJoin.CONFIRM) } },
+            dismissButton = { TextButton(onClick = close) { Text("Agora não") } }
+        )
         is AppDialog.PreviousPassword -> {
             // Only in memory, never saved.
             var pw by remember(d.request) { mutableStateOf("") }
