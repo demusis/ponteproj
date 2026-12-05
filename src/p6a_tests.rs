@@ -385,6 +385,12 @@ fn p6_team_client_own_changes_are_not_arrivals() {
 fn p6_library_without_identities_lists_nothing() {
     let mut w = world();
     task(&mut w.a, "Uma tarefa");
+    // Um projeto e uma categoria, que não têm identidade em item_ident, não
+    // fazem do acervo um acervo com o que comparar.
+    w.b.save_project(&crate::projects::Project::new("Obra Y"))
+        .unwrap();
+    w.b.save_category(&crate::categories::Category::new("Rotina", 2))
+        .unwrap();
     w.b.conn.execute_batch("DELETE FROM item_ident").unwrap();
     adopt(&mut w.b, &exported(&w.a));
     assert!(list(&w.b).is_empty(), "{:?}", list(&w.b));
@@ -411,5 +417,54 @@ fn p6_projects_and_categories_are_listed() {
             .iter()
             .any(|w| w.contains("Categoria “Urgente”") && w.contains("novo")),
         "{words:?}"
+    );
+}
+
+/// Segunda revisão 2: uma substituição que falha antes de adotar não deixa a
+/// marca "é da fila deste computador" para a adoção seguinte, que continua
+/// listando o que saiu do acervo.
+#[test]
+fn p6_failed_replacement_does_not_hide_a_later_removal() {
+    let mut w = world();
+    let id = task(&mut w.b, "Tarefa de B");
+    w.b_to_a();
+    sync(&mut w.b);
+    w.b.arrivals_own = Some(crate::recent::Own {
+        by: "Servidor B".into(),
+        since: String::new(),
+        queued: true,
+    });
+    let failed = w.b.apply_snapshot_staged(
+        &exported(&w.a),
+        |_, _| unreachable!(),
+        |_| unreachable!(),
+        |_| anyhow::bail!("falha injetada antes de substituir"),
+        |_| Ok(()),
+    );
+    assert!(failed.is_err());
+    assert!(w.b.arrivals_own.is_none(), "a marca ficou");
+    // A apaga a tarefa de B por uma exclusão sem marca; B adota a cópia.
+    let on_a =
+        w.a.list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "Tarefa de B")
+            .unwrap()
+            .id;
+    let _ = id;
+    let target = Target {
+        kind: Kind::Task,
+        id: on_a,
+    };
+    w.a.trash_item(target.clone()).unwrap();
+    w.a.purge_trash_item(target).unwrap();
+    w.a.conn.execute("DELETE FROM purge_marks", []).unwrap();
+    adopt(&mut w.b, &exported(&w.a));
+    assert!(
+        list(&w.b)
+            .iter()
+            .any(|a| a.event == Event::Gone && a.words().contains("Tarefa de B")),
+        "{:?}",
+        list(&w.b)
     );
 }
