@@ -869,6 +869,92 @@ fn sections(store: &Store) -> BTreeMap<String, serde_json::Value> {
     out
 }
 
+/// The fields of a stay in the Lixeira that a copy of format 8 does not
+/// carry (F6a): the passage, its aliases and the version it started from.
+const LEVEL_3_STAY: [&str; 3] = ["passage", "aliases", "from_version"];
+
+/// A row of the Lixeira as a copy of format 8 carries it.
+fn carried(row: &serde_json::Value) -> serde_json::Value {
+    let mut row = row.clone();
+    for field in LEVEL_3_STAY {
+        row.as_object_mut().unwrap().remove(field);
+    }
+    row
+}
+
+fn carried_rows(rows: &serde_json::Value) -> Vec<serde_json::Value> {
+    rows.as_array().unwrap().iter().map(carried).collect()
+}
+
+/// Stays a library took from a copy of format 8: each with a passage of
+/// legacy (`l-` and 30 hex digits, `storage::legacy_passage`), no aliases
+/// and no version.
+fn assert_taken_from_format_8(rows: &serde_json::Value) {
+    for row in rows.as_array().unwrap() {
+        let passage = row["passage"].as_str().unwrap();
+        assert!(
+            passage.starts_with("l-")
+                && passage.len() == 32
+                && passage[2..].chars().all(|c| c.is_ascii_hexdigit()),
+            "a stay taken from a copy of format 8: {row}"
+        );
+        let mut expected = carried(row);
+        expected
+            .as_object_mut()
+            .unwrap()
+            .insert("passage".into(), passage.into());
+        assert_eq!(row, &expected, "a stay taken from a copy of format 8");
+    }
+}
+
+/// The fields of level 3 of each stay, by its kind and row.
+fn level_3(rows: &serde_json::Value) -> BTreeMap<(String, i64), serde_json::Value> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let fields: serde_json::Map<String, serde_json::Value> = LEVEL_3_STAY
+                .iter()
+                .filter_map(|f| row.get(*f).map(|v| ((*f).to_owned(), v.clone())))
+                .collect();
+            (
+                (
+                    row["kind"].as_str().unwrap().to_owned(),
+                    row["item_id"].as_i64().unwrap(),
+                ),
+                fields.into(),
+            )
+        })
+        .collect()
+}
+
+/// Every section of the two libraries is the same, the Lixeira as a copy of
+/// format 8 carries it; the publisher keeps the passages and versions of
+/// the stays it made (`made`, its Lixeira before publishing) and the joiner
+/// holds them as taken from the copy.
+fn assert_same_but_level_3_stays(publisher: &Store, joiner: &Store, made: &serde_json::Value) {
+    let (sa, sb) = (sections(publisher), sections(joiner));
+    for (key, value) in &sa {
+        if key == "trash" {
+            assert!(!made.as_array().unwrap().is_empty());
+            assert_eq!(
+                level_3(value),
+                level_3(made),
+                "the publisher keeps its stays"
+            );
+            assert_eq!(
+                carried_rows(value),
+                carried_rows(&sb[key]),
+                "section {key} differs"
+            );
+            assert_taken_from_format_8(&sb[key]);
+        } else {
+            assert_eq!(Some(value), sb.get(key), "section {key} differs");
+        }
+    }
+    assert_eq!(sa.len(), sb.len());
+}
+
 fn diff(before: &BTreeMap<&'static str, i64>, after: &BTreeMap<&'static str, i64>) -> Vec<String> {
     before
         .iter()
@@ -883,19 +969,18 @@ fn diff(before: &BTreeMap<&'static str, i64>, after: &BTreeMap<&'static str, i64
 /// exchange (so each one is queued and replayed into the copy), publishes,
 /// and B adopts. Every section of the snapshot (hence every id, every id
 /// embedded in a payload and every content) is identical on both, and every
-/// item is found under the same id on both.
+/// item is found under the same id on both. The folder is of format 8: the
+/// stays of the Lixeira go without their passages and versions (F6a), so A
+/// keeps the ones it made and B holds them as taken from the copy.
 #[test]
 fn c1_a_published_item_has_the_same_id_on_every_device_shared_folder() {
     let mut p = pair();
     let made = fill(&mut p.a, "a");
+    let stays = sections(&p.a)["trash"].clone();
     sync(&mut p.a);
     sync(&mut p.b);
     assert_eq!(locate(&p.a, &made), locate(&p.b, &made));
-    let (sa, sb) = (sections(&p.a), sections(&p.b));
-    for (key, value) in &sa {
-        assert_eq!(Some(value), sb.get(key), "section {key} differs");
-    }
-    assert_eq!(sa.len(), sb.len());
+    assert_same_but_level_3_stays(&p.a, &p.b, &stays);
     eprintln!("C1 folder ids: {:?}", locate(&p.a, &made));
 }
 
@@ -911,6 +996,7 @@ fn c1_the_first_publication_carries_the_publisher_s_own_ids() {
     // Made while the library was still alone (local mode): nothing queued.
     let made = fill(&mut a, "a");
     let alone = locate(&a, &made);
+    let stays = sections(&a)["trash"].clone();
     a.save_intranet_config(&folder_config("Casa", files.clone()))
         .unwrap();
     sync(&mut a);
@@ -924,7 +1010,8 @@ fn c1_the_first_publication_carries_the_publisher_s_own_ids() {
         alone,
         "the joiner takes the publisher's ids"
     );
-    assert_eq!(sections(&a), sections(&b));
+    // The folder is of format 8: see the test above for the Lixeira.
+    assert_same_but_level_3_stays(&a, &b, &stays);
 }
 
 /// C1, team: an item the client creates online goes to the principal, which
@@ -966,15 +1053,22 @@ fn c2_a_published_item_keeps_its_id_across_later_publications_by_another_device(
     assert_eq!(locate(&p.b, &made), published);
     assert_eq!(locate(&p.a, &made_b), locate(&p.b, &made_b));
     // Row containment: every row of A's items at that revision is still
-    // there, unchanged (item_versions and the trash included).
+    // there, unchanged (item_versions and the trash included). The folder is
+    // of format 8: A took its stays back from B's copy, without their
+    // passages and versions (F6a), and holds them as taken from it.
     let rows_now = sections(&p.a);
     for (key, rows) in &rows_then {
-        let now = rows_now[key].as_array().cloned().unwrap_or_default();
+        let mut now = rows_now[key].as_array().cloned().unwrap_or_default();
+        if key == "trash" {
+            assert_taken_from_format_8(&rows_now[key]);
+            now = carried_rows(&rows_now[key]);
+        }
         for row in rows.as_array().cloned().unwrap_or_default() {
             // The revision counter of the library is bookkeeping, not an item.
             if key == "item_versions" && row[0] == "cabinet" {
                 continue;
             }
+            let row = if key == "trash" { carried(&row) } else { row };
             assert!(now.contains(&row), "{key}: row changed or vanished: {row}");
         }
     }
