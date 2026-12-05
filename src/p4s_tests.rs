@@ -865,3 +865,72 @@ fn p4s2_remember_off_forgets_registry_passwords() {
     assert_eq!(tried, 0);
     assert_no_password(&w.a);
 }
+
+// ------------------------------------------------- P4s, terceira revisão --
+
+/// Ajuste 1: uma cópia de espelho que não abre com nenhuma senha não é
+/// reaberta pela varredura seguinte (espelho fora: a varredura se repete).
+#[test]
+fn p4s3_unopened_mirror_copy_not_reopened_by_next_scan() {
+    let mut w = world();
+    let second = w.dir.path().join("Pendrive");
+    std::fs::create_dir_all(&second).unwrap();
+    let files = vec![
+        w.files()[0].clone(),
+        second.join("ponte-sync.ponte").display().to_string(),
+    ];
+    for store in [&mut w.a, &mut w.b] {
+        let mut cfg = store.load_intranet_config().unwrap();
+        cfg.folder_files = files.clone();
+        store.save_intranet_config(&cfg).unwrap();
+    }
+    sync_with(&mut w.a, KEY).unwrap();
+    sync_with(&mut w.b, KEY).unwrap();
+    assert_eq!(rotate(&mut w.a, KEY, NEW_A), 4);
+    let alien = w
+        .folder
+        .join("ponte-sync-g3-divergente-00000000000000bb.ponte");
+    let lineage = w.b.load_intranet_config().unwrap().folder_lineage;
+    sharedfolder::write_for_test(
+        &alien,
+        WRONG,
+        &sharedfolder::WriteRequest {
+            lineage: &lineage,
+            revision: 1,
+            writer: "c",
+            writer_name: "Servidor C",
+            schema_version: 23,
+        },
+        3,
+        4,
+        "",
+        "",
+    );
+    type_key(&mut w.b, NEW_A);
+    std::fs::rename(&second, w.dir.path().join("Pendrive-fora")).unwrap();
+    let _ = sync_with(&mut w.b, NEW_A);
+    let first = hooks::opens(&alien);
+    assert!(first > 0);
+    let _ = sync_with(&mut w.b, NEW_A);
+    assert_eq!(hooks::opens(&alien), first, "reaberta");
+    assert_eq!(row_of(&w.b, &alien), None);
+}
+
+/// Ajuste 2: "Guardar a senha" desligado no meio de uma troca: a senha não
+/// é gravada no registro.
+#[test]
+fn p4s3_remember_turned_off_during_sync_writes_no_password() {
+    let mut w = world();
+    let guard = w.b.guard_copy_path().unwrap();
+    let aside = sharedfolder::keep_aside(&guard).unwrap();
+    let db = w.dir.path().join("b.sqlite3");
+    hooks::at("antes-do-registro", move || {
+        let mut other = Store::open(&db)?;
+        let mut cfg = other.load_intranet_config()?;
+        cfg.remember_folder_key = false;
+        other.save_intranet_config(&cfg)
+    });
+    sync_with(&mut w.b, KEY).unwrap();
+    assert_ne!(row_of(&w.b, &aside), Some(true));
+    assert_no_password(&w.b);
+}

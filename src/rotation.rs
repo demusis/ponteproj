@@ -586,6 +586,7 @@ impl Store {
             } else {
                 "cópia da pasta"
             };
+            hit("antes-do-registro")?;
             self.conn.execute(
                 "INSERT INTO aside_copies(path,reason,created_at,password,tried,seen) VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(path) DO UPDATE SET password=excluded.password, tried=excluded.tried, seen=excluded.seen",
