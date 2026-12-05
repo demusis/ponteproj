@@ -344,7 +344,8 @@ private fun RouteScreen(route: Route) {
             onHolidayState = c::setHolidayState, onAddHolidayDay = c::addHolidayDay,
             onRemoveHolidayDay = c::removeHolidayDay,
             onCalendar = c::setCalendarEnabled, onCalendarChoice = c::chooseCalendar,
-            onCalendarRefresh = c::refreshCalendars, onRetryLibrary = c::retryLibrary
+            onCalendarRefresh = c::refreshCalendars, onRetryLibrary = c::retryLibrary,
+            recent = c.recentArrivals, onRecentAll = c::setRecentAll, onRecentOpen = c::openRecentArrival
         )
         is Route.Account -> AccountFormScreen(
             state = c.accountForm, onBack = c::back, onSave = c::saveAccount, onDelete = c::askDeleteAccount

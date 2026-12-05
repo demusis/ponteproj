@@ -1804,6 +1804,24 @@ internal object Controller {
             fail = "Não foi possível ler os avisos de número alterado.")
     }
 
+    /** "Alterações recentes" de Ajustes ▸ Sincronização: o que chegou de outros aparelhos (P6b). */
+    var recentArrivals by mutableStateOf(RecentArrivalsState())
+        private set
+
+    private fun refreshRecentArrivals(all: Boolean = recentArrivals.all) {
+        SyncRunner.background({ Api.recentArrivals(RecentArrivalsRules.limit(all), all) }, { recentArrivals = it }, { },
+            fail = "Não foi possível ler as alterações recentes.")
+    }
+
+    /** "Ver todas" e "Ver só as últimas 50". */
+    fun setRecentAll(all: Boolean) = refreshRecentArrivals(all)
+
+    /** "Abrir" numa linha: o registro ou a tarefa, se ainda existem. */
+    fun openRecentArrival(row: RecentArrival) {
+        if (!RecentArrivalsRules.canOpen(row)) return
+        if (row.kind == "task") openTask(row.openId) else openDocument(row.openId)
+    }
+
     /** "Entendi": marks the notice as read and reads the list again. */
     fun dismissRenumberNotice(id: Long) {
         // Gone at once; the list read afterwards is the truth.
@@ -1922,6 +1940,7 @@ internal object Controller {
         refreshWeek()
         refreshRisks()
         refreshRenumberNotices()
+        refreshRecentArrivals()
         refreshRefused()
         Intake.resumePending()
         SyncRunner.background({
@@ -2789,6 +2808,7 @@ internal object Controller {
     fun openSettings() {
         if (Route.Settings in stack) return
         stack.add(Route.Settings)
+        refreshRecentArrivals()
         nameField = null
         noticeDenied = false
         updateSettings()

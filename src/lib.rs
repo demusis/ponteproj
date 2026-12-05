@@ -286,7 +286,7 @@ mod plano_dois_pcs_tests;
 /// (tests only).
 #[cfg(test)]
 mod plano_projetos_tests;
-pub(crate) mod recent;
+pub mod recent;
 /// A clock behind: an edit of a manual record made on a device whose clock
 /// is behind becomes the current version everywhere (tests only).
 #[cfg(test)]

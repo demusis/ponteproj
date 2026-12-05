@@ -629,9 +629,42 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_renumberNotices<'l
     answer(&mut env, |_| with_store(|store| renumber_notices_json(store)))
 }
 
-/// P6b (esqueleto dos testes): ainda não lê a lista.
-fn recent_arrivals_json(_store: &Store, _limit: usize) -> Result<Value> {
-    Ok(json!({}))
+/// "Alterações recentes" (P6b): what the last exchanges brought from other
+/// devices, newest first, at most `limit` rows, and `more` when the list
+/// goes on. The sentence is the one the computer shows; `open_id` is the
+/// number of the record or task here, 0 when it cannot be opened.
+fn recent_arrivals_json(store: &Store, limit: usize) -> Result<Value> {
+    use ponteproj::recent::Event;
+    let mut rows = store.recent_arrivals(limit.saturating_add(1))?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let arrivals = rows
+        .iter()
+        .map(|row| {
+            let open = matches!(row.event, Event::New | Event::Changed)
+                && matches!(row.kind.as_str(), "document" | "task");
+            json!({
+                "id": row.id,
+                "kind": row.kind,
+                "event": format!("{:?}", row.event).to_lowercase(),
+                "text": row.words(),
+                "open_id": if open { store.recent_arrival_row(row).unwrap_or(0) } else { 0 },
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "arrivals": arrivals, "more": more }))
+}
+
+/// The list "Alterações recentes" (see [`recent_arrivals_json`]).
+#[no_mangle]
+pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_recentArrivals<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    limit: jni::sys::jint,
+) -> jstring {
+    answer(&mut env, |_| {
+        with_store(|store| recent_arrivals_json(store, limit.clamp(1, 1000) as usize))
+    })
 }
 
 /// Marks one notice as read (`id` from the list; an unknown or already read
@@ -8838,7 +8871,15 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(cut["arrivals"].as_array().unwrap().len(), 1, "{cut}");
         assert_eq!(cut["more"], json!(true));
         let all = recent_arrivals_json(&t.phone, 50).unwrap();
-        assert_eq!(all["arrivals"].as_array().unwrap().len(), 2, "{all}");
+        // Each record brings its own task of triage with it.
+        let documents = all["arrivals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == json!("document"))
+            .count();
+        assert_eq!(documents, 2, "{all}");
+        assert_eq!(all["arrivals"].as_array().unwrap().len(), 4, "{all}");
         assert_eq!(all["more"], json!(false));
     }
 }

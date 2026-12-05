@@ -114,6 +114,9 @@ internal object Api {
     fun renumberNotices(): List<RenumberNotice> = c(core.renumberNotices()).optJSONArray("notices").objs().map { it.toRenumberNotice() }
 
     /** Marks a notice as read; answers how many are still pending. */
+    /** The list "Alterações recentes" (P6b): at most [limit] rows, and whether there are more. */
+    fun recentArrivals(limit: Int, all: Boolean): RecentArrivalsState = RecentArrivalsRules.parse(c(core.recentArrivals(limit)), all)
+
     fun dismissRenumberNotice(id: Long): Int = c(core.dismissRenumberNotice(id)).optInt("remaining")
 
     /** Deliveries at risk; an unknown kind is skipped. */

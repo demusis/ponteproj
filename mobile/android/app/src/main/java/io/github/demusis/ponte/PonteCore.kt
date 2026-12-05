@@ -161,6 +161,12 @@ class PonteCore {
      */
     external fun renumberNotices(): String
 
+    /**
+     * What arrived from other devices in the last exchanges (P6b), newest first, at most [limit] rows:
+     * {arrivals: [{id, kind, event, text, open_id (0: cannot be opened)}], more}.
+     */
+    external fun recentArrivals(limit: Int): String
+
     /** Marks a notice as read; an unknown or already read id is not an error. Answer: {remaining}. */
     external fun dismissRenumberNotice(id: Long): String
 

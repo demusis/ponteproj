@@ -93,7 +93,10 @@ internal fun SettingsScreen(
     onCalendar: (Boolean) -> Unit = {},
     onCalendarChoice: (String) -> Unit = {},
     onCalendarRefresh: () -> Unit = {},
-    onRetryLibrary: () -> Unit = {}
+    onRetryLibrary: () -> Unit = {},
+    recent: RecentArrivalsState = RecentArrivalsState(),
+    onRecentAll: (Boolean) -> Unit = {},
+    onRecentOpen: (RecentArrival) -> Unit = {}
 ) {
     val c = Ponte.colors
     DetailScaffold(title = "Ajustes", onBack = onBack) {
@@ -178,6 +181,8 @@ internal fun SettingsScreen(
                     Text(FolderRoom.NOT_SYNCED, fontSize = 13.sp, lineHeight = 18.sp, color = c.muted)
                 }
             }
+
+            RecentArrivalsCard(recent, onRecentAll, onRecentOpen)
 
             SectionHeader("Seu nome")
             FlatBlock {
