@@ -626,7 +626,8 @@ fn n3a_empty_library_created_at_23() {
             "deleted_at",
             "uid",
             "passage",
-            "aliases"
+            "aliases",
+            "from_version"
         ]
     );
     let guards: i64 = Connection::open(&path)
