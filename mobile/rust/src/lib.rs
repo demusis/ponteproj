@@ -9201,4 +9201,65 @@ dia 2026-12-26 Recesso do celular
         let kept = std::fs::read_dir(dir.0.join("copias-antes-da-substituicao")).unwrap().count();
         assert_eq!(kept, 1);
     }
+    #[test]
+    /// The phone, with photos waiting, joins a folder still of format 8
+    /// (it only rises by a computer): nothing is written, nothing lost and
+    /// no card; the creations wait in the queue, and go in when the folder
+    /// rises.
+    fn e1_phone_with_queue_joins_a_format_8_folder_keeping_the_queue() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut computer, drive, _) = first_transport(&dir.0);
+        promote_on();
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        let work = dir.0.join("work.ponte");
+        std::fs::copy(&drive, &work).unwrap();
+        let mut phone = open(&dir.0, "celular.sqlite3", "Celular de teste");
+        let work_s = work.display().to_string();
+        let photo = |name: &str, byte: u8| work_file(&dir.0, name, &[0xFF, 0xD8, 0xFF, 0xE0, byte, 2, 3]);
+        let mut input = json!({"kind": "papel", "title": "Recibo de entrega", "origin": "", "date": "", "text": ""});
+        let first = create_photo_record(&mut phone, &mut input, &photo("f1.bin", 1)).unwrap();
+        let first = first["document_id"].as_i64().unwrap();
+        attach_file(&mut phone, first, &photo("f2.bin", 2), "verso.jpg", "Verso").unwrap();
+        let mut input = json!({"kind": "papel", "title": "Placa da obra", "origin": "", "date": "", "text": ""});
+        create_photo_record(&mut phone, &mut input, &photo("f3.bin", 3)).unwrap();
+        let queued = phone.list_offline_outbox().unwrap().len();
+        assert!(queued > 0);
+        let before = std::fs::read(&work).unwrap();
+
+        // The question does not promise that they go in now.
+        let error = sync_paths(&mut phone, &work_s, "", KEY).unwrap_err();
+        let answer = error_answer(&error);
+        assert_eq!(answer["code"], json!("confirm_replace"), "{answer}");
+        let text = answer["error"].as_str().unwrap();
+        assert!(!text.contains("que entram na pasta"), "{text}");
+        assert!(text.contains("ficam guardados aqui"), "{text}");
+        let token = ReplaceToken::from_text(answer["token"].as_str().unwrap_or_default())
+            .expect("a ficha da pergunta");
+
+        // The "sim": the folder's library here, the queue kept, no card.
+        let joined = sync_paths_confirmed(&mut phone, &work_s, "", KEY, &token).unwrap();
+        assert_eq!(joined["conflicts"], json!(0), "{joined}");
+        assert!(phone.list_sync_conflicts().unwrap().is_empty());
+        assert_eq!(phone.list_offline_outbox().unwrap().len(), queued);
+        assert_eq!(std::fs::read(&work).unwrap(), before, "nada gravado");
+
+        // The computer raises the folder; the phone takes the new file and
+        // its creations go in.
+        let cfg = computer.load_intranet_config().unwrap();
+        let report = computer
+            .sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent())
+            .unwrap();
+        assert!(report.promoted, "{:?}", report.promotion_wait);
+        let nine = ponteproj::sharedfolder::g3_path(&drive);
+        std::fs::copy(&nine, &work).unwrap();
+        let answer = sync_paths(&mut phone, &work_s, "", KEY).unwrap();
+        assert_eq!(answer["conflicts"], json!(0), "{answer}");
+        assert!(phone.list_offline_outbox().unwrap().is_empty());
+        let copy = ponteproj::sharedfolder::read(&work, KEY).unwrap().unwrap();
+        let titles: Vec<&str> = copy.payload.snapshot.captures.iter().map(|c| c.capture.title.as_str()).collect();
+        assert!(titles.contains(&"Recibo de entrega") && titles.contains(&"Placa da obra"), "{titles:?}");
+        assert_eq!(copy.payload.snapshot.attachments.len(), 3, "{:?}", copy.payload.snapshot.attachments);
+    }
 }

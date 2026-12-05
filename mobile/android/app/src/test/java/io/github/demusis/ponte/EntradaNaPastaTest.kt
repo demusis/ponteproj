@@ -14,28 +14,18 @@ class EntradaNaPastaTest {
         assertNull(FolderJoin.request(FolderPassword.CODE, token, "Texto da pergunta"))
     }
 
-    @Test fun theSimGoesOnceWithTheNextSync() {
-        val state = FolderPasswordState()
-        state.joinToken = token
-        assertEquals(token, state.takeJoinToken())
-        // A second sync does not answer the same question again.
-        assertEquals("", state.takeJoinToken())
-    }
-
-    @Test fun aNewSyncForgetsTheQuestionAndForgetForgetsTheSim() {
+    @Test fun aNewSyncForgetsTheQuestion() {
         val state = FolderPasswordState()
         state.joinAsked = JoinRequest("Texto", token)
         state.syncStarted()
         assertNull(state.joinAsked)
-        state.joinToken = token
-        state.forget()
-        assertEquals("", state.takeJoinToken())
     }
 
     @Test fun theQuestionIsWordedForThePhone() {
         val core = "[confirmar-substituicao] Este computador ainda não sincronizou com esta pasta e tem 2 documentos e 2 tarefas no acervo. " +
             "Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo da pasta (Pasta “no_backup”, revisão 41, 1.203 documentos, " +
-            "gravada em 27/11/2026 18:02); o que só existe aqui deixa de aparecer. Nada foi gravado na pasta nem substituído aqui."
+            "gravada em 27/11/2026 18:02); o que só existe aqui deixa de aparecer, exceto os registros, tarefas e anexos criados aqui que esperam envio, " +
+            "que entram na pasta (as outras alterações que esperam envio ficam em Conflitos de edição). Nada foi gravado na pasta nem substituído aqui."
         assertEquals(
             "Este aparelho ainda não sincronizou com este arquivo e tem 2 documentos e 2 tarefas no acervo. " +
                 "Ao entrar, o acervo daqui passa a ser o do arquivo (revisão 41, 1.203 documentos, gravada em 27/11/2026 18:02). " +
@@ -58,5 +48,42 @@ class EntradaNaPastaTest {
                     "Ao entrar, o acervo daqui passa a ser o do arquivo (revisão 44, 3 documentos, gravada em 27/11/2026 18:10)."
             )
         )
+    }
+
+    private fun asked(items: String, kept: String) =
+        "[confirmar-substituicao] Este computador ainda não sincronizou com esta pasta e tem $items no acervo. " +
+            "Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo da pasta (Pasta “no_backup”, revisão 41, 3 documentos, " +
+            "gravada em 27/11/2026 18:02); o que só existe aqui deixa de aparecer$kept. Nada foi gravado na pasta nem substituído aqui. " +
+            "Se você confirmar, uma cópia do acervo daqui é guardada primeiro em /data/copias."
+
+    @Test fun aRestoredLibraryIsNotPromisedThatItsWorkGoesIn() {
+        val said = PhoneWords.adapt(asked("conteúdo próprio (é um acervo restaurado)", ""))
+        assertEquals(
+            "Este aparelho ainda não sincronizou com este arquivo e tem conteúdo próprio (é um acervo restaurado) no acervo. " +
+                "Ao entrar, o acervo daqui passa a ser o do arquivo (revisão 41, 3 documentos, gravada em 27/11/2026 18:02). " +
+                "O que foi feito aqui e espera envio não entra nele; fica anotado no fim da sincronização. " +
+                "Antes, uma cópia do acervo daqui é guardada neste aparelho.",
+            said
+        )
+    }
+
+    @Test fun aFileNotUpdatedYetKeepsTheWorkHere() {
+        val kept = ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que ficam guardados aqui até a pasta ser atualizada " +
+            "por um computador com esta versão do Ponte e então entram nela (as outras alterações que esperam envio ficam em Conflitos de edição)"
+        val said = PhoneWords.adapt(asked("2 documentos", kept))
+        assertEquals(
+            "Este aparelho ainda não sincronizou com este arquivo e tem 2 documentos no acervo. " +
+                "Ao entrar, o acervo daqui passa a ser o do arquivo (revisão 41, 3 documentos, gravada em 27/11/2026 18:02). " +
+                "Os registros, tarefas e fotos criados aqui que esperam envio ficam guardados neste aparelho e entram no arquivo quando um computador o atualizar; " +
+                "o que não puder entrar fica anotado no fim da sincronização. " +
+                "Antes, uma cópia do acervo daqui é guardada neste aparelho.",
+            said
+        )
+    }
+
+    @Test fun theMarkOfTheQuestionIsNeverShown() {
+        val said = PhoneWords.adapt("[confirmar-substituicao] Uma pergunta que o aparelho não conhece.")
+        assertFalse(said, said.contains("[confirmar-substituicao]"))
+        assertEquals("Uma pergunta que o aparelho não conhece.", said)
     }
 }

@@ -349,3 +349,187 @@ fn e1_team_generation_changed_after_question() {
     assert_eq!(titles(&client), ["Registro do terceiro acervo"]);
     server.stop();
 }
+
+/// A library with its own work, entering a team for the first time: the
+/// first "sim" contacts no one (`recovery`); then the main computer is read
+/// and a second question says what comes in, bound to it. A folder's token
+/// or an old one replaces nothing; the main computer changing before the
+/// "sim" asks again.
+#[test]
+fn e1_team_first_entry_in_two_steps() {
+    use crate::intranet::{generate_token, HostServer};
+    let dir = tempfile::tempdir().unwrap();
+    let host_path = dir.path().join("host.sqlite3");
+    let token = generate_token();
+    let mut host = Store::open(&host_path).unwrap();
+    host.save_intranet_config(&IntranetConfig {
+        mode: IntranetMode::Host,
+        member_name: "Servidor A".into(),
+        bind_addr: "127.0.0.1:0".into(),
+        cabinet_token: token.clone(),
+        ..IntranetConfig::default()
+    })
+    .unwrap();
+    host.create_manual_document(&fields("Registro do principal"))
+        .unwrap();
+    let mut server = HostServer::start(host_path.clone(), "127.0.0.1:0").unwrap();
+    let client_dir = dir.path().join("c");
+    let mut client = Store::open(&client_dir.join("acervo.sqlite3")).unwrap();
+    client
+        .create_manual_document(&fields("Registro de B"))
+        .unwrap();
+    client
+        .save_intranet_config(&IntranetConfig {
+            mode: IntranetMode::Client,
+            member_name: "Servidor B".into(),
+            host_url: format!("http://{}", server.local_addr()),
+            cabinet_token: token.clone(),
+            ..IntranetConfig::default()
+        })
+        .unwrap();
+    let kept = || {
+        std::fs::read_dir(client_dir.join("copias-antes-da-substituicao"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let mine = || vec!["Registro de B".to_owned()];
+
+    // 1. Asked before anything is read from the main computer.
+    let error = client.sync_from_host(false).unwrap_err().to_string();
+    let first = crate::replace::token_of(&error);
+
+    // A folder's token is no "sim" to it: asked what comes in, nothing
+    // replaced.
+    let folder = ReplaceToken::Folder {
+        lineage: "ORG-0001".into(),
+        destination: 3,
+        revision: 1,
+        content: "abc".into(),
+    };
+    let error = client
+        .sync_from_host_confirmed(false, Some(&folder))
+        .unwrap_err()
+        .to_string();
+    let (_, asked) = crate::replace::question(&error).expect("a pergunta");
+    assert!(matches!(asked, ReplaceToken::Team { revision, .. } if revision > 0), "{asked:?}");
+    assert_eq!(titles(&client), mine());
+    assert_eq!(kept(), 0);
+
+    // 2. The first "sim": the main computer is read, and the second
+    // question says what comes in, bound to it.
+    let error = client
+        .sync_from_host_confirmed(false, Some(&first))
+        .unwrap_err()
+        .to_string();
+    let (text, shown) = crate::replace::question(&error).expect("a segunda pergunta");
+    let revision = shown.revision();
+    assert!(revision > 0, "{shown:?}");
+    assert_ne!(shown, first);
+    assert!(!text.contains("mudou desde a pergunta"), "{text}");
+    assert!(
+        text.contains(&format!("revisão {revision}, 1 documento")),
+        "{text}"
+    );
+    assert_eq!(titles(&client), mine());
+    assert_eq!(kept(), 0);
+    // The first "sim" again is no answer to the second question either.
+    let error = client
+        .sync_from_host_confirmed(false, Some(&first))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(crate::replace::token_of(&error), shown);
+    assert_eq!(titles(&client), mine());
+
+    // 3. The main computer changes before the "sim": asked again.
+    server.stop();
+    host.create_manual_document(&fields("Outro registro do principal"))
+        .unwrap();
+    server = HostServer::start(host_path.clone(), "127.0.0.1:0").unwrap();
+    let mut cfg = client.load_intranet_config().unwrap();
+    cfg.host_url = format!("http://{}", server.local_addr());
+    client.save_intranet_config(&cfg).unwrap();
+    let error = client
+        .sync_from_host_confirmed(false, Some(&shown))
+        .unwrap_err()
+        .to_string();
+    let (again, now) = crate::replace::question(&error).expect("pergunta de novo");
+    assert!(now.revision() > revision, "{now:?}");
+    assert!(
+        again.starts_with("O acervo do computador principal mudou desde a pergunta ("),
+        "{again}"
+    );
+    assert!(again.contains("2 documentos"), "{again}");
+    assert_eq!(titles(&client), mine());
+    assert_eq!(kept(), 0);
+
+    // The "sim" to what it serves now goes on.
+    client.sync_from_host_confirmed(false, Some(&now)).unwrap();
+    assert_eq!(
+        titles(&client),
+        ["Outro registro do principal", "Registro do principal"]
+    );
+    assert_eq!(kept(), 1);
+    server.stop();
+}
+
+/// A task of the queue names a project and a category the same queue made
+/// (they are cards): it goes in without them, in the folder's copy and in
+/// what its journal says.
+#[test]
+fn e1_queue_task_without_project_and_category_of_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_a, file) = folder_of_a(dir.path());
+    let mut b = newcomer(dir.path(), &file);
+    let project = b
+        .save_project(&crate::projects::Project::new("Projeto de B"))
+        .unwrap();
+    let category = b
+        .save_category(&crate::categories::Category::new("Categoria de B", 1))
+        .unwrap();
+    let mine = b
+        .create_manual_document(&fields("Registro de B"))
+        .unwrap()
+        .document_id;
+    let mut task = crate::tasks::Task::new(mine);
+    task.title = "Tarefa de B".into();
+    task.project_uid = project.uid.clone();
+    task.categories = vec![category.uid.clone()];
+    b.save_task(&task).unwrap();
+
+    let error = exchange(&mut b, None).unwrap_err().to_string();
+    let shown = crate::replace::token_of(&error);
+    exchange(&mut b, Some(&shown)).unwrap();
+
+    let found = crate::sharedfolder::read_any(&current_file(&file), KEY).unwrap();
+    let Some(crate::sharedfolder::Found::Copy(copy)) = found else {
+        panic!("a pasta não tem cópia");
+    };
+    let there = copy
+        .payload
+        .snapshot
+        .tasks
+        .iter()
+        .find(|t| t.title == "Tarefa de B")
+        .expect("a tarefa de B na pasta");
+    assert!(there.project_uid.is_empty(), "{there:?}");
+    assert!(there.categories.is_empty(), "{there:?}");
+    let said: Vec<&crate::tasks::Task> = copy
+        .payload
+        .journal
+        .iter()
+        .filter_map(|e| match &e.mutation {
+            IntranetMutation::SaveTask { task, .. } if task.title == "Tarefa de B" => Some(task),
+            _ => None,
+        })
+        .collect();
+    assert!(!said.is_empty(), "a tarefa no diário da pasta");
+    for task in said {
+        assert!(task.project_uid.is_empty(), "{task:?}");
+        assert!(task.categories.is_empty(), "{task:?}");
+    }
+    assert!(b
+        .list_projects()
+        .unwrap()
+        .iter()
+        .all(|p| p.name != "Projeto de B"));
+}
