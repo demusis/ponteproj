@@ -8808,6 +8808,13 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(empty["arrivals"], json!([]), "{empty}");
         assert_eq!(empty["more"], json!(false));
 
+        // Only on the phone, first: its numbers no longer match A's.
+        t.phone
+            .create_manual_document(&manual_fields("Só do celular", "Texto"))
+            .unwrap();
+        let mut own = ponteproj::tasks::Task::blank(None);
+        own.title = "Só do celular".into();
+        t.phone.save_task(&own).unwrap();
         t.a.create_manual_document(&manual_fields("Pedido de material", "Texto"))
             .unwrap();
         let mut task = ponteproj::tasks::Task::blank(None);
@@ -8835,7 +8842,20 @@ dia 2026-12-26 Recesso do celular
             .find(|r| r["text"].as_str().unwrap().contains("Responder ofício"))
             .unwrap_or_else(|| panic!("sem a tarefa: {listed}"));
         assert_eq!(task_row["kind"], json!("task"));
-        assert!(task_row["open_id"].as_i64().unwrap() > 0, "{task_row}");
+        let local_task = t
+            .phone
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|k| k.title == "Responder ofício")
+            .expect("a tarefa no celular")
+            .id;
+        assert_eq!(task_row["open_id"], json!(local_task), "{task_row}");
+        assert_ne!(
+            titled(&t.a, "Pedido de material"),
+            titled(&t.phone, "Pedido de material"),
+            "o teste precisa de números diferentes nos dois lados"
+        );
         assert!(rows.iter().all(|r| r["id"].as_i64().is_some()));
         // Sincronizar de novo sem novidade não repete nada.
         t.phone_sync();
@@ -8881,5 +8901,40 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(documents, 2, "{all}");
         assert_eq!(all["arrivals"].as_array().unwrap().len(), 4, "{all}");
         assert_eq!(all["more"], json!(false));
+    }
+
+    /// P6b: o que foi para a Lixeira ou saiu não tem "Abrir" (open_id 0).
+    #[test]
+    fn p6b_a_trashed_item_cannot_be_opened() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let mut t = Team::new(&dir);
+        t.a.create_manual_document(&manual_fields("Pedido para a Lixeira", "Texto"))
+            .unwrap();
+        t.a_sync();
+        t.phone_sync();
+        let before = recent_arrivals_json(&t.phone, 50).unwrap();
+        let row = before["arrivals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == json!("document"))
+            .unwrap_or_else(|| panic!("{before}"));
+        assert!(row["open_id"].as_i64().unwrap() > 0, "{row}");
+
+        let id = titled(&t.a, "Pedido para a Lixeira");
+        t.a.trash_item(ponteproj::trash::Target { kind: ponteproj::trash::Kind::Document, id })
+            .unwrap();
+        t.a_sync();
+        t.phone_sync();
+        let after = recent_arrivals_json(&t.phone, 50).unwrap();
+        for row in after["arrivals"].as_array().unwrap().iter().filter(|r| r["kind"] == json!("document")) {
+            assert_eq!(row["open_id"], json!(0), "{after}");
+        }
+        assert!(
+            after["arrivals"].as_array().unwrap().iter().any(|r| r["event"] == json!("trashed")),
+            "{after}"
+        );
     }
 }

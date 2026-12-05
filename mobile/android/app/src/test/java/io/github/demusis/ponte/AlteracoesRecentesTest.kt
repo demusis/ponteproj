@@ -41,13 +41,19 @@ class AlteracoesRecentesTest {
         assertEquals(listOf(true, true, false, false), rows.map { RecentArrivalsRules.canOpen(it) })
     }
 
-    @Test fun ultimas50EVerTodas() {
+    @Test fun oBotaoDoRodapeSegueOEstado() {
+        val some = RecentArrivalsState(rows = RecentArrivalsRules.parse(answer).rows)
+        assertEquals(null, RecentArrivalsRules.footer(some))
+        assertEquals("Ver todas", RecentArrivalsRules.footer(some.copy(more = true)))
+        assertEquals("Ver só as últimas 50", RecentArrivalsRules.footer(some.copy(more = true, all = true)))
+        assertEquals("Ver só as últimas 50", RecentArrivalsRules.footer(some.copy(all = true)))
         assertEquals(50, RecentArrivalsRules.limit(all = false))
         assertEquals(1000, RecentArrivalsRules.limit(all = true))
-        assertEquals("Alterações recentes", RecentArrivalsRules.TITLE)
-        assertEquals("Ver todas", RecentArrivalsRules.SEE_ALL)
-        assertEquals("Ver só as últimas 50", RecentArrivalsRules.SEE_FEWER)
-        assertEquals("Abrir", RecentArrivalsRules.OPEN)
+    }
+
+    @Test fun ajustesSoLeAListaComAjustesAberto() {
+        assertTrue(RecentArrivalsRules.shouldRead(settingsOpen = true))
+        assertFalse(RecentArrivalsRules.shouldRead(settingsOpen = false))
     }
 
     @Test fun oLeitorDeTelaDizQualLinhaAbre() {
