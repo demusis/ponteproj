@@ -2140,8 +2140,23 @@ Message-ID: <mesmo@exemplo.org>
         assert_eq!(
             summary,
             format!(
-                "O registro “Registro do cliente” passou de {y_number} para {now} ao sincronizar."
+                "O registro “Registro do cliente” passou de {y_number} para {now} ao sincronizar. 2 alterações chegaram de outros aparelhos."
             )
+        );
+        // The two arrivals are the main computer's (its record and the task
+        // it already held); the record this computer made, even renumbered,
+        // is not one of them.
+        let rows: Vec<String> = t
+            .client
+            .recent_arrivals(100)
+            .unwrap()
+            .iter()
+            .map(|a| a.words())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().all(|r| !r.contains("Registro do cliente")),
+            "{rows:?}"
         );
         // Told once: the next synchronization has nothing to say.
         let (_, again) = t.client.sync_from_host_with_summary(false, false).unwrap();
