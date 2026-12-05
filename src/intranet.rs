@@ -13896,6 +13896,10 @@ pub struct FolderSyncReport {
     /// The phone's pending copies sealed with a password of the folder it
     /// was not given now (P4q, V5): kept, unsettled; the app asks for it.
     pub previous_asked: Vec<String>,
+    /// The markers of the phone's guard copies kept aside that this
+    /// exchange settled (joined, or "Continuar sem ela"): removed once it
+    /// ends well.
+    pub held_settled: Vec<String>,
     /// Manual records of this computer that the copy numbered differently
     /// (found when the copy was adopted; each is also a notice kept until
     /// the person dismisses it).

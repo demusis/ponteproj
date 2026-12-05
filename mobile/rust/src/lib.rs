@@ -8518,15 +8518,27 @@ dia 2026-12-26 Recesso do celular
         assert_eq!(answer["asks_previous"], json!(true), "{answer}");
     }
 
+    /// Names of the guard's copies kept aside beside it.
+    fn guard_asides(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("celular.sqlite3-guarda-divergente-"))
+            .collect();
+        names.sort();
+        names
+    }
+
     /// The phone's guard copy sealed with the password that left, when the
     /// phone no longer has it (the app was closed: the guard of destination
-    /// 3 meets the folder at destination 4), may be the only holder of some
-    /// work: it is never set aside, removed or rewritten until it opens or
-    /// the person chooses "Continuar sem ela"; the app is asked for the
-    /// previous password, and a wrong one typed costs nothing. A pending
+    /// 3 meets the folder at destination 4): an unread byte copy of it is
+    /// kept beside it, once, and asked for until it opens or the person
+    /// chooses "Continuar sem ela"; a wrong password typed costs nothing,
+    /// and the question survives the app closing. The guard itself is
+    /// written again, so the phone's new writes stay covered. A pending
     /// copy whose body is damaged under a good header is asked for too (it
-    /// cannot be told from one sealed with an older password), and the
-    /// note says it may be damaged.
+    /// cannot be told from one sealed with an older password), and the note
+    /// says it may be damaged.
     #[test]
     fn p4q_guard_with_unknown_previous_password_is_held_until_chosen() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -8535,6 +8547,8 @@ dia 2026-12-26 Recesso do celular
         let (mut phone, _g3, g4, _pending) = rotated_with_pending(&dir.0);
         let guard = dir.0.join("celular.sqlite3-guarda.ponte");
         let kept = std::fs::read(&guard).unwrap();
+        let aside = ponteproj::sharedfolder::aside_path(&guard).unwrap();
+        let aside_name = aside.file_name().unwrap().to_string_lossy().into_owned();
         let spoiled = dir.0.join("pendente-novo-7.ponte");
         let mut body = std::fs::read(&g4).unwrap();
         let last = body.len() - 1;
@@ -8548,20 +8562,90 @@ dia 2026-12-26 Recesso do celular
             let answer = sync_paths_with(&mut phone, &work_s, &spoiled_s, NEW, "", typed, false)
                 .unwrap_or_else(|e| panic!("{typed}: {e:#}"));
             assert_eq!(answer["asks_previous"], json!(true), "{typed}: {answer}");
-            assert_eq!(std::fs::read(&guard).unwrap(), kept, "{typed}: {answer}");
-            assert!(!ponteproj::sharedfolder::aside_path(&guard).unwrap().exists(), "{answer}");
+            assert_eq!(std::fs::read(&aside).ok().as_ref(), Some(&kept), "{typed}: {answer}");
+            assert_eq!(guard_asides(&dir.0), vec![aside_name.clone()], "{typed}: {answer}");
             assert!(answer["notes"].to_string().contains("ou está danificada"), "{answer}");
             assert_eq!(std::fs::read(&spoiled).unwrap(), body);
         }
-        // "Continuar sem ela": both kept aside as they were, unread (the
-        // name aside comes from the bytes, so it is taken before).
-        let aside = ponteproj::sharedfolder::aside_path(&guard).unwrap();
+        // The guard was written again with this password.
+        assert_ne!(std::fs::read(&guard).unwrap(), kept);
+        // The app is closed: the question is found again, the copy is not
+        // made twice.
+        drop(phone);
+        let mut phone = Store::open(&dir.0.join("celular.sqlite3")).unwrap();
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work_s, "", NEW, "", "", false)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(answer["asks_previous"], json!(true), "{answer}");
+        assert!(answer["notes"].to_string().contains(&aside_name), "{answer}");
+        assert_eq!(guard_asides(&dir.0), vec![aside_name.clone()], "{answer}");
+        // "Continuar sem ela": the copies stay aside as they were, unread,
+        // and are not asked for again.
         std::fs::copy(&g4, &work).unwrap();
         let answer = sync_paths_with(&mut phone, &work_s, &spoiled_s, NEW, "", "senha-que-nao-abre", true)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(answer["asks_previous"], json!(false), "{answer}");
         assert_eq!(std::fs::read(&aside).unwrap(), kept, "{answer}");
         assert_eq!(std::fs::read(ponteproj::sharedfolder::aside_path(&spoiled).unwrap()).unwrap(), body);
+        std::fs::copy(&g4, &work).unwrap();
+        let answer = sync_paths_with(&mut phone, &work_s, "", NEW, "", "", false).unwrap();
+        assert_eq!(answer["asks_previous"], json!(false), "{answer}");
+        assert_eq!(std::fs::read(&aside).unwrap(), kept, "{answer}");
+    }
+
+    /// While the guard's question stays unanswered, the phone goes on at
+    /// the same destination (two exchanges after it, the outbox empty) and
+    /// Drive then serves an older cached copy: the phone waits, or takes
+    /// back its own writes from the guard; nothing it wrote is lost. The
+    /// right password, typed later, joins the copy kept aside.
+    #[test]
+    fn p4q_unanswered_guard_question_never_lets_a_stale_copy_win() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut phone, _g3, g4, _pending) = rotated_with_pending(&dir.0);
+        let work = dir.0.join("work-g4.ponte");
+        let work_s = work.display().to_string();
+        let exchange = |phone: &mut Store, typed: &str| {
+            std::fs::copy(&g4, &work).unwrap();
+            let answer = sync_paths_with(phone, &work_s, "", NEW, "", typed, false)
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            std::fs::copy(&work, &g4).unwrap();
+            answer
+        };
+        assert_eq!(exchange(&mut phone, "")["asks_previous"], json!(true));
+        let stale = std::fs::read(&g4).unwrap();
+        for title in ["Tarefa da revisão 16", "Tarefa da revisão 17"] {
+            create_task(&mut phone, &json!({ "title": title })).unwrap();
+            let answer = exchange(&mut phone, "");
+            assert_eq!(answer["written"], json!(true), "{answer}");
+            assert_eq!(answer["asks_previous"], json!(true), "{answer}");
+        }
+        assert!(phone.list_offline_outbox().unwrap().is_empty());
+        // Drive serves the cached older copy.
+        std::fs::write(&work, &stale).unwrap();
+        match sync_paths_with(&mut phone, &work_s, "", NEW, "", "", false) {
+            Err(error) => assert!(
+                format!("{error:#}").contains("A pasta ainda não recebeu a versão mais recente"),
+                "{error:#}"
+            ),
+            Ok(answer) => {
+                let titles = titles_in(&work, NEW);
+                assert!(
+                    titles.iter().any(|t| t == "Tarefa da revisão 16")
+                        && titles.iter().any(|t| t == "Tarefa da revisão 17"),
+                    "{answer} {titles:?}"
+                );
+            }
+        }
+        let titles = titles_in(&g4, NEW);
+        assert!(titles.iter().any(|t| t == "Tarefa da revisão 17"), "{titles:?}");
+        // The previous password, typed at last, joins the copy kept aside
+        // and the question ends.
+        let answer = exchange(&mut phone, KEY);
+        assert_eq!(answer["asks_previous"], json!(false), "{answer}");
+        assert_eq!(exchange(&mut phone, "")["asks_previous"], json!(false));
+        assert_eq!(guard_asides(&dir.0).iter().filter(|n| n.ends_with(".ponte")).count(), 1);
     }
 
     /// A pending copy that opens with the previous password but is of

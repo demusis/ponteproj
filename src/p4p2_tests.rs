@@ -1004,9 +1004,12 @@ fn p4p2_guard_sealed_with_other_password_kept_aside() {
     let old_guard = std::fs::read(&guard).unwrap();
     type_key(&mut w.b, NEW_A);
     add_task(&mut w.b, "Tarefa de B com a senha nova");
-    sync_with(&mut w.b, NEW_A).unwrap();
+    let report = sync_with(&mut w.b, NEW_A).unwrap();
     assert_ne!(std::fs::read(&guard).unwrap(), old_guard);
     let dir = guard.parent().unwrap();
+    // O computador não muda com o celular (P4q): nada fica pedido.
+    assert!(report.previous_asked.is_empty(), "{:?}", report.notes);
+    assert!(!files_in(dir).iter().any(|n| n.ends_with(".pedir")), "{:?}", files_in(dir));
     let kept = files_in(dir).into_iter().any(|name| {
         dir.join(&name) != guard && std::fs::read(dir.join(&name)).ok() == Some(old_guard.clone())
     });
