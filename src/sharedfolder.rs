@@ -1051,6 +1051,9 @@ fn pack_8(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
                 .trash
                 .iter()
                 .any(|t| t.uid.is_some() || t.kind == "saiop"),
+        // F6b/F6c: a library already holding such rows that first writes a
+        // folder of format 8 needs its own words (empty those items from
+        // the Lixeira, or promote the folder), not "update the others".
         crate::intranet::FOLDER_NOT_LEVEL_3
     );
     crate::intranet::writing_format_8(|| pack(payload, blobs))

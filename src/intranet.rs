@@ -11560,6 +11560,30 @@ impl Store {
                     expected_version: ver,
                 }
             }
+            // A move: the person chose it over what changed meanwhile (F6a).
+            IntranetMutation::TrashItem {
+                kind, id, passage, ..
+            } => IntranetMutation::TrashItem {
+                expected_version: Some(crate::trash::seen_version(&self.conn, &kind, id)?),
+                kind,
+                id,
+                passage,
+            },
+            IntranetMutation::TrashByUid {
+                kind, uid, passage, ..
+            } => {
+                let (_, row) = TrashKind::row_by_uid(&self.conn, &kind, &uid)?;
+                let expected_version = match row {
+                    Some(id) => Some(crate::trash::seen_version(&self.conn, &kind, id)?),
+                    None => None,
+                };
+                IntranetMutation::TrashByUid {
+                    kind,
+                    uid,
+                    expected_version,
+                    passage,
+                }
+            }
             other => other,
         })
     }
@@ -12851,7 +12875,7 @@ pub fn explain_resolve_error(
     }
     // A purge of the Lixeira that was not applied again, and why.
     if error.contains(crate::trash::PURGE_RESTORED) {
-        return format!("{head} O item foi restaurado da Lixeira em outro aparelho e está em uso; ele não foi apagado de vez. Se ainda quiser apagá-lo, exclua-o de novo e apague-o em Ajustes ▸ Lixeira; para encerrar este aviso, use Dispensar o aviso.");
+        return format!("{head} O item foi restaurado da Lixeira ou alterado em outro aparelho e está em uso; ele não foi apagado de vez. Se ainda quiser apagá-lo, exclua-o de novo e apague-o em Ajustes ▸ Lixeira; para encerrar este aviso, use Dispensar o aviso.");
     }
     if error.contains(crate::trash::PURGE_UNDER_TRASHED) {
         return format!("{head} O item saiu da Lixeira junto com o documento ou a tarefa a que pertence, que foi para a Lixeira em outro aparelho; ele não foi apagado de vez. Para apagá-lo, apague de vez esse documento ou essa tarefa em Ajustes ▸ Lixeira; para encerrar este aviso, use Dispensar o aviso.");

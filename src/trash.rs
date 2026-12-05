@@ -239,7 +239,7 @@ pub enum ItemState {
     Missing,
 }
 /// A purge met an item that is live again: another device restored it.
-pub const PURGE_RESTORED: &str = "O item foi restaurado da Lixeira em outro aparelho e está em uso de novo; por isso não foi apagado de vez.";
+pub const PURGE_RESTORED: &str = "O item foi restaurado da Lixeira ou alterado em outro aparelho e está em uso; por isso não foi apagado de vez.";
 /// A purge met an item that left the Lixeira with the document or task it
 /// belongs to (which went to the Lixeira on another device).
 pub const PURGE_UNDER_TRASHED: &str = "O item não está mais na Lixeira por conta própria: o documento ou a tarefa a que ele pertence foi para a Lixeira em outro aparelho. Ele não foi apagado de vez.";
@@ -345,6 +345,11 @@ fn stay_of(conn: &Connection, kind: Kind, id: i64) -> Result<Option<Stay>> {
 fn same_stay(stay: &(String, Vec<String>), expected: &str) -> bool {
     !expected.is_empty() && (stay.0 == expected || stay.1.iter().any(|a| a == expected))
 }
+/// The version of the item `id` of `kind` here now: what a move saw.
+pub(crate) fn seen_version(conn: &Connection, kind: &str, id: i64) -> Result<i64> {
+    let versions = version_id(conn, Kind::parse(kind)?, id)?;
+    crate::intranet::version_of(conn, kind, versions)
+}
 /// The key of the versions of an item: its number, or the key of its uid.
 fn version_id(conn: &Connection, kind: Kind, id: i64) -> Result<i64> {
     if !kind.by_uid() {
@@ -388,11 +393,7 @@ fn mutation_of(
     let id = target.id;
     // The move carries the version it saw (§6.4).
     let seen = match step {
-        Step::Trash => Some(crate::intranet::version_of(
-            conn,
-            &kind,
-            version_id(conn, target.kind, id)?,
-        )?),
+        Step::Trash => Some(seen_version(conn, &kind, id)?),
         _ => None,
     };
     if target.kind.by_uid() {
