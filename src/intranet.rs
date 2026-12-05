@@ -590,15 +590,45 @@ pub struct TrashRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
     /// A passagem pela Lixeira (RF9); vazia numa cópia de antes dela.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "skip_passage")]
     pub passage: String,
     /// As outras passagens da mesma estadia (apelidos, §6.2).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "skip_aliases")]
     pub aliases: Vec<String>,
+    /// A versão de onde a estadia partiu (nenhuma: não se sabe).
+    #[serde(default, skip_serializing_if = "skip_version")]
+    pub from_version: Option<i64>,
 }
 
+fn skip_aliases(aliases: &[String]) -> bool {
+    aliases.is_empty() || WRITING_8.with(std::cell::Cell::get)
+}
+
+type Mark = std::thread::LocalKey<std::cell::Cell<bool>>;
 thread_local! {
     static WRITING_8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The passages of the Lixeira are not known in what is replayed: a
+    /// copy of format 8 carries none (F6a, §6.2).
+    pub(crate) static PASSAGES_UNKNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A mark of this thread set until the guard drops (even in a panic); then
+/// it is what it was.
+pub(crate) struct Flag(&'static Mark, bool);
+impl Flag {
+    pub(crate) fn set(mark: &'static Mark, on: bool) -> Self {
+        Flag(mark, mark.with(|m| m.replace(on)))
+    }
+}
+impl Drop for Flag {
+    fn drop(&mut self) {
+        self.0.with(|m| m.set(self.1));
+    }
+}
+
+/// Whether the passages are unknown here ([`PASSAGES_UNKNOWN`]).
+pub(crate) fn passages_unknown() -> bool {
+    PASSAGES_UNKNOWN.with(std::cell::Cell::get)
 }
 
 /// A passage of the Lixeira stays out when empty, and out of a copy of
@@ -607,12 +637,15 @@ fn skip_passage(passage: &str) -> bool {
     passage.is_empty() || WRITING_8.with(std::cell::Cell::get)
 }
 
+/// The same for what a stay saw or started from.
+fn skip_version(version: &Option<i64>) -> bool {
+    version.is_none() || WRITING_8.with(std::cell::Cell::get)
+}
+
 /// Runs `write` serializing as a copy of format 8 ([`skip_passage`]).
 pub(crate) fn writing_format_8<T>(write: impl FnOnce() -> T) -> T {
-    WRITING_8.with(|w| w.set(true));
-    let out = write();
-    WRITING_8.with(|w| w.set(false));
-    out
+    let _on = Flag::set(&WRITING_8, true);
+    write()
 }
 
 /// Uma marca de exclusão definitiva (F4c).
@@ -911,6 +944,9 @@ pub enum IntranetMutation {
         /// The passage of this stay in the Lixeira (RF9); empty before 0.54.
         #[serde(default, skip_serializing_if = "skip_passage")]
         passage: String,
+        /// The version of the item the mover saw (§6.4); none before 0.54.
+        #[serde(default, skip_serializing_if = "skip_version")]
+        expected_version: Option<i64>,
     },
     RestoreItem {
         kind: String,
@@ -3642,9 +3678,9 @@ impl Store {
             .prepare(if n3b1_columns {
                 // A kind addressed by uid goes by its uid alone (F6a): each
                 // library has its own row for it.
-                "SELECT kind,CASE WHEN uid IS NULL THEN item_id ELSE 0 END,document_id,deleted_at,uid,passage,aliases FROM trash ORDER BY kind,item_id"
+                "SELECT kind,CASE WHEN uid IS NULL THEN item_id ELSE 0 END,document_id,deleted_at,uid,passage,aliases,from_version FROM trash ORDER BY kind,item_id"
             } else {
-                "SELECT kind,item_id,document_id,deleted_at,NULL,'','' FROM trash ORDER BY kind,item_id"
+                "SELECT kind,item_id,document_id,deleted_at,NULL,'','',NULL FROM trash ORDER BY kind,item_id"
             })?
             .query_map([], |r| {
                 Ok(TrashRow {
@@ -3659,6 +3695,7 @@ impl Store {
                         .split_whitespace()
                         .map(str::to_owned)
                         .collect(),
+                    from_version: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4475,7 +4512,7 @@ impl Store {
             };
             // The aliases are uuids or passages of legacy: no spaces.
             tx.execute(
-                "INSERT INTO trash(kind,item_id,document_id,deleted_at,uid,passage,aliases) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO trash(kind,item_id,document_id,deleted_at,uid,passage,aliases,from_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     t.kind,
                     item_id,
@@ -4483,7 +4520,8 @@ impl Store {
                     t.deleted_at,
                     t.uid,
                     passage,
-                    t.aliases.join(" ")
+                    t.aliases.join(" "),
+                    t.from_version
                 ],
             )?;
         }
@@ -4904,9 +4942,14 @@ impl Store {
             IntranetMutation::SetLinkActive { id, active } => self
                 .set_link_active(id, active)
                 .map(|()| MutationReply::Unit),
-            IntranetMutation::TrashItem { kind, id, passage } => {
+            IntranetMutation::TrashItem {
+                kind,
+                id,
+                passage,
+                expected_version,
+            } => {
                 let kind = TrashKind::parse_by_number(&kind)?;
-                self.trash_item_as(TrashTarget { kind, id }, &passage, None, true)
+                self.trash_item_as(TrashTarget { kind, id }, &passage, expected_version, true)
                     .map(|document| MutationReply::Id(document.unwrap_or(0)))
             }
             IntranetMutation::RestoreItem {
@@ -7687,6 +7730,8 @@ impl Store {
         };
         let mut applied: std::collections::BTreeSet<String> = Default::default();
         let mut journal: Vec<JournalEntry> = Vec::new();
+        // Built on a copy of format 8: its passages are not known (F6a).
+        let mut _base_8: Option<Flag> = None;
         let mut processed_outbox: Vec<(i64, String)> = Vec::new();
         // A folder still at format 8 is never written again (F4a): only a
         // computer joining it gets here without promoting it; it takes the
@@ -7957,6 +8002,10 @@ impl Store {
             // known by its header and its epoch, never by having triples: an
             // empty one (everything deleted) still resolves every proof
             // (review F3.0a2, finding 1).
+            _base_8 = Some(Flag::set(
+                &PASSAGES_UNKNOWN,
+                best.header.format < sharedfolder::FORMAT_9,
+            ));
             let use_refs = best.header.format >= sharedfolder::FORMAT_9
                 && !best.payload.snapshot.ident_epoch.is_empty();
             let epoch = best.payload.snapshot.ident_epoch.clone();
@@ -8018,6 +8067,10 @@ impl Store {
                     continue;
                 }
                 let source = &copies[index];
+                let _unknown = Flag::set(
+                    &PASSAGES_UNKNOWN,
+                    passages_unknown() || source.header.format < sharedfolder::FORMAT_9,
+                );
                 // A creation of that copy asks for the number it shows there.
                 crate::renumber::set_claim(&mut entry.mutation, asked);
                 let from = if guard_path == Some(source.path.as_path()) {
@@ -9538,6 +9591,10 @@ impl Store {
         report: &mut FolderSyncReport,
     ) -> Result<()> {
         use IntranetMutation as M;
+        let _unknown = Flag::set(
+            &PASSAGES_UNKNOWN,
+            passages_unknown() || donor.header.format < crate::sharedfolder::FORMAT_9,
+        );
         let mut entries: Vec<&crate::sharedfolder::JournalEntry> = donor
             .payload
             .journal
@@ -9945,6 +10002,13 @@ impl Store {
             crate::idrefs::TARGET_GONE
         );
         if cfg.mode == IntranetMode::SharedFolder {
+            let floor = self.floor(&cfg.folder_lineage)?;
+            ensure!(
+                !lixeira_of_level_3(&mutation)
+                    || (floor.format >= crate::sharedfolder::FORMAT_9
+                        && floor.level >= crate::sharedfolder::LEVEL),
+                FOLDER_NOT_LEVEL_3
+            );
             // There is no host to ask: every change is applied here and
             // queued for the next exchange through the folders. This is the
             // normal way of working, so nothing is announced: there is no
@@ -15063,14 +15127,24 @@ pub(crate) fn needs_host_level_3(mutation: &IntranetMutation) -> bool {
     if let Some(new) = crate::idents::hooks::NEW_VARIANT.with(|h| h.get()) {
         return new(mutation);
     }
-    matches!(
-        mutation,
-        IntranetMutation::ConfirmSameMail { .. }
-            | IntranetMutation::TrashByUid { .. }
-            | IntranetMutation::RestoreByUid { .. }
-            | IntranetMutation::PurgeByUid { .. }
-    )
+    matches!(mutation, IntranetMutation::ConfirmSameMail { .. }) || lixeira_of_level_3(mutation)
 }
+
+/// The changes of the Lixeira only a library of level 3 knows (F6a): the
+/// kinds by uid and the atendimento. A copy of format 8 never holds them.
+pub(crate) fn lixeira_of_level_3(mutation: &IntranetMutation) -> bool {
+    use IntranetMutation as M;
+    match mutation {
+        M::TrashByUid { .. } | M::RestoreByUid { .. } | M::PurgeByUid { .. } => true,
+        M::TrashItem { kind, .. } | M::RestoreItem { kind, .. } | M::PurgeTrash { kind, .. } => {
+            kind == "saiop"
+        }
+        _ => false,
+    }
+}
+
+/// What a folder still below level 3 says to a change of [`lixeira_of_level_3`].
+pub(crate) const FOLDER_NOT_LEVEL_3: &str = "A pasta compartilhada ainda é usada por uma versão anterior do Ponte, que não conhece este item na Lixeira. Atualize o Ponte nos outros computadores e sincronize; nada foi alterado.";
 
 /// O nível que o retrato de um principal mostra: o esquema 23 só sai de um
 /// principal de nível 3 (um de nível 2 serve o 21).

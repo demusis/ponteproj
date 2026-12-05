@@ -211,6 +211,7 @@ fn f2b_r01_an_old_copy_never_acts_on_an_item_it_did_not_create() {
                     kind: "task".into(),
                     id: triage,
                     passage: String::new(),
+                    expected_version: None,
                 },
                 vec![],
             ),

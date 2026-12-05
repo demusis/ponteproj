@@ -1038,8 +1038,21 @@ pub(crate) fn pack(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
 }
 
 /// [`pack`] of a copy of format 8, the one of 0.51: the passages of the
-/// Lixeira (F6a, level 3 only) stay out of its journal.
+/// Lixeira (F6a, level 3 only) stay out of it, and what only level 3 knows
+/// (the kinds by uid, the atendimento) is refused, never dropped.
 fn pack_8(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
+    ensure!(
+        !payload
+            .journal
+            .iter()
+            .any(|e| crate::intranet::lixeira_of_level_3(&e.mutation))
+            && !payload
+                .snapshot
+                .trash
+                .iter()
+                .any(|t| t.uid.is_some() || t.kind == "saiop"),
+        crate::intranet::FOLDER_NOT_LEVEL_3
+    );
     crate::intranet::writing_format_8(|| pack(payload, blobs))
 }
 

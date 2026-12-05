@@ -1364,6 +1364,7 @@ fn f3_0a_walker_pins_every_site_of_full_samples() {
         kind: kind.into(),
         id,
         passage: String::new(),
+        expected_version: None,
     };
     // (sample, its sites by hand, in walk order)
     let pinned: Vec<(IntranetMutation, Vec<(K, i64)>)> = vec![

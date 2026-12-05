@@ -73,6 +73,7 @@ impl Kind {
         uid: &str,
     ) -> Result<(Self, Option<i64>)> {
         let kind = Self::parse(value)?;
+        ensure!(kind.by_uid(), "Tipo de item inválido na lixeira.");
         Ok((kind, row_of_uid(conn, kind, uid)?))
     }
     /// The table of the item's own row.
@@ -144,7 +145,13 @@ pub(crate) fn rewrite_tasks(
         .collect::<rusqlite::Result<Vec<(i64, Option<i64>, Vec<u8>)>>>()?;
     let mut count = 0;
     for (id, document, blob) in rows {
-        let mut task: Task = serde_json::from_slice(&protection::unseal(&blob)?)?;
+        // An unreadable task stays as it is: it never holds the effect back.
+        let Some(mut task) = protection::unseal(&blob)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Task>(&b).ok())
+        else {
+            continue;
+        };
         if !change(&mut task) {
             continue;
         }
@@ -379,13 +386,22 @@ fn mutation_of(
     use crate::intranet::IntranetMutation as M;
     let kind = target.kind.key().to_owned();
     let id = target.id;
+    // The move carries the version it saw (§6.4).
+    let seen = match step {
+        Step::Trash => Some(crate::intranet::version_of(
+            conn,
+            &kind,
+            version_id(conn, target.kind, id)?,
+        )?),
+        _ => None,
+    };
     if target.kind.by_uid() {
         let uid = uid_of_row(conn, target.kind, id)?.context("Item não encontrado.")?;
         return Ok(match step {
             Step::Trash => M::TrashByUid {
                 kind,
                 uid,
-                expected_version: None,
+                expected_version: seen,
                 passage,
             },
             Step::Restore => M::RestoreByUid {
@@ -401,7 +417,12 @@ fn mutation_of(
         });
     }
     Ok(match step {
-        Step::Trash => M::TrashItem { kind, id, passage },
+        Step::Trash => M::TrashItem {
+            kind,
+            id,
+            passage,
+            expected_version: seen,
+        },
         Step::Restore => M::RestoreItem {
             kind,
             id,
@@ -1075,8 +1096,11 @@ impl Store {
         let tx = crate::storage::write_tx(&self.conn)?;
         let (document, seen) =
             stay_of(&tx, target.kind, target.id)?.context("O item não está na lixeira.")?;
-        ensure!(!expected.is_empty(), "{PURGE_UNPROVEN}");
-        ensure!(same_stay(&seen, expected), "{PURGE_OTHER_PASSAGE}");
+        // From a copy of format 8 the passages are not known: the old rule.
+        if !crate::intranet::passages_unknown() {
+            ensure!(!expected.is_empty(), "{PURGE_UNPROVEN}");
+            ensure!(same_stay(&seen, expected), "{PURGE_OTHER_PASSAGE}");
+        }
         let (_, text) = label(&tx, target.kind, target.id)?;
         let versions = version_id(&tx, target.kind, target.id)?;
         let uid = if target.kind.by_uid() {
@@ -1190,8 +1214,9 @@ impl Store {
         self.trash_item_as(target, &passage, None, false)
     }
     /// The move with `passage` (none before 0.54: the passage of legacy). A
-    /// change from elsewhere that finds the item in the Lixeira keeps the
-    /// passage present, keeps its own as an alias, and is done (§6.2, m1).
+    /// change from elsewhere that finds the item in the Lixeira is done
+    /// without effect; its passage becomes an alias only when it saw the
+    /// version this stay started from (§6.2, m1): never a later stay's.
     pub(crate) fn trash_item_as(
         &mut self,
         target: Target,
@@ -1211,7 +1236,17 @@ impl Store {
         if let (true, Some((document, (kept, mut aliases)))) =
             (replayed, stay_of(&tx, target.kind, target.id)?)
         {
-            if !passage.is_empty() && kept != passage && !aliases.iter().any(|a| a == passage) {
+            let from: Option<i64> = tx.query_row(
+                "SELECT from_version FROM trash WHERE kind=?1 AND item_id=?2",
+                params![target.kind.key(), target.id],
+                |r| r.get(0),
+            )?;
+            let same = expected_version.is_some() && from == expected_version;
+            if same
+                && !passage.is_empty()
+                && kept != passage
+                && !aliases.iter().any(|a| a == passage)
+            {
                 aliases.push(passage.to_owned());
                 tx.execute(
                     "UPDATE trash SET aliases=?1 WHERE kind=?2 AND item_id=?3",
@@ -1228,6 +1263,8 @@ impl Store {
             plan.blocker.as_deref().unwrap_or("Exclusão bloqueada.")
         );
         let moved_at = chrono::Utc::now().to_rfc3339();
+        let versions = version_id(&tx, target.kind, target.id)?;
+        let from = crate::intranet::version_of(&tx, target.kind.key(), versions)?;
         let uid = if target.kind.by_uid() {
             uid_of_row(&tx, target.kind, target.id)?
         } else {
@@ -1244,14 +1281,15 @@ impl Store {
             passage.to_owned()
         };
         tx.execute(
-            "INSERT INTO trash(kind,item_id,document_id,deleted_at,uid,passage) VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO trash(kind,item_id,document_id,deleted_at,uid,passage,from_version) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
                 target.kind.key(),
                 target.id,
                 plan.document,
                 moved_at,
                 uid,
-                passage
+                passage,
+                from
             ],
         )?;
         if let Some(replacement) = plan.replacement {
@@ -1264,7 +1302,7 @@ impl Store {
             &tx,
             &actor,
             target.kind.key(),
-            version_id(&tx, target.kind, target.id)?,
+            versions,
             expected_version,
             "trash_item",
             plan.document,
@@ -1386,11 +1424,12 @@ impl Store {
             anyhow::bail!("O item não está na lixeira.");
         };
         ensure!(
-            if expected.is_empty() {
-                seen.0.starts_with("l-")
-            } else {
-                same_stay(&seen, expected)
-            },
+            crate::intranet::passages_unknown()
+                || if expected.is_empty() {
+                    seen.0.starts_with("l-")
+                } else {
+                    same_stay(&seen, expected)
+                },
             "{RESTORE_OTHER_PASSAGE}"
         );
         if let (true, Some(document)) = (target.kind != Kind::Document, document) {

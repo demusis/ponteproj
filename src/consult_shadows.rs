@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 const CONSULT_DERIVED: &[(&str, &str, Option<&str>, &str)] = &[
     ("trash", "uid", None, "NULL"),
     ("trash", "aliases", None, "''"),
+    ("trash", "from_version", None, "NULL"),
     (
         "trash",
         "passage",

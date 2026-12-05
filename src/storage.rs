@@ -1064,7 +1064,7 @@ fn lixeira_step(tx: &Connection) -> Result<()> {
     drop_every_guard(tx)?;
     tx.execute_batch(&format!(
         "DROP TABLE IF EXISTS trash_v23;
-         CREATE TABLE trash_v23(kind TEXT NOT NULL CHECK(kind IN ('document','capture','task','attachment','saiop','project','category','resource_use')),item_id INTEGER NOT NULL,document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,deleted_at TEXT NOT NULL,uid TEXT,passage TEXT NOT NULL,aliases TEXT NOT NULL DEFAULT '',PRIMARY KEY(kind,item_id),CHECK((kind IN ('project','category','resource_use') AND uid IS NOT NULL) OR (kind NOT IN ('project','category','resource_use') AND uid IS NULL)));
+         CREATE TABLE trash_v23(kind TEXT NOT NULL CHECK(kind IN ('document','capture','task','attachment','saiop','project','category','resource_use')),item_id INTEGER NOT NULL,document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,deleted_at TEXT NOT NULL,uid TEXT,passage TEXT NOT NULL,aliases TEXT NOT NULL DEFAULT '',from_version INTEGER,PRIMARY KEY(kind,item_id),CHECK((kind IN ('project','category','resource_use') AND uid IS NOT NULL) OR (kind NOT IN ('project','category','resource_use') AND uid IS NULL)));
          INSERT INTO trash_v23(kind,item_id,document_id,deleted_at,uid,passage,aliases)
            SELECT t.kind,t.item_id,
                   CASE WHEN t.document_id IS NULL OR EXISTS(SELECT 1 FROM documents d WHERE d.id=t.document_id) THEN t.document_id END,

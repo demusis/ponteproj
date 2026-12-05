@@ -791,22 +791,34 @@ fn lixeira_f6_purge_queued_across_the_promotion_by_the_mover() {
     }
 }
 
-/// In a folder of format 8 both computers end with the same passage for a
-/// stay, one function of the row's own data.
+/// A stay made in a folder of format 8 has no known passage there (each
+/// library still has its own identities, and the old rule decides); once
+/// the folder is promoted both computers hold the same passage, and a purge
+/// on B goes through on A with no card.
 #[test]
-fn lixeira_f6_format_8_passages_agree() {
+fn lixeira_f6_format_8_passages_agree_after_the_promotion() {
     let Folder { mut a, mut b, .. } = folder(false);
     let ya = doc(&a, Y).unwrap();
     a.trash_item(target(ya)).unwrap();
+    sync(&mut a);
+    sync(&mut b);
+    on(true);
     for _ in 0..2 {
         sync(&mut a);
         sync(&mut b);
     }
-    let yb = any_doc(&b, Y).unwrap();
+    let (ya, yb) = (any_doc(&a, Y).unwrap(), any_doc(&b, Y).unwrap());
     let on_a = crate::trash::stay(&a.conn, Kind::Document, ya).unwrap();
     let on_b = crate::trash::stay(&b.conn, Kind::Document, yb).unwrap();
     assert!(on_a.is_some());
     assert_eq!(on_a, on_b);
+    b.purge_trash_item(target(yb)).unwrap();
+    sync(&mut b);
+    sync(&mut a);
+    for store in [&a, &b] {
+        assert!(gone(store, Y));
+        assert!(cards(store).is_empty(), "no card");
+    }
 }
 
 /// The kinds by uid never go into a copy of format 8 (a Ponte before 0.54
