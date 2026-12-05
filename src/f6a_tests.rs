@@ -810,3 +810,55 @@ fn f6_unreadable_task_does_not_block_the_purge_of_a_project() {
     assert!(task_payload(&c, linked).project_uid.is_empty());
     assert!(exists(&c, "tasks", broken), "a ilegível fica");
 }
+
+/// B, sem rede, manda T para a Lixeira; A altera T. O "mover" de B vira o
+/// cartão de edição; "Usar só a minha versão" leva T para a Lixeira, sem
+/// voltar ao mesmo cartão.
+#[test]
+fn f6_keep_mine_on_a_move_card_moves_the_item() {
+    let mut w = world();
+    let xa = x(&w.a);
+    task(&mut w.a, "Tarefa T", Some(xa), "");
+    w.sa();
+    w.sb();
+    let of = |store: &Store| -> Task {
+        store
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title.starts_with("Tarefa T"))
+            .unwrap()
+    };
+    let tb = of(&w.b).id;
+    w.b.trash_item(Target {
+        kind: Kind::Task,
+        id: tb,
+    })
+    .unwrap();
+    let mut edited = of(&w.a);
+    edited.title = "Tarefa T, alterada".into();
+    w.a.save_task(&edited).unwrap();
+    w.sa();
+    w.sb();
+    let card = cards(&w.b)
+        .into_iter()
+        .find(|c| matches!(c.mutation, IntranetMutation::TrashItem { .. }))
+        .expect("o cartão do mover");
+    assert!(
+        card.reason.contains(crate::intranet::EDIT_CONFLICT),
+        "{}",
+        card.reason
+    );
+    w.b.resolve_sync_conflict(card.id, crate::intranet::ConflictResolution::KeepLocal)
+        .unwrap();
+    w.sb();
+    w.sa();
+    for store in [&w.a, &w.b] {
+        let id: i64 = store
+            .conn
+            .query_row("SELECT max(id) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert!(in_trash(store, Kind::Task, id), "T na Lixeira");
+        assert!(cards(store).is_empty(), "{:?}", reasons(store));
+    }
+}
