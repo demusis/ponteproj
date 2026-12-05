@@ -8412,8 +8412,36 @@ impl Store {
                 && cfg.folder_lineage == lineage
                 && best.header.revision == cfg.synced_revision;
             // The versions of that very copy, before anything is replayed on
-            // it: what a move of this queue is checked with (F6a).
-            let frame_versions = if own_frame {
+            // it: what a move of this queue is checked with (F6a). Read only
+            // when the queue has a move that carries the version it saw.
+            //
+            // Why "own_frame" means that copy, versions included: it holds
+            // when the revision ("cabinet") of the library being built is
+            // the copy's, before anything is replayed. Every write of
+            // `item_versions` a replayed change makes goes through
+            // `record_mutation`, which writes the item's version and the
+            // revision together (the removals of rows, `trash.rs`
+            // `purge_trash_as` and `saiop.rs`, delete versions in the same
+            // transaction as their `record_mutation`, and
+            // `forget_orphan_versions` only drops versions of rows already
+            // gone); the other writers are the adoption itself and
+            // `take_projects_from` (team client), never a replay. So no
+            // version of an item differs from the copy's while the
+            // revision does not.
+            let moves_seen = outbox.iter().any(|entry| {
+                matches!(
+                    entry.mutation,
+                    IntranetMutation::TrashItem {
+                        expected_version: Some(_),
+                        ..
+                    } | IntranetMutation::TrashByUid {
+                        expected_version: Some(_),
+                        ..
+                    }
+                )
+            });
+            let frame_versions = if own_frame && moves_seen {
+                debug_assert_eq!(store.cabinet_revision()?, own_tag.revision);
                 Some(crate::trash::frame_versions(&store.conn)?)
             } else {
                 None
@@ -9483,7 +9511,11 @@ impl Store {
             reporter.step("Atualizando o acervo deste computador…");
             // A copy of format 8 carries no identities: its adoption draws
             // new ones for every row, so there the items are compared by
-            // their numbers, as before the identities.
+            // their numbers, as before the identities. Accepted limit: an
+            // item the replay renumbered counts wrong there (as a new one,
+            // and the number it left as changed or gone); only the count
+            // of the report is affected, and a folder of format 8 lasts only
+            // until its promotion.
             let by_ident = !final_snapshot.idents.is_empty();
             let before = self.version_map(by_ident)?;
             let last_notice = self.last_renumber_notice_id();
