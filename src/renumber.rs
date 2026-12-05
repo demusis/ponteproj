@@ -2293,6 +2293,55 @@ Message-ID: <mesmo@exemplo.org>
         assert!(refused_manual_edit(&ordinary).is_none());
     }
 
+    /// F6a: the move carries the version it saw, and here that version is
+    /// the one of B's own edit, which became its card (the record was
+    /// deleted on B). Nobody changed the record since B last matched the
+    /// copy, so the move is no edit conflict and the purge is no "restored":
+    /// the record is gone on both computers and only the card of the edit
+    /// remains.
+    #[test]
+    fn a_move_after_an_own_refused_edit_is_not_an_edit_conflict() {
+        let mut p = pair();
+        create(&mut p.a, "Registro de A", "Texto de A");
+        sync(&mut p.a);
+        sync(&mut p.b);
+        let count = |store: &Store| -> i64 {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = count(&p.b);
+        let doc = id_of(&p.b, "Registro de A");
+        p.b.update_manual_document(doc, &fields("Registro de A", "Texto escrito por B"))
+            .unwrap();
+        let target = crate::trash::Target {
+            kind: crate::trash::Kind::Document,
+            id: doc,
+        };
+        p.b.trash_item(target.clone()).unwrap();
+        p.b.purge_trash_item(target).unwrap();
+        let report = sync(&mut p.b);
+        assert_eq!(report.imported_new, 0, "{}", report.summary());
+        assert_eq!(report.conflicts, 1, "{}", report.summary());
+        sync(&mut p.a);
+        for store in [&p.a, &p.b] {
+            assert_eq!(count(store), before - 1);
+            let cards = store.list_sync_conflicts().unwrap();
+            assert!(
+                cards
+                    .iter()
+                    .all(|c| !c.reason.contains(crate::intranet::EDIT_CONFLICT)
+                        && !c.reason.contains(crate::trash::PURGE_RESTORED)),
+                "{:?}",
+                cards.iter().map(|c| &c.reason).collect::<Vec<_>>()
+            );
+        }
+        let cards = p.b.list_sync_conflicts().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(refused_manual_edit(&cards[0]).is_some());
+    }
+
     /// MAJOR 2, the other side of the coin: edits of records that are in the
     /// shared copy as they always were (MANUAL- and EMAIL-, a SIGADOC
     /// document, a record another computer trashed) never become the new kind
