@@ -8564,8 +8564,9 @@ impl Store {
             for entry in &outbox {
                 // Of a queue from before the join, still waiting (E1): its
                 // numbers are the old library's, learned only by the strict
-                // map of the join (`joined`), never by `ids`, the map of the
-                // numbers of the folder's library.
+                // map of the join (`joined`), never by the maps of the
+                // numbers of the folder's library (`ids`, `creation_results`,
+                // `replayed_here`, `cards_here`).
                 let late = !joining && cfg.joined_queue.contains(&entry.uid);
                 let joining = joining || late;
                 processed_outbox.push((entry.id, entry.uid.clone()));
@@ -8574,8 +8575,8 @@ impl Store {
                         joined.learn(&entry.created, None);
                     } else {
                         ids.learn(&entry.created, None);
+                        cards_here.kept_in_card(&entry.mutation, &entry.created);
                     }
-                    cards_here.kept_in_card(&entry.mutation, &entry.created);
                     applied.insert(entry.uid.clone());
                     continue;
                 }
@@ -8594,11 +8595,13 @@ impl Store {
                         // creation made there: what it found is what it
                         // made, as when it was replayed (review of
                         // `723fcc6`, finding 3).
-                        if crate::idents::same_creation_here(&store.conn, &entry.mutation) {
+                        if !late && crate::idents::same_creation_here(&store.conn, &entry.mutation)
+                        {
                             replayed_here.learn(&entry.created, there);
                         }
                     }
-                    if let (Some(doc), Some(known)) = (
+                    if let (false, Some(doc), Some(known)) = (
+                        late,
                         crate::renumber::creation_document(&entry.mutation, &entry.created),
                         resolved.get(&entry.uid),
                     ) {
@@ -8668,7 +8671,8 @@ impl Store {
                                 if !late {
                                     ids.relearn(&entry.created, &created);
                                 }
-                                if let (Some(doc), Some(outcome)) = (
+                                if let (false, Some(doc), Some(outcome)) = (
+                                    late,
                                     crate::renumber::creation_document(
                                         &entry.mutation,
                                         &entry.created,

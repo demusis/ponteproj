@@ -607,8 +607,10 @@ fn e1_waiting_creation_and_note_on_folder_record_of_same_number() {
 }
 
 /// The same as above with an edit of the folder's manual record (its
-/// number, the same local number as the waiting creation): once the folder
-/// rises, the edit lands on the folder's record, never on the creation.
+/// number, the same local number as the waiting creation). An edit without
+/// proofs across the rise is a card with its text, as without any waiting
+/// queue (F4a: it goes by its number only on the copy it was made on): never
+/// on the creation, which comes in with its own title and number.
 #[test]
 fn e1_waiting_creation_and_edit_of_folder_manual_record_of_same_number() {
     let dir = tempfile::tempdir().unwrap();
@@ -637,11 +639,10 @@ fn e1_waiting_creation_and_edit_of_folder_manual_record_of_same_number() {
     b.save_intranet_config(&cfg).unwrap();
     exchange(&mut b, None).unwrap();
     assert!(b.list_offline_outbox().unwrap().is_empty());
-    assert!(b.list_sync_conflicts().unwrap().is_empty());
     assert_eq!(
         titles(&b),
-        ["Registro de A editado por B", "Registro de B"],
-        "a edição no registro da pasta, a criação com o seu título"
+        ["Registro de A", "Registro de B"],
+        "a criação com o seu título, o registro da pasta intacto"
     );
     let numbers: Vec<String> = b
         .list_documents("")
@@ -652,6 +653,12 @@ fn e1_waiting_creation_and_edit_of_folder_manual_record_of_same_number() {
     assert_ne!(numbers[0], numbers[1], "{numbers:?}");
     assert_eq!(
         folder_titles(&current_file(&file)),
-        ["Registro de A editado por B", "Registro de B"]
+        ["Registro de A", "Registro de B"]
+    );
+    let cards = b.list_sync_conflicts().unwrap();
+    assert_eq!(cards.len(), 1, "{cards:#?}");
+    assert!(
+        matches!(&cards[0].mutation, IntranetMutation::ImportCapture { capture, .. } if capture.title == "Registro de A editado por B"),
+        "{cards:#?}"
     );
 }
