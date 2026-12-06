@@ -1051,3 +1051,31 @@ fn f6c_attachments_of_a_trashed_attendance_stay_as_they_are() {
     assert!(error.contains("Lixeira"), "{error}");
     assert_eq!(c.list_attachments(owner).unwrap().len(), 1);
 }
+
+/// F6d (revisão da F6c): a descrição de um anexo de atendimento na Lixeira
+/// não muda, nem registra alteração; restaurado, volta a mudar.
+#[test]
+fn f6d_attachment_description_of_trashed_attendance_is_refused() {
+    let (_dir, mut c) = local();
+    let id = attendance(&mut c, "ORG-ATD-0032");
+    let owner = crate::attachments::Owner::Attendance(id);
+    let file = c
+        .add_attachment(owner, "oficio.txt", "Antes", b"Texto do anexo.")
+        .unwrap();
+    c.delete_saiop_attendance(id).unwrap();
+    let before = c.item_version("attachment", file).unwrap().version;
+    let error = c
+        .update_attachment_description(file, "Depois")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Atendimento na Lixeira. Restaure-o antes de mexer nos anexos."
+    );
+    assert_eq!(c.item_version("attachment", file).unwrap().version, before);
+    let description = |c: &Store| c.list_attachments(owner).unwrap()[0].description.clone();
+    assert_eq!(description(&c), "Antes");
+    c.restore_item(att(id)).unwrap();
+    c.update_attachment_description(file, "Depois").unwrap();
+    assert_eq!(description(&c), "Depois");
+}
