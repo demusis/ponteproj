@@ -847,3 +847,57 @@ fn the_example_with_projects_is_a_valid_plan() {
     let result = store.import_plan(&plan, false).unwrap();
     assert!(result.created);
 }
+
+// ------------------------------------------------------------ Lixeira --
+
+/// F6b (§6.1): o plano não usa um projeto nem uma categoria que estão na
+/// Lixeira, nem pelo nome nem pelo uid, e não cria outro com o mesmo nome;
+/// a recusa diz onde estão.
+#[test]
+fn f6_a_plan_refuses_names_in_the_lixeira() {
+    let (_dir, mut store) = library();
+    let project = store.save_project(&Project::new(PROJECT)).unwrap().uid;
+    let category = store
+        .save_category(&Category {
+            name: "Fornecedores".into(),
+            ..Category::default()
+        })
+        .unwrap()
+        .uid;
+    store.delete_project(&project).unwrap();
+    store.delete_category(&category).unwrap();
+    let before = traces(&store);
+    let task_project = json!({
+        "request_id": REQUEST,
+        "without_document": true,
+        "tasks": [{"title": "Ligar", "action": "acompanhar", "project": PROJECT}]
+    });
+    let task_project_uid = json!({
+        "request_id": REQUEST,
+        "without_document": true,
+        "tasks": [{"title": "Ligar", "action": "acompanhar", "project": project}]
+    });
+    let task_category = json!({
+        "request_id": REQUEST,
+        "without_document": true,
+        "tasks": [{"title": "Ligar", "action": "acompanhar", "categories": ["fornecedores"]}]
+    });
+    let section = project_only_plan();
+    let category_section = json!({
+        "request_id": REQUEST,
+        "without_document": true,
+        "categories": [{"name": "Fornecedores"}],
+        "tasks": [{"title": "Ligar", "action": "acompanhar", "categories": ["Fornecedores"]}]
+    });
+    for plan in [
+        task_project,
+        task_project_uid,
+        task_category,
+        section,
+        category_section,
+    ] {
+        let error = refusal(&mut store, &plan);
+        assert!(error.contains("está na Lixeira"), "{plan}: {error}");
+        assert_eq!(traces(&store), before, "{plan}: nada gravado");
+    }
+}

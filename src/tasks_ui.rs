@@ -5423,6 +5423,37 @@ mod navigation_tests {
         assert!(!panel.attrs.is_active());
     }
 
+    /// F6b (§6.1): um filtro guardado não volta a escolher um projeto ou
+    /// uma categoria que estão na Lixeira.
+    #[test]
+    fn f6_saved_filters_leave_out_the_lixeira() {
+        let (_dir, mut store, _) = store_with_task_of("Ana");
+        let project = store
+            .save_project(&crate::projects::Project::new("Projeto P"))
+            .unwrap()
+            .uid;
+        let category = store
+            .save_category(&crate::categories::Category {
+                name: "Urgente".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .uid;
+        store.delete_project(&project).unwrap();
+        store.delete_category(&category).unwrap();
+        let mut panel = TaskPanel::default();
+        panel.restore_from(
+            &store,
+            Some(crate::task_filters::Saved {
+                categories: vec![category],
+                project: Some(project),
+                ..Default::default()
+            }),
+        );
+        assert!(panel.category_filter.chosen.is_empty());
+        assert_eq!(panel.project_filter, ProjectFilter::Any);
+    }
+
     #[test]
     fn a_task_opened_before_the_first_draw_beats_the_saved_filters() {
         use crate::task_filters::Saved;

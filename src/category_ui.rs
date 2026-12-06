@@ -982,6 +982,59 @@ mod tests {
         assert!(delete_sentence("A", 1, 0).contains("1 tarefa."));
     }
 
+    /// The text a frame painted, one shape a line.
+    fn drawn_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// F6b (§6.1): o gerenciador não mostra a categoria que está na Lixeira.
+    #[test]
+    fn f6_the_manager_leaves_out_the_lixeira() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("m.sqlite3")).unwrap();
+        for name in ["Urgente", "Categoria Lixo"] {
+            store
+                .save_category(&Category {
+                    name: name.into(),
+                    ..Category::default()
+                })
+                .unwrap();
+        }
+        let gone = store.list_categories().unwrap()[0].clone();
+        assert_eq!(gone.name, "Categoria Lixo");
+        store.delete_category(&gone.uid).unwrap();
+        let ctx = egui::Context::default();
+        let mut manager = CategoryManager::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            manager.ui(ui, &mut store);
+        });
+        output.textures_delta.clear();
+        let text = drawn_text(&output.shapes);
+        assert!(text.contains("Urgente"), "{text}");
+        assert!(!text.contains("Categoria Lixo"), "{text}");
+    }
+
     /// Runs the picker and the manager headless: nothing panics and the
     /// popup stays closed until clicked.
     #[test]

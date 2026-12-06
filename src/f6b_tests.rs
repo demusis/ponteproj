@@ -730,3 +730,114 @@ pub(crate) fn delete_for_good(store: &mut Store, kind: Kind, uid: &str) {
     let target = target(store, kind, uid);
     store.purge_trash_item(target).unwrap();
 }
+
+// ------------------------------------------------ revisão independente --
+
+/// §6.1: um nome que só um item na Lixeira tem continua tomado, e a recusa
+/// diz onde ele está.
+#[test]
+fn f6_a_name_taken_in_the_lixeira_says_so() {
+    let (_dir, mut c) = local();
+    let p = project(&mut c, "Projeto P");
+    let k = category(&mut c, "Categoria K");
+    c.delete_project(&p).unwrap();
+    c.delete_category(&k).unwrap();
+    let error = c
+        .save_project(&crate::projects::Project::new("projeto p"))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Há um projeto com este nome na Lixeira. Restaure-o ou apague-o de vez na Lixeira."
+    );
+    let error = c
+        .save_category(&crate::categories::Category {
+            name: "CATEGORIA K".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Há uma categoria com este nome na Lixeira. Restaure-a ou apague-a de vez na Lixeira."
+    );
+    // Fora da Lixeira, a mensagem de sempre.
+    project(&mut c, "Projeto Q");
+    let error = c
+        .save_project(&crate::projects::Project::new("Projeto Q"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Já existe um projeto com este nome.");
+}
+
+/// §6.1: o máximo conta os itens na Lixeira, e a recusa diz quantos.
+#[test]
+fn f6_the_maximum_counts_the_lixeira_and_says_so() {
+    let (_dir, mut c) = local();
+    let max = crate::categories::MAX_CATEGORIES;
+    let mut uids = Vec::new();
+    for n in 0..max {
+        uids.push(category(&mut c, &format!("Categoria {n}")));
+    }
+    c.delete_category(&uids[0]).unwrap();
+    c.delete_category(&uids[1]).unwrap();
+    let error = c
+        .save_category(&crate::categories::Category {
+            name: "Mais uma".into(),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&format!("{max} categorias")), "{error}");
+    assert!(error.contains("2 delas na Lixeira"), "{error}");
+}
+
+/// Passo 3 do RF10: a exclusão antiga que encontra o item já na Lixeira,
+/// movido depois de outra versão, é cartão; nada vira apelido.
+#[test]
+fn f6_old_queue_delete_of_a_trashed_project_with_another_version_is_a_card() {
+    let mut w = world();
+    let p = project(&mut w.a, "Projeto P");
+    w.sa();
+    w.sb();
+    let vp = w.b.project_version(&p).unwrap();
+    let up = queue_old(&w.b, old_delete_project(&p, vp));
+    let mut edit = w.a.get_project(&p).unwrap().unwrap();
+    edit.objective = "Objetivo novo".into();
+    w.a.save_project_checked(&edit, Some(vp)).unwrap();
+    w.a.delete_project(&p).unwrap();
+    w.sa();
+    w.sb();
+    w.sa();
+    for store in [&w.a, &w.b] {
+        assert!(trashed(store, Kind::Project, &p), "fica na Lixeira");
+        let (_, aliases) = stay(store, Kind::Project, &p);
+        assert!(!aliases.contains(&converted(&up)), "{aliases:?}");
+    }
+    let card = cards(&w.b)
+        .into_iter()
+        .find(|c| matches!(c.mutation, IntranetMutation::DeleteProject { .. }))
+        .unwrap_or_else(|| panic!("cartão com o original: {:?}", reasons(&w.b)));
+    assert!(
+        card.reason.contains(crate::intranet::EDIT_CONFLICT),
+        "{}",
+        card.reason
+    );
+}
+
+/// Item 4 da revisão: uma reaplicação dentro de outra devolve, ao sair, a
+/// alteração de fora.
+#[test]
+fn f6_a_nested_replay_gives_back_the_outer_change() {
+    let mutation = old_delete_project(&"a".repeat(32), 1);
+    crate::intranet::replaying_change("de-fora", &mutation, None, || {
+        crate::intranet::replaying_change("de-dentro", &mutation, None, || {
+            assert_eq!(
+                crate::intranet::replayed_change_uid().as_deref(),
+                Some("de-dentro")
+            );
+        });
+        assert_eq!(
+            crate::intranet::replayed_change_uid().as_deref(),
+            Some("de-fora")
+        );
+    });
+    assert_eq!(crate::intranet::replayed_change_uid(), None);
+}

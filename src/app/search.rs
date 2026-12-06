@@ -2168,6 +2168,44 @@ mod tests {
         assert!(!is_command_text("ofício 12"));
     }
 
+    /// F6b (§6.1): a busca não acha um projeto na Lixeira, nem mostra a
+    /// categoria que está lá.
+    #[test]
+    fn f6_the_search_leaves_out_the_lixeira() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::storage::Store::open(&dir.path().join("a.sqlite3")).unwrap();
+        let project = store
+            .save_project(&crate::projects::Project::new("Projeto Sigma"))
+            .unwrap()
+            .uid;
+        store
+            .save_project(&crate::projects::Project::new("Sigma ativo"))
+            .unwrap();
+        let category = store
+            .save_category(&crate::categories::Category {
+                name: "Sigma".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .uid;
+        store.delete_project(&project).unwrap();
+        store.delete_category(&category).unwrap();
+        let mut search = GlobalSearch {
+            query: "sigma".into(),
+            ..GlobalSearch::default()
+        };
+        search.run(&store, &std::collections::BTreeMap::new());
+        let found: Vec<&str> = search
+            .results
+            .projects
+            .rows
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(found, ["Sigma ativo"]);
+        assert!(!search.results.categories.iter().any(|c| c.uid == category));
+    }
+
     #[test]
     fn running_the_search_makes_the_capture_row_of_the_current_text() {
         let store =

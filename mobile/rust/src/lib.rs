@@ -5715,6 +5715,60 @@ mod tests {
         chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
     }
 
+    /// The library joins a folder of level 3, where the Lixeira of projects
+    /// and categories exists (F6b).
+    fn join_level_3(store: &mut Store, dir: &Path) {
+        promote_on();
+        let drive = dir.join("drive").join("ponte-sync.ponte");
+        std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
+        let mut cfg = store.load_intranet_config().unwrap();
+        cfg.folder_files = vec![drive.display().to_string()];
+        store.save_intranet_config(&cfg).unwrap();
+        store.sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent()).unwrap();
+    }
+
+    /// F6b (§6.1): the phone lists no category in the Lixeira, and a name
+    /// taken there is refused saying where it is.
+    #[test]
+    fn f6_the_phone_leaves_out_the_lixeira_and_names_it() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut store, _) = library(&dir.0);
+        join_level_3(&mut store, &dir.0);
+        let kept = create_category(&mut store, "Urgente", 0).unwrap()["category"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let gone = create_category(&mut store, "Categoria Lixo", 1).unwrap()["category"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let project = save_project(&mut store, &json!({"name": "Projeto P"})).unwrap()["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store.delete_category(&gone).unwrap();
+        delete_project(&mut store, &project).unwrap();
+        let listed: Vec<String> = list_categories(&store).unwrap()["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["uid"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(listed, [kept]);
+        let error = create_category(&mut store, "categoria lixo", 2).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Há uma categoria com este nome na Lixeira. Restaure-a ou apague-a de vez na Lixeira."
+        );
+        let error = save_project(&mut store, &json!({"name": "PROJETO P"})).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Há um projeto com este nome na Lixeira. Restaure-o ou apague-o de vez na Lixeira."
+        );
+    }
+
     #[test]
     fn a_project_is_created_changed_listed_and_deleted_on_the_phone() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5872,13 +5926,7 @@ mod tests {
         // Deleting moves it to the Lixeira (F6b), which exists only in a
         // folder of level 3: the library joins one first. The tasks keep the
         // project, and the passage is told for the "Desfazer".
-        promote_on();
-        let drive = dir.0.join("drive").join("ponte-sync.ponte");
-        std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
-        let mut cfg = store.load_intranet_config().unwrap();
-        cfg.folder_files = vec![drive.display().to_string()];
-        store.save_intranet_config(&cfg).unwrap();
-        store.sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent()).unwrap();
+        join_level_3(&mut store, &dir.0);
         let gone = delete_project(&mut store, &uid).unwrap();
         assert_eq!(gone["trashed"], true);
         assert_eq!(gone["passage"].as_str().unwrap().len(), 32);
