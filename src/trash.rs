@@ -3116,3 +3116,138 @@ mod notice_tests {
         assert!(height > 20.0 && height < 60.0, "height {height}");
     }
 }
+
+/// F6d (§6.6): the Lixeira of the computer names the new kinds in the words
+/// of the screens, and says what "Apagar de vez" takes with each.
+#[cfg(all(test, feature = "desktop"))]
+mod f6d {
+    use super::*;
+    use crate::resources::{Resource, ResourceUse};
+
+    /// One item of each new kind in the Lixeira, and a task in the project.
+    fn library() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("l.sqlite3")).unwrap();
+        let project = store
+            .save_project(&crate::projects::Project {
+                name: "Projeto Alfa".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut task = Task::standalone();
+        task.title = "Pedir orçamento".into();
+        task.project_uid = project.uid.clone();
+        store.save_task(&task).unwrap();
+        store
+            .save_category(&crate::categories::Category {
+                name: "Categoria Beta".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let category = store.list_categories().unwrap()[0].uid.clone();
+        let room = store
+            .save_resource(
+                &Resource {
+                    name: "Sala de reunião A".into(),
+                    kind: "sala".into(),
+                    quantity: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let used = store
+            .save_resource_use(
+                &ResourceUse {
+                    resource_uid: room,
+                    who: "Servidor A".into(),
+                    purpose: "Reunião de equipe".into(),
+                    start: "2026-12-10T09:00".into(),
+                    end: "2026-12-10T10:00".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let mut att = crate::saiop::SaiopAttendance::new_manual();
+        att.reference_raw = "ORG-ATD-0001".into();
+        att.reference_norm = crate::saiop::normalize_reference("ORG-ATD-0001");
+        att.subject = "Pedido de vista".into();
+        let att = store.save_saiop_attendance(&att, None).unwrap();
+        store.delete_project(&project.uid).unwrap();
+        store.delete_category(&category).unwrap();
+        store.delete_resource_use(&used, None).unwrap();
+        store.delete_saiop_attendance(att).unwrap();
+        (dir, store)
+    }
+
+    fn entry(store: &Store, kind: Kind) -> Entry {
+        store
+            .trash_entries()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.target.kind == kind)
+            .unwrap()
+    }
+
+    #[test]
+    fn f6d_the_lixeira_names_projects_categories_uses_and_attendances() {
+        let (_dir, mut store) = library();
+        let project = entry(&store, Kind::Project);
+        assert_eq!(project.name, "Projeto Alfa");
+        assert_eq!(project.belongs, "1 tarefa continua com ele.");
+        assert_eq!(entry(&store, Kind::Category).name, "Categoria Beta");
+        let used = entry(&store, Kind::ResourceUse);
+        assert_eq!(used.name, "Sala de reunião A — 10/12 09:00–10:00");
+        assert_eq!(used.belongs, "Servidor A · Reunião de equipe");
+        let att = entry(&store, Kind::Saiop);
+        assert_eq!(att.name, "ORG-ATD-0001");
+        assert_eq!(att.belongs, "Pedido de vista");
+
+        let mut panel = Panel::default();
+        let text = crate::widgets::painted(|ui| {
+            panel.ui(ui, &mut store, false);
+        });
+        for label in ["Projeto\n", "Categoria\n", "Reserva/uso\n", "Atendimento\n"] {
+            assert!(text.contains(label), "{label:?} em {text}");
+        }
+        assert!(text.contains("Sala de reunião A"), "{text}");
+        assert!(text.contains("ORG-ATD-0001"), "{text}");
+        assert!(!text.contains("Atendimento #"), "{text}");
+        assert!(
+            text.contains("Restaurar só dá certo se o horário ainda estiver livre."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Restaurar devolve o atendimento com os anexos e os usos ligados."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn f6d_apagar_de_vez_says_what_goes_with_each_new_kind() {
+        let body = |kind| {
+            purge_question(&Ask::One {
+                target: Target { kind, id: 1 },
+                name: "X".into(),
+            })
+            .1
+        };
+        assert_eq!(
+            body(Kind::Project),
+            "Este projeto será apagado de vez. As tarefas continuam, sem projeto."
+        );
+        assert_eq!(
+            body(Kind::Category),
+            "Esta categoria será apagada de vez e sai das tarefas e dos documentos que a usam."
+        );
+        assert_eq!(
+            body(Kind::ResourceUse),
+            "Este uso será apagado de vez."
+        );
+        assert_eq!(
+            body(Kind::Saiop),
+            "Este atendimento será apagado de vez, com os anexos dele. Os usos ligados a ele perdem o vínculo."
+        );
+    }
+}

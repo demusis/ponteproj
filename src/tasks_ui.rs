@@ -4707,7 +4707,7 @@ impl TaskPanel {
                         }
                         ui.add_space(S2);
                         widgets::field_label(ui, "Projeto");
-                        crate::project_ui::project_picker(ui, ("task-project", task_id), &mut task.project_uid, &projects);
+                        crate::project_ui::project_picker(ui, ("task-project", task_id), &mut task.project_uid, &projects, &Default::default());
                         ui.add_space(S2);
                         two_columns(
                             ui,

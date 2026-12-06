@@ -68,6 +68,13 @@ internal object PhoneWords {
     const val TASK_DELETED = "Tarefa excluída."
     const val TASK_RESTORED = "Tarefa restaurada."
 
+    // A project goes to the Lixeira (F6d); the phone has no Lixeira screen, only the Desfazer.
+    const val PROJECT_TRASHED = ""
+    const val PROJECT_RESTORED = ""
+    const val PROJECT_UNDO_FAILED = ""
+    const val PROJECT_TRASH_TITLE = ""
+    const val PROJECT_TRASH_ACTION = ""
+
     /**
      * The Drive file became the stub of the shared file's new format (F2b): the person picks the
      * new file, [name], once, in the existing "Trocar arquivo" of Ajustes. Nothing changed here.

@@ -558,3 +558,34 @@ pub fn pick_row(
     );
     response
 }
+
+/// Draws `content` once, headless, and answers the text it painted, one
+/// shape a line (tests of the words of a screen).
+#[cfg(test)]
+pub(crate) fn painted(mut content: impl FnMut(&mut Ui)) -> String {
+    fn walk(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| content(ui));
+    output.textures_delta.clear();
+    let mut out = String::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}

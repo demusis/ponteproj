@@ -244,6 +244,11 @@ pub fn create_offer(query: &str, all: &[Category]) -> Option<String> {
     Some(name)
 }
 
+/// The category in the Lixeira that has the typed name (F6d).
+pub fn trashed_offer<'a>(_query: &str, _trashed: &'a [Category]) -> Option<&'a Category> {
+    None
+}
+
 /// The colour a new category gets: the first one no category uses, or the
 /// least used one when all ten are taken.
 pub fn next_color(all: &[Category]) -> u8 {
@@ -296,6 +301,8 @@ pub struct PickerOutput {
     pub create: Option<String>,
     /// "Gerenciar categorias…" was clicked.
     pub manage: bool,
+    /// The uid of a category in the Lixeira to restore and select.
+    pub restore: Option<String>,
 }
 
 impl PickerOutput {
@@ -979,7 +986,90 @@ mod tests {
         let text = delete_sentence("Urgente", 3, 1);
         assert!(text.contains("3 tarefas") && text.contains("1 documento"));
         assert!(delete_sentence("A", 0, 0).contains("Nenhuma tarefa nem documento"));
-        assert!(delete_sentence("A", 1, 0).contains("1 tarefa."));
+        assert!(delete_sentence("A", 1, 0).contains("1 tarefa;"));
+    }
+
+    /// F6d (§6.1): "Mover para a Lixeira" in the manager, with the question
+    /// that says the tasks and documents keep the category hidden.
+    #[test]
+    fn f6d_the_manager_moves_a_category_to_the_lixeira() {
+        assert_eq!(
+            delete_sentence("Urgente", 3, 1),
+            "Mover a categoria “Urgente” para a Lixeira? Ela deixa de aparecer em 3 tarefas e 1 documento; se for restaurada, volta a aparecer."
+        );
+        assert_eq!(
+            delete_sentence("Urgente", 0, 0),
+            "Mover a categoria “Urgente” para a Lixeira? Nenhuma tarefa nem documento a usa."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("m.sqlite3")).unwrap();
+        store
+            .save_category(&Category {
+                name: "Urgente".into(),
+                ..Category::default()
+            })
+            .unwrap();
+        let uid = store.list_categories().unwrap()[0].uid.clone();
+        let mut manager = CategoryManager::default();
+        let text = crate::widgets::painted(|ui| {
+            manager.ui(ui, &mut store);
+        });
+        assert!(text.contains("Mover para a Lixeira…"), "{text}");
+        assert!(!text.contains("Apagar de vez"), "{text}");
+        manager.open = Some((uid, RowMode::Delete));
+        let text = crate::widgets::painted(|ui| {
+            manager.ui(ui, &mut store);
+        });
+        assert!(text.contains("Mover para a Lixeira
+"), "{text}");
+        assert!(!text.contains("Apagar de vez"), "{text}");
+    }
+
+    /// F6d: a name typed in the picker that a category in the Lixeira has is
+    /// offered for restoring, never for creating; restoring selects it.
+    #[test]
+    fn f6d_a_name_in_the_lixeira_offers_to_restore_not_to_create() {
+        let trashed = vec![cat("9", "Categoria Lixo", 0, false)];
+        assert_eq!(
+            trashed_offer(" categoria  LIXO ", &trashed).map(|c| c.uid.as_str()),
+            Some("9")
+        );
+        assert!(trashed_offer("Outra", &trashed).is_none());
+        assert!(trashed_offer("", &trashed).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("p.sqlite3")).unwrap();
+        for name in ["Urgente", "Categoria Lixo"] {
+            store
+                .save_category(&Category {
+                    name: name.into(),
+                    ..Category::default()
+                })
+                .unwrap();
+        }
+        let gone = store.list_categories().unwrap()[0].uid.clone();
+        store.delete_category(&gone).unwrap();
+        let in_trash: Vec<String> = store
+            .list_categories_in_trash()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(in_trash, ["Categoria Lixo"]);
+        let all = store.list_categories_active().unwrap();
+        let mut out = PickerOutput {
+            restore: Some(gone.clone()),
+            ..PickerOutput::default()
+        };
+        let mut selected = Vec::new();
+        out.finish(&mut store, &mut selected, &all).unwrap();
+        assert!(out.changed);
+        assert_eq!(selected, [gone.clone()]);
+        assert!(store
+            .list_categories_active()
+            .unwrap()
+            .iter()
+            .any(|c| c.uid == gone));
     }
 
     /// The text a frame painted, one shape a line.

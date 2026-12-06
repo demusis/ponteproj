@@ -150,18 +150,12 @@ class ProjetosRegrasTest {
         assertEquals(listOf(5L, 2L, 1L), ProjectRules.candidates(all, "PRAZO").map { it.id })
     }
 
-    @Test fun textosDeIncluirEDeExcluir() {
+    @Test fun textosDeIncluir() {
         assertEquals("Incluir tarefas", ProjectRules.includeLabel(0))
         assertEquals("Incluir 1 tarefa", ProjectRules.includeLabel(1))
         assertEquals("Incluir 4 tarefas", ProjectRules.includeLabel(4))
         assertEquals("1 tarefa incluída no projeto.", ProjectRules.includedMessage(1))
         assertEquals("3 tarefas incluídas no projeto.", ProjectRules.includedMessage(3))
-        assertTrue(ProjectRules.deleteQuestion(5).startsWith("As 5 tarefas do projeto continuam em Tarefas"))
-        assertTrue(ProjectRules.deleteQuestion(5).contains("“Sem projeto”"))
-        assertTrue(ProjectRules.deleteQuestion(1).startsWith("A tarefa do projeto continua"))
-        assertEquals("Projeto excluído.", ProjectRules.deletedMessage(0))
-        assertEquals("Projeto excluído. 1 tarefa voltou para “Sem projeto”.", ProjectRules.deletedMessage(1))
-        assertEquals("Projeto excluído. 4 tarefas voltaram para “Sem projeto”.", ProjectRules.deletedMessage(4))
     }
 
     // ---- the Projeto field

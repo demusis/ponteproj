@@ -351,6 +351,13 @@ internal object ProjectRules {
 
     fun includedMessage(n: Int) = if (n == 1) "1 tarefa incluída no projeto." else "$n tarefas incluídas no projeto."
 
+    /** What the phone says once the project is in the Lixeira, and the button of the notice (F6d). */
+    data class TrashNotice(val text: String, val action: String?)
+
+    fun trashedNotice(passage: String) = TrashNotice("", null)
+
+    fun deleteQuestion(name: String, total: Int): String = ""
+
     /** What the confirmation of "Excluir projeto" says. */
     fun deleteQuestion(total: Int): String = when (total) {
         0 -> "O projeto será excluído. Não há tarefas nele."

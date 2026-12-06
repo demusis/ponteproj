@@ -12,6 +12,9 @@ internal fun JSONArray?.objs(): List<JSONObject> {
     return (0 until length()).mapNotNull { optJSONObject(it) }
 }
 
+/** The passage of `deleteProject`'s answer `{trashed, passage}`: what the Desfazer names (F6d). */
+internal fun JSONObject.toTrashedPassage(): String = ""
+
 /** Typed wrappers over the core. Blocking: call them from SyncRunner.background only. */
 internal object Api {
     private val core get() = SyncRunner.core

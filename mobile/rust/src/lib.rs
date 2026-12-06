@@ -1470,6 +1470,20 @@ fn timeline_json(rows: &[ponteproj::projects::TimelineRow]) -> Vec<Value> {
 const PROJECT_GONE: &str =
     "Projeto não encontrado. Ele pode ter sido excluído em outro aparelho.";
 
+/// What the phone says when the project is in the Lixeira (F6d).
+const PROJECT_TRASHED: &str = PROJECT_GONE;
+
+/// The "Desfazer" names a stay of the project in the Lixeira that is over.
+const PROJECT_LATER_STAY: &str = "";
+
+/// The "Desfazer" finds the project out of the Lixeira.
+const PROJECT_NOT_IN_TRASH: &str = "";
+
+/// The "Desfazer" of [`delete_project`] (F6d).
+fn restore_project(_store: &mut Store, _uid: &str, _passage: &str) -> Result<Value> {
+    anyhow::bail!("ainda não")
+}
+
 /// What the phone says when the project changed under the form.
 const PROJECT_CHANGED: &str =
     "Este projeto foi alterado depois que você o abriu. Abra-o de novo para ver a versão atual.";
@@ -5880,6 +5894,60 @@ mod tests {
         );
     }
 
+    /// F6d (§6.1, §6.3): the "Desfazer" of the phone restores the project by
+    /// the passage `deleteProject` told, never a later stay; while it is in
+    /// the Lixeira the phone says so, and its tasks keep it.
+    #[test]
+    fn f6d_the_phone_undoes_moving_a_project_to_the_lixeira() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetHolidays;
+        let dir = Dir::new();
+        let (mut store, _) = library(&dir.0);
+        join_level_3(&mut store, &dir.0);
+        let today = today_of("2026-12-06");
+        let saved = save_project(&mut store, &json!({"name": "Projeto P"})).unwrap();
+        let uid = saved["uid"].as_str().unwrap().to_owned();
+        let version = saved["version"].as_i64().unwrap();
+        let task = create_task(&mut store, &json!({"title": "Pedir orçamento", "project_uid": uid}))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let gone = delete_project(&mut store, &uid).unwrap();
+        let passage = gone["passage"].as_str().unwrap().to_owned();
+        assert_eq!(get_task(&store, task).unwrap()["project_uid"], uid.as_str());
+        assert_eq!(get_task(&store, task).unwrap()["project_name"], "Projeto P (na Lixeira)");
+        for error in [
+            get_project(&store, &uid, today).unwrap_err().to_string(),
+            delete_project(&mut store, &uid).unwrap_err().to_string(),
+            save_project(&mut store, &json!({"uid": uid, "version": version, "name": "Volta"}))
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert_eq!(error, PROJECT_TRASHED);
+        }
+
+        // Another passage (a later stay) is not undone.
+        let error = restore_project(&mut store, &uid, "0123456789abcdef0123456789abcdef")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, PROJECT_LATER_STAY);
+        assert!(list_projects(&store, today).unwrap()["projects"].as_array().unwrap().is_empty());
+
+        let back = restore_project(&mut store, &uid, &passage).unwrap();
+        assert_eq!(back["restored"], true);
+        let listed = list_projects(&store, today).unwrap();
+        assert_eq!(listed["projects"][0]["uid"], uid.as_str());
+        assert_eq!(get_task(&store, task).unwrap()["project_name"], "Projeto P");
+        assert_eq!(
+            restore_project(&mut store, &uid, &passage).unwrap_err().to_string(),
+            PROJECT_NOT_IN_TRASH
+        );
+        assert_eq!(
+            restore_project(&mut store, ghost(), &passage).unwrap_err().to_string(),
+            PROJECT_GONE
+        );
+    }
+
     #[test]
     fn a_project_is_created_changed_listed_and_deleted_on_the_phone() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6044,13 +6112,13 @@ mod tests {
         assert!(list_projects(&store, today).unwrap()["projects"].as_array().unwrap().is_empty());
         assert_eq!(store.list_tasks().unwrap().len(), 6, "the triage task of the document too");
         assert_eq!(store.list_tasks().unwrap().iter().filter(|t| t.project_uid == uid).count(), 4);
-        assert_eq!(get_project(&store, &uid, today).unwrap_err().to_string(), PROJECT_GONE);
-        assert_eq!(delete_project(&mut store, &uid).unwrap_err().to_string(), PROJECT_GONE);
+        assert_eq!(get_project(&store, &uid, today).unwrap_err().to_string(), PROJECT_TRASHED);
+        assert_eq!(delete_project(&mut store, &uid).unwrap_err().to_string(), PROJECT_TRASHED);
         assert_eq!(
             save_project(&mut store, &json!({"uid": uid, "version": v2, "name": "Volta"}))
                 .unwrap_err()
                 .to_string(),
-            PROJECT_GONE
+            PROJECT_TRASHED
         );
     }
 

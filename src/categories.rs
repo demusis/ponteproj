@@ -346,6 +346,12 @@ impl Store {
         Ok(all)
     }
 
+    /// The categories in the Lixeira (a name typed in the picker is looked
+    /// for among them, F6d).
+    pub fn list_categories_in_trash(&self) -> Result<Vec<Category>> {
+        Ok(Vec::new())
+    }
+
     /// The version a screen hands back as `expected_version`; 0 when new.
     pub fn category_version(&self, uid: &str) -> Result<i64> {
         Ok(self.item_version("category", version_key(uid))?.version)

@@ -3324,6 +3324,24 @@ const FICHA_WIDTH: f32 = 440.0;
 #[cfg(feature = "desktop")]
 const ROW_HEIGHT: f32 = 40.0;
 
+/// The question before "Mover para a Lixeira" an atendimento (F6d).
+#[cfg(feature = "desktop")]
+fn trash_question(reference: &str) -> String {
+    format!(
+        "Apagar de vez o atendimento {}? Ele não vai para a Lixeira e seus anexos também são apagados. As tarefas e o documento ligado permanecem.",
+        if reference.is_empty() { "sem referência" } else { reference }
+    )
+}
+
+/// What is said once the atendimento is in the Lixeira (F6d).
+#[cfg(feature = "desktop")]
+fn trashed_notice(reference: &str) -> String {
+    format!(
+        "Atendimento {} apagado.",
+        if reference.is_empty() { "sem referência" } else { reference }
+    )
+}
+
 #[cfg(feature = "desktop")]
 /// The pill colour of a situation.
 fn status_tone(status: &str) -> Tone {
@@ -8380,5 +8398,24 @@ mod rev5_tests {
         sync(&mut p.a);
         sync(&mut p.b);
         assert_eq!(entries(&p.b), [1]);
+    }
+}
+
+/// F6d (§6.1): "Mover para a Lixeira" in the ficha of an atendimento.
+#[cfg(all(test, feature = "desktop"))]
+mod f6d_tests {
+    use super::*;
+
+    #[test]
+    fn f6d_an_attendance_moves_to_the_lixeira() {
+        assert_eq!(
+            trash_question("ORG-ATD-0001"),
+            "Mover o atendimento ORG-ATD-0001 para a Lixeira? Os anexos vão com ele, e os usos ligados mantêm o vínculo. As tarefas e o documento ligado permanecem."
+        );
+        assert!(trash_question("").starts_with("Mover o atendimento sem referência para a Lixeira?"));
+        assert_eq!(
+            trashed_notice("ORG-ATD-0001"),
+            "Atendimento ORG-ATD-0001 movido para a Lixeira. Para restaurar, use Ajustes ▸ Lixeira."
+        );
     }
 }

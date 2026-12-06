@@ -41,6 +41,9 @@ pub fn project_chip(ui: &mut egui::Ui, project: &Project) -> egui::Response {
     })
 }
 
+/// The chip of a task whose project is in the Lixeira (F6d).
+pub fn trashed_project_chip(_ui: &mut egui::Ui) {}
+
 /// The projects the picker of the task form offers: the ones that are not
 /// archived, plus the one the task is in now even when it is archived.
 pub fn picker_projects<'a>(all: &'a [Project], current_uid: &str) -> Vec<&'a Project> {
@@ -66,6 +69,7 @@ pub fn project_picker(
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     current: &mut String,
     all: &[Project],
+    _in_trash: &std::collections::BTreeSet<String>,
 ) -> bool {
     let offered = picker_projects(all, current);
     let selected = all
@@ -269,10 +273,34 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            assert!(!project_picker(ui, "p", &mut current, &all));
+            assert!(!project_picker(ui, "p", &mut current, &all, &Default::default()));
             assert!(!project_filter_button(ui, "f", &mut filter, &all));
             project_chip(ui, &all[0]);
         });
         output.textures_delta.clear();
+    }
+
+    /// F6d (§6.1): a task whose project is in the Lixeira keeps it, and the
+    /// form and the row say so instead of "Sem projeto".
+    #[test]
+    fn f6d_a_project_in_the_lixeira_is_named_so() {
+        let all = vec![project("a", "Alfa", ProjectStatus::Ativo)];
+        let in_trash: std::collections::BTreeSet<String> = ["x".to_owned()].into();
+        let mut current = "x".to_owned();
+        let text = crate::widgets::painted(|ui| {
+            assert!(!project_picker(ui, "p", &mut current, &all, &in_trash));
+        });
+        assert!(text.contains("Projeto na Lixeira"), "{text}");
+        assert!(!text.contains("Sem projeto"), "{text}");
+        assert_eq!(current, "x", "the link stays");
+        let mut unknown = "y".to_owned();
+        let text = crate::widgets::painted(|ui| {
+            project_picker(ui, "p", &mut unknown, &all, &in_trash);
+        });
+        assert!(text.contains("Sem projeto"), "{text}");
+        let text = crate::widgets::painted(|ui| {
+            trashed_project_chip(ui);
+        });
+        assert!(text.contains("Projeto na Lixeira"), "{text}");
     }
 }

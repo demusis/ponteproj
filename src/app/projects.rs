@@ -260,6 +260,12 @@ pub(super) enum Asked {
     /// The library changed: the app refreshes the other screens and tells the
     /// person this, when there is a text.
     Changed(Option<String>),
+    /// The project went to the Lixeira: the app tells `text`, with the
+    /// "Desfazer" that restores `target`.
+    Trashed {
+        text: String,
+        target: crate::trash::Target,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1914,6 +1920,10 @@ impl PonteApp {
                     self.message(text);
                 }
             }
+            Some(Asked::Trashed { text, target }) => {
+                self.refresh();
+                self.message_with_action(text, "Desfazer", super::NoticeAction::Restore(target));
+            }
         }
     }
 }
@@ -2496,5 +2506,47 @@ mod tests {
                 .any(|p| p.uid == project.uid),
             "deleted"
         );
+    }
+
+    /// F6d (§6.1): "Mover para a Lixeira" in the panel: the question, the
+    /// button, the notice and the "Desfazer" that brings the project back.
+    #[test]
+    fn f6d_a_project_moves_to_the_lixeira_with_undo() {
+        assert_eq!(
+            delete_sentence("Projeto X", 3),
+            "Mover o projeto “Projeto X” para a Lixeira? As 3 tarefas dele continuam com ele."
+        );
+        assert_eq!(
+            delete_sentence("Projeto X", 1),
+            "Mover o projeto “Projeto X” para a Lixeira? A tarefa dele continua com ele."
+        );
+        assert_eq!(
+            delete_sentence("Projeto X", 0),
+            "Mover o projeto “Projeto X” para a Lixeira? Ele não tem tarefas."
+        );
+        let (_dir, mut store, project) = project_store();
+        let today = chrono::Local::now().date_naive();
+        let mut panel = ProjectsPanel::default();
+        panel.open_project(&project.uid);
+        panel.reload(&store, today);
+        panel.confirm_delete = true;
+        let mut asked = None;
+        let text = crate::widgets::painted(|ui| {
+            panel.delete_confirmation(ui, &mut store, &project, &mut asked);
+        });
+        assert!(text.contains("Mover para a Lixeira
+"), "{text}");
+        assert!(!text.contains("Excluir"), "{text}");
+        panel.delete_now(&mut store, &project, &mut asked);
+        let Some(Asked::Trashed { text, target }) = asked else {
+            panic!("a notice with Desfazer");
+        };
+        assert_eq!(
+            text,
+            "Projeto “Projeto X” movido para a Lixeira. As tarefas continuam com ele; restaure em Ajustes ▸ Lixeira."
+        );
+        assert!(store.list_projects_active().unwrap().is_empty());
+        store.restore_item(target).unwrap();
+        assert_eq!(store.list_projects_active().unwrap()[0].uid, project.uid);
     }
 }

@@ -5247,4 +5247,30 @@ mod rev5_tests {
         assert!(panel.res_error.is_empty(), "{}", panel.res_error);
         assert!(read(&store).is_none(), "deleted");
     }
+
+    /// F6d (§6.1): a use goes to the Lixeira: the button, the question and
+    /// the notice say so.
+    #[test]
+    fn f6d_a_use_moves_to_the_lixeira() {
+        let (_dir, mut store) = seeded_store();
+        let (mut panel, data) = panel_with_a_saved_use(&mut store);
+        let ed = panel.use_editor.clone().unwrap();
+        let mut action = None;
+        let text = crate::widgets::painted(|ui| panel.use_footer(ui, &ed, false, &mut action));
+        assert!(text.contains("Mover para a Lixeira…"), "{text}");
+        assert!(!text.contains("Apagar de vez"), "{text}");
+        panel.confirm_delete_use = true;
+        let text = crate::widgets::painted(|ui| panel.use_footer(ui, &ed, false, &mut action));
+        assert!(
+            text.contains("Mover este uso para a Lixeira? O horário fica livre para outras reservas."),
+            "{text}"
+        );
+        assert!(text.contains("Mover para a Lixeira
+"), "{text}");
+        panel.run_use_action(&mut store, &data, ed, UseAction::Delete);
+        assert_eq!(
+            panel.message,
+            "Uso movido para a Lixeira. Para restaurar, use Ajustes ▸ Lixeira."
+        );
+    }
 }
