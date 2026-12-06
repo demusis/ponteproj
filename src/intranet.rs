@@ -23491,6 +23491,17 @@ mod resources_sync_tests {
             host.resource_use_version(&first).unwrap()
         );
         client.delete_resource_use(&first, None).unwrap();
+        // "Excluir" moves it to the Lixeira (F6c): a change of level 3, which
+        // waits here until a Sync of this session shows the main computer's
+        // level (RF2), and then goes.
+        assert_eq!(client.list_offline_outbox().unwrap().len(), 1);
+        client.sync_from_host(false).unwrap();
+        assert!(client.list_offline_outbox().unwrap().is_empty());
+        assert!(
+            crate::trash::trashed_uids(&host.conn, crate::trash::Kind::ResourceUse)
+                .unwrap()
+                .contains(&first)
+        );
         assert!(host.list_resource_uses().unwrap().is_empty());
         server.stop();
     }
