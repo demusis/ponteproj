@@ -330,10 +330,17 @@ pub fn purged_sentence(kind: Kind, name: &str, unlinked: Option<Unlinked>) -> St
             };
             format!("Categoria “{name}” apagada de vez. Ela saiu de {users}.")
         }
-        Kind::Saiop => match crate::saiop::unlinked_sentence(u.uses) {
-            lost if lost.is_empty() => format!("Atendimento {name} apagado de vez."),
-            lost => format!("Atendimento {name} apagado de vez. {lost}."),
-        },
+        Kind::Saiop => {
+            // "Atendimento sem referência" already says what it is.
+            let named = match name {
+                NO_REFERENCE => name.to_owned(),
+                reference => format!("Atendimento {reference}"),
+            };
+            match crate::saiop::unlinked_sentence(u.uses) {
+                lost if lost.is_empty() => format!("{named} apagado de vez."),
+                lost => format!("{named} apagado de vez. {lost}."),
+            }
+        }
         Kind::ResourceUse => "Uso apagado de vez.".to_owned(),
         _ => "1 item apagado de vez.".to_owned(),
     }

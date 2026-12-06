@@ -230,6 +230,7 @@ internal object Controller {
 
     /** Every category of the library; chips and pickers read it (archived ones included). */
     var categories by mutableStateOf<List<Category>>(emptyList())
+        private set
 
     /** The names of the categories in the Lixeira (the picker offers no "Criar" with one). */
     var categoriesInTrash by mutableStateOf<List<String>>(emptyList())
