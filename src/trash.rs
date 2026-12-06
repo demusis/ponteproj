@@ -1386,6 +1386,24 @@ impl Store {
                 _ => self.delete_category_as_before(uid, expected_version),
             };
         }
+        // Already in the Lixeira, moved from another version than the one
+        // this deletion saw: a card (RF10, step 3), never an alias.
+        let from: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT from_version FROM trash WHERE kind=?1 AND item_id=?2",
+                params![kind.key(), id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let (Some(from), Some(expected)) = (from, expected_version) {
+            ensure!(
+                from == Some(expected),
+                "{}: este item foi movido para a Lixeira em outro lugar a partir de outra versão (#{}) que a vista por esta exclusão (#{expected}). Nada foi alterado; confira o item na Lixeira.",
+                crate::intranet::EDIT_CONFLICT,
+                from.unwrap_or_default()
+            );
+        }
         let change = crate::intranet::replayed_change_uid()
             .unwrap_or_else(|| format!("{}:{uid}", kind.key()));
         let passage = converted_passage(&change);

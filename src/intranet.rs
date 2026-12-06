@@ -1291,14 +1291,16 @@ pub(crate) fn replaying_change<T>(
     leaves: Option<i64>,
     replay: impl FnOnce() -> T,
 ) -> T {
-    struct Clear;
-    impl Drop for Clear {
+    // The change of outside (a replay inside another) comes back on leaving.
+    struct Restore(Option<String>);
+    impl Drop for Restore {
         fn drop(&mut self) {
-            REPLAY_UID.with(|cell| cell.borrow_mut().take());
+            let outer = self.0.take();
+            REPLAY_UID.with(|cell| *cell.borrow_mut() = outer);
         }
     }
-    let _clear = Clear;
-    REPLAY_UID.with(|cell| *cell.borrow_mut() = (!uid.is_empty()).then(|| uid.to_owned()));
+    let _restore =
+        Restore(REPLAY_UID.with(|cell| cell.replace((!uid.is_empty()).then(|| uid.to_owned()))));
     replaying_to(mutation, leaves, replay)
 }
 

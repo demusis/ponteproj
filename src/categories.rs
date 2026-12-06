@@ -29,7 +29,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Longest name, in characters.
 pub const MAX_NAME: usize = 40;
@@ -286,15 +286,32 @@ where
 /// The rules between categories: at most [`MAX_CATEGORIES`], and no two with
 /// the same name ignoring case and accents.
 /// `enforce_max` is off when replaying changes made elsewhere.
-pub(crate) fn check_unique(all: &[Category], category: &Category, enforce_max: bool) -> Result<()> {
+/// The ones in the Lixeira (`trashed`) still count, and the refusal says so
+/// (F6b).
+pub(crate) fn check_unique(
+    all: &[Category],
+    trashed: &BTreeSet<String>,
+    category: &Category,
+    enforce_max: bool,
+) -> Result<()> {
     let key = category.name_key();
-    if all
+    let same: Vec<&Category> = all
         .iter()
-        .any(|c| c.uid != category.uid && c.name_key() == key)
-    {
+        .filter(|c| c.uid != category.uid && c.name_key() == key)
+        .collect();
+    if same.iter().any(|c| !trashed.contains(&c.uid)) {
         bail!("Já existe uma categoria com este nome.");
     }
+    if !same.is_empty() {
+        bail!(
+            "Há uma categoria com este nome na Lixeira. Restaure-a ou apague-a de vez na Lixeira."
+        );
+    }
     if enforce_max && !all.iter().any(|c| c.uid == category.uid) && all.len() >= MAX_CATEGORIES {
+        let in_trash = all.iter().filter(|c| trashed.contains(&c.uid)).count();
+        if in_trash > 0 {
+            bail!("Já existem {MAX_CATEGORIES} categorias, o máximo permitido ({in_trash} delas na Lixeira). Apague alguma de vez antes de criar outra.");
+        }
         bail!("Já existem {MAX_CATEGORIES} categorias, o máximo permitido. Apague alguma antes de criar outra.");
     }
     Ok(())
@@ -557,7 +574,12 @@ impl Store {
             self.ensure_host_stores_categories(&cfg)?;
             // The rules are checked here first, so a refusal is told now and
             // not found in the queue of changes later.
-            check_unique(&read_all(&self.conn)?, &category, enforce_max)?;
+            check_unique(
+                &read_all(&self.conn)?,
+                &crate::trash::trashed_uids(&self.conn, crate::trash::Kind::Category)?,
+                &category,
+                enforce_max,
+            )?;
             self.remote_mutate(
                 &cfg,
                 IntranetMutation::SaveCategory {
@@ -572,7 +594,8 @@ impl Store {
         let tx = crate::storage::write_tx(&self.conn)?;
         in_trash(&tx)?;
         let all = read_all(&tx)?;
-        check_unique(&all, &category, enforce_max)?;
+        let trashed = crate::trash::trashed_uids(&tx, crate::trash::Kind::Category)?;
+        check_unique(&all, &trashed, &category, enforce_max)?;
         let previous = all.iter().find(|c| c.uid == category.uid);
         let mut stored = category.clone();
         stored.updated_at = timestamp.clone();
@@ -667,6 +690,11 @@ impl Store {
         uid: &str,
         expected_version: Option<i64>,
     ) -> Result<()> {
+        // No row of it can be in the Lixeira here: a copy of format 8 is
+        // never written while one is (`pack_8` refuses, §6.3).
+        debug_assert!(
+            !crate::trash::trashed_uids(&self.conn, crate::trash::Kind::Category)?.contains(uid)
+        );
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let category = read_all(&tx)?

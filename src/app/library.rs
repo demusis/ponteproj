@@ -486,7 +486,7 @@ impl PonteApp {
             counts.overdue,
             counts.completed,
         );
-        let all_categories = self.store.list_categories().unwrap_or_default();
+        let all_categories = self.store.list_categories_active().unwrap_or_default();
 
         let filters_active = self.doc_task_filter != DocTaskFilter::All
             || self.doc_priority_filter != DocPriorityFilter::All

@@ -3299,8 +3299,8 @@ impl TaskPanel {
             }
         }
         let actor = store.active_actor();
-        let categories = store.list_categories().unwrap_or_default();
-        let projects = store.list_projects().unwrap_or_default();
+        let categories = store.list_categories_active().unwrap_or_default();
+        let projects = store.list_projects_active().unwrap_or_default();
         let data = std::mem::take(&mut self.data);
         let tasks = &data.tasks;
         let assignees = crate::task_filters::assignee_names(tasks, true);
@@ -3883,8 +3883,8 @@ impl TaskPanel {
             self.prefs_seen = self.prefs_now();
             return;
         };
-        let categories = store.list_categories().unwrap_or_default();
-        let projects = store.list_projects().unwrap_or_default();
+        let categories = store.list_categories_active().unwrap_or_default();
+        let projects = store.list_projects_active().unwrap_or_default();
         let category_uids: Vec<&str> = categories.iter().map(|c| c.uid.as_str()).collect();
         let project_uids: Vec<&str> = projects.iter().map(|p| p.uid.as_str()).collect();
         let names = crate::task_filters::assignee_names(&self.data.tasks, false);
@@ -4241,8 +4241,8 @@ impl TaskPanel {
             }
         }
         let current_actor = store.active_actor();
-        let categories = store.list_categories().unwrap_or_default();
-        let projects = store.list_projects().unwrap_or_default();
+        let categories = store.list_categories_active().unwrap_or_default();
+        let projects = store.list_projects_active().unwrap_or_default();
         let mut category_error: Option<String> = None;
         let mut manage_categories = false;
         let deps = crate::tasks::Dependencies::new(tasks);
@@ -6149,7 +6149,7 @@ impl TaskPanel {
                         }
                         if kind == AskKind::AddCategory {
                             self.batch_category = store
-                                .list_categories()
+                                .list_categories_active()
                                 .unwrap_or_default()
                                 .first()
                                 .map(|c| c.uid.clone())
@@ -6177,7 +6177,7 @@ impl TaskPanel {
             }
             "projeto" | "projeto-filtro" | "efeito-mudanca" => {
                 let project = store
-                    .list_projects()
+                    .list_projects_active()
                     .unwrap_or_default()
                     .into_iter()
                     .find(|p| p.status == crate::projects::ProjectStatus::Ativo);

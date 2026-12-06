@@ -277,7 +277,7 @@ impl ContextPanel {
                 self.drafts.insert(id, (value.clone(), value));
             }
         }
-        let all_categories = store.list_categories().unwrap_or_default();
+        let all_categories = store.list_categories_active().unwrap_or_default();
         let force_open = self.reveal == Some(id);
         if force_open {
             self.reveal = None;

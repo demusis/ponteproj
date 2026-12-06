@@ -128,7 +128,7 @@ impl TodayData {
             data.at_risk =
                 crate::risk::deliveries_at_risk_with(&data.planning_tasks, date, &data.projections);
         }
-        data.categories = store.list_categories().unwrap_or_default();
+        data.categories = store.list_categories_active().unwrap_or_default();
         data.by_day = items_by_day(&data.dated_tasks, &data.dated_attendances, today);
         // Resources: the lists are memoized by the library, read once here.
         match (store.list_resources(), store.list_resource_uses()) {

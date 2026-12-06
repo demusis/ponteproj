@@ -547,7 +547,7 @@ impl CategoryManager {
         self.open = None;
         if view == "apagar" {
             let first = store
-                .list_categories()
+                .list_categories_active()
                 .ok()
                 .and_then(|all| all.into_iter().next());
             self.open = first.map(|c| (c.uid, RowMode::Delete));
@@ -577,7 +577,7 @@ pub fn delete_sentence(name: &str, tasks: usize, documents: usize) -> String {
 impl CategoryManager {
     pub fn ui(&mut self, ui: &mut egui::Ui, store: &mut Store) -> ManagerOutput {
         let mut out = ManagerOutput::default();
-        let all = match store.list_categories() {
+        let all = match store.list_categories_active() {
             Ok(all) => all,
             Err(e) => {
                 out.notice = Some((format!("Não foi possível ler as categorias: {e}"), true));

@@ -44,7 +44,7 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Longest name, in characters.
 pub const MAX_NAME: usize = 120;
@@ -556,16 +556,30 @@ fn read_all(conn: &Connection) -> Result<Vec<Project>> {
 
 /// The rules between projects: at most [`MAX_PROJECTS`], and no two with the
 /// same name ignoring case and accents. `enforce_max` is off when replaying
-/// changes made elsewhere.
-pub(crate) fn check_unique(all: &[Project], project: &Project, enforce_max: bool) -> Result<()> {
+/// changes made elsewhere. The ones in the Lixeira (`trashed`) still count,
+/// and the refusal says so (F6b).
+pub(crate) fn check_unique(
+    all: &[Project],
+    trashed: &BTreeSet<String>,
+    project: &Project,
+    enforce_max: bool,
+) -> Result<()> {
     let key = project.name_key();
-    if all
+    let same: Vec<&Project> = all
         .iter()
-        .any(|p| p.uid != project.uid && p.name_key() == key)
-    {
+        .filter(|p| p.uid != project.uid && p.name_key() == key)
+        .collect();
+    if same.iter().any(|p| !trashed.contains(&p.uid)) {
         bail!("Já existe um projeto com este nome.");
     }
+    if !same.is_empty() {
+        bail!("Há um projeto com este nome na Lixeira. Restaure-o ou apague-o de vez na Lixeira.");
+    }
     if enforce_max && !all.iter().any(|p| p.uid == project.uid) && all.len() >= MAX_PROJECTS {
+        let in_trash = all.iter().filter(|p| trashed.contains(&p.uid)).count();
+        if in_trash > 0 {
+            bail!("Já existem {MAX_PROJECTS} projetos, o máximo permitido ({in_trash} deles na Lixeira). Apague algum de vez antes de criar outro.");
+        }
         bail!("Já existem {MAX_PROJECTS} projetos, o máximo permitido. Apague algum antes de criar outro.");
     }
     Ok(())
@@ -781,7 +795,12 @@ impl Store {
             self.ensure_host_stores_projects(&cfg)?;
             // The rules are checked here first, so a refusal is told now and
             // not found in the queue of changes later.
-            check_unique(&read_all(&self.conn)?, &project, enforce_max)?;
+            check_unique(
+                &read_all(&self.conn)?,
+                &crate::trash::trashed_uids(&self.conn, crate::trash::Kind::Project)?,
+                &project,
+                enforce_max,
+            )?;
             self.remote_mutate(
                 &cfg,
                 IntranetMutation::SaveProject {
@@ -796,7 +815,8 @@ impl Store {
         let tx = crate::storage::write_tx(&self.conn)?;
         in_trash(&tx)?;
         let all = read_all(&tx)?;
-        check_unique(&all, &project, enforce_max)?;
+        let trashed = crate::trash::trashed_uids(&tx, crate::trash::Kind::Project)?;
+        check_unique(&all, &trashed, &project, enforce_max)?;
         let previous = all.iter().find(|p| p.uid == project.uid);
         if previous.is_none() {
             // A project that was deleted here (its version is kept) is never
@@ -885,6 +905,11 @@ impl Store {
         uid: &str,
         expected_version: Option<i64>,
     ) -> Result<()> {
+        // No row of it can be in the Lixeira here: a copy of format 8 is
+        // never written while one is (`pack_8` refuses, §6.3).
+        debug_assert!(
+            !crate::trash::trashed_uids(&self.conn, crate::trash::Kind::Project)?.contains(uid)
+        );
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let project = read_all(&tx)?

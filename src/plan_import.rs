@@ -228,6 +228,23 @@ fn names_section(message: &str) -> bool {
             .match_indices("categories[")
             .any(|(at, _)| !message[..at].ends_with('.'))
 }
+/// The uids of `kind` in the Lixeira; none in a library read as it is
+/// (a dry run), whose Lixeira does not know them yet.
+fn trashed_in(
+    conn: &rusqlite::Connection,
+    kind: crate::trash::Kind,
+) -> Result<std::collections::BTreeSet<String>> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trash') WHERE name='uid')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !known {
+        return Ok(Default::default());
+    }
+    crate::trash::trashed_uids(conn, kind)
+}
+
 fn invalid(message: String) -> anyhow::Error {
     anyhow!(with_count_note(message))
 }
@@ -1494,6 +1511,8 @@ pub(crate) struct Entry {
     uid: String,
     name: String,
     archived: bool,
+    /// In the Lixeira: never used nor recreated by a plan (F6b).
+    trashed: bool,
 }
 /// Where the receipt of a plan on an existing record finds it.
 #[derive(Debug, PartialEq, Eq)]
@@ -2013,6 +2032,7 @@ impl Store {
             if let Some(kept) = recorded.and_then(|r| r.get(index)) {
                 let here = named(&kept.uid);
                 let state = match here {
+                    Some(e) if e.trashed => ItemState::Trashed,
                     Some(_) => ItemState::Present,
                     None if kept.done || !kept.created || saved_before(&kept.uid)? => {
                         ItemState::Missing
@@ -2034,10 +2054,28 @@ impl Store {
                 continue;
             }
             let key = crate::labels::fold(plan_name);
-            let same: Vec<&Entry> = library
+            let (in_trash, same): (Vec<&Entry>, Vec<&Entry>) = library
                 .iter()
                 .filter(|e| crate::labels::fold(&e.name) == key)
-                .collect();
+                .partition(|e| e.trashed);
+            if let ([], Some(gone)) = (same.as_slice(), in_trash.first()) {
+                if strict {
+                    return Err(invalid(format!(
+                        "{path}: {noun} com o nome \"{}\" está na Lixeira; o plano não usa um item da Lixeira nem cria outro com o mesmo nome. Restaure o item em Ajustes ▸ Lixeira ou dê outro nome no plano. Nada foi gravado.",
+                        gone.name
+                    )));
+                }
+                out.push(EntryState {
+                    uid: Some(gone.uid.clone()),
+                    archived: gone.archived,
+                    unconfirmed: false,
+                    plan_name: plan_name.clone(),
+                    name: Some(gone.name.clone()),
+                    created: false,
+                    state: ItemState::Trashed,
+                });
+                continue;
+            }
             let active: Vec<&Entry> = same.iter().copied().filter(|e| !e.archived).collect();
             let found = match (active.as_slice(), same.first()) {
                 ([one], _) => Some(*one),
@@ -2103,21 +2141,25 @@ impl Store {
     }
 
     pub(crate) fn library_projects(&self) -> Result<Vec<Entry>> {
+        let trashed = trashed_in(&self.conn, crate::trash::Kind::Project)?;
         Ok(self
             .list_projects()?
             .into_iter()
             .map(|p| Entry {
                 archived: p.status == crate::projects::ProjectStatus::Arquivado,
+                trashed: trashed.contains(&p.uid),
                 uid: p.uid,
                 name: p.name,
             })
             .collect())
     }
     pub(crate) fn library_categories(&self) -> Result<Vec<Entry>> {
+        let trashed = trashed_in(&self.conn, crate::trash::Kind::Category)?;
         Ok(self
             .list_categories()?
             .into_iter()
             .map(|c| Entry {
+                trashed: trashed.contains(&c.uid),
                 uid: c.uid,
                 name: c.name,
                 archived: c.archived,
@@ -2153,7 +2195,12 @@ impl Store {
             let name = own.name.as_deref().unwrap_or(&own.plan_name);
             let o = if what == "projeto" { "o" } else { "a" };
             match own.state {
-                ItemState::Missing | ItemState::Trashed => {
+                ItemState::Trashed => {
+                    return Err(invalid(format!(
+                        "{field}: {o} {what} \"{name}\" deste plano está na Lixeira; restaure-{o} em Ajustes ▸ Lixeira e repita o comando. Nada foi gravado."
+                    )))
+                }
+                ItemState::Missing => {
                     return Err(invalid(format!(
                         "{field}: {o} {what} \"{}\" deste plano não existe mais neste acervo (foi apagad{o} depois da execução anterior) e não é criad{o} de novo. Nada foi gravado. Crie o que falta à mão, ou use um request_id novo para um plano novo.",
                         own.plan_name.trim()
@@ -2170,14 +2217,27 @@ impl Store {
             }
         }
         let uid = wanted.to_lowercase();
+        let o = if what == "projeto" { "o" } else { "a" };
+        let in_trash = |e: &Entry| {
+            invalid(format!(
+                "{field}: {o} {what} \"{}\" está na Lixeira; restaure-{o} em Ajustes ▸ Lixeira ou escolha outr{o}. Nada foi gravado.",
+                e.name
+            ))
+        };
         if let Some(found) = entries.iter().find(|e| e.uid == uid) {
+            if found.trashed {
+                return Err(in_trash(found));
+            }
             return Ok(found.uid.clone());
         }
         let key = crate::labels::fold(wanted);
-        let same: Vec<&Entry> = entries
+        let (gone, same): (Vec<&Entry>, Vec<&Entry>) = entries
             .iter()
             .filter(|e| crate::labels::fold(&e.name) == key)
-            .collect();
+            .partition(|e| e.trashed);
+        if let ([], Some(gone)) = (same.as_slice(), gone.first()) {
+            return Err(in_trash(gone));
+        }
         let active: Vec<&Entry> = same.iter().copied().filter(|e| !e.archived).collect();
         match active.len() {
             1 => Ok(active[0].uid.clone()),
@@ -3060,6 +3120,10 @@ impl Store {
                             .and_then(|()| {
                                 crate::projects::check_unique(
                                     &self.list_projects()?,
+                                    &crate::trash::trashed_uids(
+                                        &self.conn,
+                                        crate::trash::Kind::Project,
+                                    )?,
                                     &project.normalized(),
                                     true,
                                 )
@@ -3095,6 +3159,10 @@ impl Store {
                             .and_then(|()| {
                                 crate::categories::check_unique(
                                     &self.list_categories()?,
+                                    &crate::trash::trashed_uids(
+                                        &self.conn,
+                                        crate::trash::Kind::Category,
+                                    )?,
                                     &category.normalized(),
                                     true,
                                 )
@@ -5589,6 +5657,7 @@ mod tests {
             uid: uid.into(),
             name: name.into(),
             archived: false,
+            trashed: false,
         };
         let entries = [
             entry(&"a".repeat(32), "Dupla"),

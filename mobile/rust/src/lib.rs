@@ -1256,9 +1256,10 @@ fn category_json(c: &ponteproj::categories::Category) -> Value {
     json!({"uid": c.uid, "name": c.name, "color": c.color, "archived": c.archived})
 }
 
-/// Every category, archived ones too (an item may still carry one).
+/// Every category, archived ones too (an item may still carry one); not the
+/// ones in the Lixeira (F6b).
 fn list_categories(store: &Store) -> Result<Value> {
-    let list = store.list_categories()?.iter().map(category_json).collect::<Vec<_>>();
+    let list = store.list_categories_active()?.iter().map(category_json).collect::<Vec<_>>();
     Ok(json!({ "categories": list }))
 }
 

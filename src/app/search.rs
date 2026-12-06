@@ -598,7 +598,7 @@ impl GlobalSearch {
         }
         let needle = fold(&text);
         let mut results = Results {
-            categories: store.list_categories().unwrap_or_default(),
+            categories: store.list_categories_active().unwrap_or_default(),
             ..Results::default()
         };
         let mut errors = Vec::new();
@@ -654,7 +654,7 @@ impl GlobalSearch {
             }
             Err(error) => errors.push(error.to_string()),
         }
-        match store.list_projects() {
+        match store.list_projects_active() {
             Ok(list) => {
                 results.projects = Group::limited(matching_projects(list, &needle));
             }
