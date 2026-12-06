@@ -96,6 +96,17 @@ internal object PhoneWords {
             """\((.*)\), e não foi possível guardá-la à parte \(.*\)\. Falta espaço no disco"""
     )
 
+    /** The core's question of joining the folder, with the part about the work waiting here ([kept]; null: none). */
+    private fun joinQuestion(kept: String?) = Regex(
+        """\[confirmar-substituicao\] (A cópia da pasta mudou desde a pergunta \(.+?\)\. Confirme de novo para continuar\. )?""" +
+            """Este computador ainda não sincronizou com esta pasta e tem (.+?) no acervo\. .*?pelo da pasta \(Pasta “[^”]*”, (.+?)\); """ +
+            """o que só existe aqui deixa de aparecer""" + (if (kept == null) """\.""" else """, exceto [^.]*?""" + Regex.escape(kept)) + """.*""",
+        any
+    )
+
+    private fun joinAnswer(work: String) = "$1Este aparelho ainda não sincronizou com este arquivo e tem $2 no acervo. " +
+        "Ao entrar, o acervo daqui passa a ser o do arquivo ($3). $work Antes, uma cópia do acervo daqui é guardada neste aparelho."
+
     /**
      * Messages of the core (sharedfolder.rs, intranet.rs, mobile/rust/src/lib.rs), most specific
      * first. Each one is matched whole, so nothing else is touched.
@@ -154,16 +165,19 @@ internal object PhoneWords {
             "O Drive ainda não entregou a versão mais recente do arquivo de sincronização. " +
             "Espere o Drive terminar de sincronizar e tente de novo.",
         // src/intranet.rs:2396
-        // E1: asked on the screen ("Entrar na pasta"); what changed since the last question, if anything, goes first.
-        Regex(
-            """\[confirmar-substituicao\] (A cópia da pasta mudou desde a pergunta \(.+?\)\. Confirme de novo para continuar\. )?""" +
-                """Este computador ainda não sincronizou com esta pasta e tem (.+?) no acervo\. .*?pelo da pasta \(Pasta “[^”]*”, (.+?)\);.*""",
-            any
-        ) to "$1Este aparelho ainda não sincronizou com este arquivo e tem $2 no acervo. " +
-            "Ao entrar, o acervo daqui passa a ser o do arquivo ($3). " +
-            "Os registros, tarefas e fotos criados aqui que esperam envio entram nele; o que não puder entrar fica anotado no fim da sincronização. " +
-            "Antes, uma cópia do acervo daqui é guardada neste aparelho.",
+        // E1: asked on the screen ("Entrar na pasta"); what changed since the last question, if anything, goes first,
+        // then what of the work waiting here goes in: now, once a computer updates the file, or nothing of it.
+        joinQuestion("que ficam guardados aqui") to joinAnswer(
+            "Os registros, tarefas e fotos criados aqui que esperam envio ficam guardados neste aparelho e entram no arquivo " +
+                "quando um computador o atualizar; o que não puder entrar fica anotado no fim da sincronização."
+        ),
+        joinQuestion("que entram na pasta") to joinAnswer(
+            "Os registros, tarefas e fotos criados aqui que esperam envio entram nele; o que não puder entrar fica anotado no fim da sincronização."
+        ),
+        joinQuestion(null) to joinAnswer("O que foi feito aqui e espera envio não entra nele; fica anotado no fim da sincronização."),
         Regex("""A cópia da pasta mudou desde a pergunta""") to "O arquivo mudou desde a pergunta",
+        // Any other question of the kind: never its mark.
+        Regex("""\[confirmar-substituicao\] ?""") to "",
         // src/intranet.rs:2271
         Regex("""A pasta compartilhada não está ativa neste computador\.""") to
             "A sincronização não está ativa neste aparelho. Em Ajustes, toque em Trocar arquivo e escolha-o de novo.",

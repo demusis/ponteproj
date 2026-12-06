@@ -1222,7 +1222,7 @@ internal object Controller {
      * asked for by hand (opening the app, after a change): its excuses stay in the status
      * line and are not said at the bottom.
      */
-    fun requestSync(note: Pair<Long, String>?, auto: Boolean = false, then: (() -> Unit)? = null) {
+    fun requestSync(note: Pair<Long, String>?, auto: Boolean = false, then: (() -> Unit)? = null, join: String = "") {
         try {
             if (SyncRunner.running.get()) {
                 mobileOnce = false
@@ -1246,7 +1246,7 @@ internal object Controller {
             }
             withPassphrase(auto, { pass ->
                 try {
-                    if (SyncRunner.startSync(app, uri, pass, note)) {
+                    if (SyncRunner.startSync(app, uri, pass, note, join)) {
                         idleTask = then
                     } else {
                         note?.let { saveNoteOnly(it) }
@@ -3234,11 +3234,14 @@ internal object Controller {
         requestSync(null)
     }
 
-    /** "Entrar e substituir": the next sync sends the token of the question; the core checks the copy is the same. */
+    /**
+     * "Entrar e substituir": the sync started here, and only it, sends the token of the question; the core checks
+     * the copy is the same. A sync that does not reach the core (the Drive file unread) leaves the question to be
+     * asked again.
+     */
     fun confirmJoin(request: JoinRequest) {
         dialog = null
-        SyncRunner.folder.joinToken = request.token
-        requestSync(null)
+        requestSync(null, join = request.token)
     }
 
     /** "Continuar sem ela": the pending copy that needs it is set aside by the next sync, unread. */

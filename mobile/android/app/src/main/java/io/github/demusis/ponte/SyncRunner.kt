@@ -362,10 +362,11 @@ internal object SyncRunner {
 
     // ------------------------------------------------------------ sync
 
-    fun startSync(ctx: Context, uri: Uri, pass: String, note: Pair<Long, String>?): Boolean {
+    /** [join]: the token of the "sim" the person gave to the question of joining the folder, for this sync only. */
+    fun startSync(ctx: Context, uri: Uri, pass: String, note: Pair<Long, String>?, join: String = ""): Boolean {
         val app = ctx.applicationContext
         setStatus("Sincronizando…", false)
-        return submit { runSync(app, uri, pass, note) }
+        return submit { runSync(app, uri, pass, note, join) }
     }
 
     /** Streams the Drive file into [to] (when given) while hashing it; the limit is enforced as it reads. */
@@ -382,7 +383,7 @@ internal object SyncRunner {
         }
     }
 
-    private fun runSync(ctx: Context, uri: Uri, pass: String, note: Pair<Long, String>?) {
+    private fun runSync(ctx: Context, uri: Uri, pass: String, note: Pair<Long, String>?, join: String) {
         // Private working copy of the Drive file (already encrypted with the passphrase):
         // never in the cache folder, never in backups, removed on every path.
         val dir = ctx.noBackupFilesDir
@@ -408,7 +409,7 @@ internal object SyncRunner {
             // b. let the core merge; it may rewrite the working file (atomically)
             val r = try {
                 check(core.sync(work.absolutePath, pendings.joinToString("\n") { it.absolutePath }, pass,
-                    folder.previousFor(pass), folder.typedPrevious, folder.takeWithoutPrevious(), folder.takeJoinToken()))
+                    folder.previousFor(pass), folder.typedPrevious, folder.takeWithoutPrevious(), join))
             } catch (e: CoreException) {
                 FolderPassword.request(e.code, e.pointsTo, e.newPassword, e.message ?: "")?.let { folder.pickRequest = it }
                 FolderJoin.request(e.code, e.token, e.message ?: "")?.let { folder.joinAsked = it }

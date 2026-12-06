@@ -88,15 +88,12 @@ internal class FolderPasswordState {
     @Volatile var pickRequest: PickRequest? = null
     @Volatile var previousAsked: PreviousRequest? = null
     @Volatile var joinAsked: JoinRequest? = null
-    /** The "sim" to [joinAsked]: the token, sent once by the next sync. */
-    @Volatile var joinToken = ""
 
     /** "Esquecer a senha", "Recomeçar": nothing of the passwords stays. */
     fun forget() {
         lastSynced = ""
         typedPrevious = ""
         withoutPrevious = false
-        joinToken = ""
         syncStarted()
     }
 
@@ -115,13 +112,6 @@ internal class FolderPasswordState {
     fun takeWithoutPrevious(): Boolean {
         val taken = withoutPrevious
         withoutPrevious = false
-        return taken
-    }
-
-    /** The token of the "sim", taken by the sync that sends it (a sync that fails does not answer again). */
-    fun takeJoinToken(): String {
-        val taken = joinToken
-        joinToken = ""
         return taken
     }
 

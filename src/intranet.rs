@@ -141,6 +141,12 @@ pub struct IntranetConfig {
     /// first. Cleared when a copy of the main computer is applied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub join_replaces_items: bool,
+    /// The changes (by `uid`) of the queue of this library from before it
+    /// joined the folder that wait for the folder's file to rise (E1): a
+    /// file this build no longer writes takes nothing in; once at its
+    /// destination, they go in as a joining queue's do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined_queue: Vec<String>,
 }
 
 impl std::fmt::Debug for IntranetConfig {
@@ -233,6 +239,7 @@ impl Default for IntranetConfig {
             folder_identity: String::new(),
             synced_level: 0,
             join_replaces_items: false,
+            joined_queue: Vec::new(),
         }
     }
 }
@@ -5387,22 +5394,17 @@ impl Store {
         // contacts none): its token names no copy, and the "sim" takes the
         // main computer's library as it is then (E1, §7.3: the binding is
         // the folder's, and the team's when its history broke).
-        if let Some(items) = &joining_with_items {
-            let unknown = ReplaceToken::Team {
-                generation: String::new(),
-                epoch: String::new(),
-                revision: 0,
-            };
-            crate::replace::confirm(accept_host_history.map(|_| &unknown), &unknown, || {
+        // Its "sim" only lets the main computer be read: a second question,
+        // bound to the library read, says what comes in.
+        if let (Some(items), None) = (&joining_with_items, accept_host_history) {
+            crate::replace::confirm(None, &crate::replace::first_entry(), || {
                 format!(
-                "Este computador ainda não sincronizou com este computador principal e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo do computador principal; o que só existe aqui deixa de aparecer. Nada foi enviado nem substituído. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
-                self.replacement_backup_dir()
-                    .map(|dir| format!(" em {}", dir.display()))
-                    .unwrap_or_default()
+                "Este computador ainda não sincronizou com este computador principal e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo do computador principal; o que só existe aqui deixa de aparecer. Nada foi enviado nem substituído. Se você confirmar, o Ponte consulta o computador principal, sem enviar nada, e mostra o que vai entrar, para você confirmar de novo."
             )
             })?;
         }
-        let joining_with_items = joining_with_items.is_some();
+        let join_items = joining_with_items;
+        let joining_with_items = join_items.is_some();
         // A restored or imported library: a pure replacement, even by a main
         // computer of an older schema (which would otherwise let this library
         // keep what that schema cannot hold).
@@ -5971,6 +5973,26 @@ impl Store {
                 Ok(pushed_offline)
             }
             RpcResponse::Snapshot(snapshot) => {
+                // The second question of a first entry, bound to the library
+                // read now: the one adopted below.
+                if let Some(items) = &join_items {
+                    let now = team_token(&snapshot);
+                    let text = || {
+                        format!(
+                        "Este computador ainda não sincronizou com este computador principal e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo do computador principal ({}); o que só existe aqui deixa de aparecer. Nada foi enviado nem substituído. Se você confirmar, uma cópia do acervo daqui é guardada primeiro{}.",
+                        crate::replace::team_shown(&snapshot),
+                        self.replacement_backup_dir()
+                            .map(|dir| format!(" em {}", dir.display()))
+                            .unwrap_or_default()
+                    )
+                    };
+                    match accept_host_history {
+                        Some(given) if *given == crate::replace::first_entry() => {
+                            bail!("{}", crate::replace::ask(&text(), &now))
+                        }
+                        given => crate::replace::confirm(given, &now, text)?,
+                    }
+                }
                 if projects_only && snapshot.revision == cfg.synced_revision {
                     let changed = self.take_projects_from(&snapshot)?;
                     // With the projects taken, this library may now be the
@@ -7491,10 +7513,12 @@ impl Store {
                     && outbox
                         .iter()
                         .any(|e| !matches!(e.mutation, IntranetMutation::SaveSetting { .. }));
-                let kept_queue = if queued {
-                    ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que entram na pasta (as outras alterações que esperam envio ficam em Conflitos de edição)"
-                } else {
-                    ""
+                // A file only read (format 8, a 9 below level 3) takes
+                // them when it rises.
+                let kept_queue = match (queued, frozen) {
+                    (false, _) => "",
+                    (true, false) => ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que entram na pasta (as outras alterações que esperam envio ficam em Conflitos de edição)",
+                    (true, true) => ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que ficam guardados aqui até a pasta ser atualizada por um computador com esta versão do Ponte e então entram nela (as outras alterações que esperam envio ficam em Conflitos de edição)",
                 };
                 crate::replace::confirm(allow_replace, &shown, || {
                     format!(
@@ -7820,6 +7844,7 @@ impl Store {
         // folder in and leaves what it would send queued.
         let read_only = frozen && !first_write && promote.is_none();
         let mut waiting: Vec<(i64, String)> = Vec::new();
+        let mut still_joining: Vec<String> = Vec::new();
         // Recorded only once the exchange succeeds: until then they refer to
         // a copy that may never be written.
         let mut conflicts: Vec<SyncConflict> = Vec::new();
@@ -8533,6 +8558,8 @@ impl Store {
             // What the queue of a library joining created here (E1).
             let mut joined = crate::idmap::IdMap::strict();
             for entry in &outbox {
+                // Of a queue from before the join, still waiting (E1).
+                let joining = joining || cfg.joined_queue.contains(&entry.uid);
                 processed_outbox.push((entry.id, entry.uid.clone()));
                 if gathered.contains(&entry.uid) {
                     ids.learn(&entry.created, None);
@@ -8579,6 +8606,7 @@ impl Store {
                         if *seed && !pure && store.library_setting(key)?.is_none() {
                             if read_only {
                                 waiting.extend(processed_outbox.pop());
+                                still_joining.push(entry.uid.clone());
                                 continue;
                             }
                             store.execute_mutation(&entry.actor, entry.mutation.clone())?;
@@ -8604,7 +8632,16 @@ impl Store {
                         continue;
                     }
                     // E1 (§7.3): what the queue created goes in, with the
-                    // proofs it carries; the rest is a card.
+                    // proofs it carries; the rest is a card. A file only
+                    // read takes it when it rises: it waits.
+                    if read_only
+                        && !pure
+                        && crate::replace::joins(&entry.mutation, !entry.idents.is_empty()).is_ok()
+                    {
+                        waiting.extend(processed_outbox.pop());
+                        still_joining.push(entry.uid.clone());
+                        continue;
+                    }
                     let refused = if pure || read_only {
                         String::new()
                     } else {
@@ -9576,6 +9613,7 @@ impl Store {
         updated.last_sync_at = now_iso();
         updated.folder_lineage = lineage.to_owned();
         updated.folder_identity = sharedfolder::snapshot_identity(&final_snapshot);
+        updated.joined_queue = still_joining;
         if read_only {
             // What this computer matched is the copy it read.
             updated.synced_revision = copies[0].header.revision;
@@ -18461,6 +18499,7 @@ impl IntranetPanel {
                     } else if let Some((text, token)) = crate::replace::question(&error) {
                         self.replace_confirmation = Some(text);
                         self.replace_token = Some(token);
+                        self.replace_bad_copy = false;
                         self.status_summary =
                             "Pasta compartilhada • aguardando sua confirmação (ver Ajustes ▸ Equipe e sincronização)"
                                 .into();
@@ -18558,6 +18597,7 @@ impl IntranetPanel {
                         .to_owned()
                 }));
                 self.replace_token = token;
+                self.replace_bad_copy = false;
                 self.status_summary = format!(
                     "Computador principal ({}) • aguardando sua confirmação (ver Ajustes ▸ Equipe e sincronização)",
                     cfg.host_url

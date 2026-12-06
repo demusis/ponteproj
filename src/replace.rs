@@ -86,6 +86,11 @@ pub(crate) fn confirm(
 ) -> Result<()> {
     match given {
         Some(given) if given == now => Ok(()),
+        // A token of another kind (a folder's, for a main computer) is no
+        // answer to this copy: only the question.
+        Some(given) if std::mem::discriminant(given) != std::mem::discriminant(now) => {
+            bail!("{}", ask(&text(), now))
+        }
         Some(given) => bail!(
             "{}",
             ask(&format!("{} {}", changed(given, now), text()), now)
@@ -157,6 +162,27 @@ pub(crate) fn folder_token(copy: &crate::sharedfolder::Copy) -> ReplaceToken {
     }
 }
 
+/// The token of the first question of a library entering a team with work
+/// of its own: asked before the main computer is contacted, it names no copy;
+/// its "sim" only lets the main computer be read, for the second question.
+pub(crate) fn first_entry() -> ReplaceToken {
+    ReplaceToken::Team {
+        generation: String::new(),
+        epoch: String::new(),
+        revision: 0,
+    }
+}
+
+/// What will come in, in the second question of a team: "revisão 41, 1.203
+/// documentos".
+pub(crate) fn team_shown(snapshot: &crate::intranet::CabinetSnapshot) -> String {
+    format!(
+        "revisão {}, {}",
+        snapshot.revision,
+        count(snapshot.documents.len(), "documento", "documentos")
+    )
+}
+
 /// What became of one queued change of a library joining a folder (E1).
 pub(crate) type Joined = std::result::Result<
     (
@@ -173,7 +199,10 @@ pub(crate) type Joined = std::result::Result<
 /// what the same queue created (the kinds Q6 takes from an old copy); the
 /// numbers it names are proved by the insert log of this replay
 /// (`IdMap::strict`). Anything else is a card.
-fn joins(mutation: &crate::intranet::IntranetMutation, carried: bool) -> Result<(), String> {
+pub(crate) fn joins(
+    mutation: &crate::intranet::IntranetMutation,
+    carried: bool,
+) -> Result<(), String> {
     use crate::intranet::IntranetMutation as M;
     match mutation {
         M::ImportCapture { capture, .. } | M::ImportBundle { capture, .. }
@@ -237,13 +266,25 @@ impl crate::storage::Store {
             }
             (ready, _) => ready,
         };
-        let mutation = match ready {
+        let mut mutation = match ready {
             Ok(mutation) => mutation,
             Err(reason) => {
                 joined.relearn(&entry.created, &[]);
                 return Ok(Err(reason));
             }
         };
+        // A project or category the same queue made is a card: what it
+        // names goes in without it, in the copy and in its journal.
+        match &mut mutation {
+            crate::intranet::IntranetMutation::SaveTask { task, .. } => {
+                task.project_uid = crate::projects::retain_known(&store.conn, &task.project_uid)?;
+                task.categories = crate::categories::retain_known(&store.conn, &task.categories)?;
+            }
+            crate::intranet::IntranetMutation::SaveWorkContext { value, .. } => {
+                value.categories = crate::categories::retain_known(&store.conn, &value.categories)?;
+            }
+            _ => {}
+        }
         // The rows it inserted are the only proof of what it created: the
         // ones that took the identities it carried, or, carrying none, the
         // insert log.
@@ -301,7 +342,17 @@ pub(crate) fn token_of(error: &str) -> ReplaceToken {
 /// The question a main computer asks now, answered (tests only).
 #[cfg(test)]
 pub(crate) fn asked_team(store: &mut crate::storage::Store) -> ReplaceToken {
-    token_of(&store.sync_from_host(false).unwrap_err().to_string())
+    let asked = token_of(&store.sync_from_host(false).unwrap_err().to_string());
+    if asked != first_entry() {
+        return asked;
+    }
+    // A first entry: the second question, after the main computer is read.
+    token_of(
+        &store
+            .sync_from_host_confirmed(false, Some(&asked))
+            .unwrap_err()
+            .to_string(),
+    )
 }
 
 /// The question of joining the folders of `cfg` now, answered (tests only).

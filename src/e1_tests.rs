@@ -411,7 +411,10 @@ fn e1_team_first_entry_in_two_steps() {
         .unwrap_err()
         .to_string();
     let (_, asked) = crate::replace::question(&error).expect("a pergunta");
-    assert!(matches!(asked, ReplaceToken::Team { revision, .. } if revision > 0), "{asked:?}");
+    assert!(
+        matches!(asked, ReplaceToken::Team { revision, .. } if revision > 0),
+        "{asked:?}"
+    );
     assert_eq!(titles(&client), mine());
     assert_eq!(kept(), 0);
 
