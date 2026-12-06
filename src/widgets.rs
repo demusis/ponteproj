@@ -563,6 +563,17 @@ pub fn pick_row(
 /// shape a line (tests of the words of a screen).
 #[cfg(test)]
 pub(crate) fn painted(mut content: impl FnMut(&mut Ui)) -> String {
+    painted_frames(1, Vec::new(), |ui, _| content(ui))
+}
+
+/// [`painted`] over `frames` frames of one context, `events` in the last;
+/// answers the text of the last frame.
+#[cfg(test)]
+pub(crate) fn painted_frames(
+    frames: usize,
+    events: Vec<egui::Event>,
+    mut content: impl FnMut(&mut Ui, usize),
+) -> String {
     fn walk(shape: &egui::Shape, out: &mut String) {
         match shape {
             egui::Shape::Text(t) => {
@@ -574,18 +585,26 @@ pub(crate) fn painted(mut content: impl FnMut(&mut Ui)) -> String {
         }
     }
     let ctx = egui::Context::default();
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1200.0, 900.0),
-        )),
-        ..Default::default()
-    };
-    let mut output = ctx.run_ui(input, |ui| content(ui));
-    output.textures_delta.clear();
     let mut out = String::new();
-    for clipped in &output.shapes {
-        walk(&clipped.shape, &mut out);
+    for frame in 0..frames {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            events: if frame + 1 == frames {
+                events.clone()
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| content(ui, frame));
+        output.textures_delta.clear();
+        out.clear();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
     }
     out
 }

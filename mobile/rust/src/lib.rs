@@ -5927,6 +5927,8 @@ mod tests {
             .map(|c| c["uid"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(listed, [kept]);
+        // Review B4: the names in the Lixeira, for the picker not to offer "Criar".
+        assert_eq!(list_categories(&store).unwrap()["in_trash"], json!(["Categoria Lixo"]));
         let error = create_category(&mut store, "categoria lixo", 2).unwrap_err().to_string();
         assert_eq!(
             error,
@@ -5950,6 +5952,12 @@ mod tests {
         let (mut store, _) = library(&dir.0);
         join_level_3(&mut store, &dir.0);
         let today = today_of("2026-12-06");
+        // Review M3 and B3: the words of the phone.
+        assert_eq!(PROJECT_GONE, "Projeto não encontrado. Ele pode ter sido apagado de vez em outro aparelho.");
+        assert_eq!(
+            PROJECT_LATER_STAY,
+            "Não foi possível desfazer: o projeto saiu da Lixeira e voltou para ela depois. Restaure-o na Lixeira do Ponte no computador."
+        );
         let saved = save_project(&mut store, &json!({"name": "Projeto P"})).unwrap();
         let uid = saved["uid"].as_str().unwrap().to_owned();
         let version = saved["version"].as_i64().unwrap();

@@ -1080,14 +1080,40 @@ mod tests {
         let text = crate::widgets::painted(|ui| {
             manager.ui(ui, &mut store);
         });
-        assert!(
-            text.contains(
-                "Mover para a Lixeira
-"
-            ),
-            "{text}"
-        );
+        assert!(text.contains("Mover para a Lixeira\n"), "{text}");
         assert!(!text.contains("Apagar de vez"), "{text}");
+    }
+
+    /// Review B5: the picker, open with a name of the Lixeira typed, offers
+    /// "Restaurar e usar" and never "Criar"; Enter restores nothing.
+    #[test]
+    fn f6d_the_open_picker_offers_to_restore_a_name_of_the_lixeira() {
+        let all = vec![cat("1", "Urgente", 0, false)];
+        let in_trash = vec![cat("9", "Categoria Lixo", 1, false)];
+        let mut selected = Vec::new();
+        let mut outs = Vec::new();
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = crate::widgets::painted_frames(4, vec![enter], |ui, frame| {
+            let id = ui.make_persistent_id(("category-picker", "t"));
+            if frame == 0 {
+                ui.data_mut(|d| d.insert_temp(id.with("query"), "categoria lixo".to_owned()));
+                egui::Popup::open_id(ui.ctx(), id.with("popup"));
+            }
+            outs.push(category_picker(ui, "t", &mut selected, &all, &in_trash));
+        });
+        assert!(text.contains("Restaurar e usar"), "{text}");
+        assert!(text.contains("está na Lixeira"), "{text}");
+        assert!(!text.contains("Criar"), "{text}");
+        assert!(outs
+            .iter()
+            .all(|o| o.restore.is_none() && o.create.is_none()));
+        assert!(selected.is_empty());
     }
 
     /// F6d: a name typed in the picker that a category in the Lixeira has is

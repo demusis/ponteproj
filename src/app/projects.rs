@@ -262,10 +262,10 @@ pub(super) enum Asked {
     /// person this, when there is a text.
     Changed(Option<String>),
     /// The project went to the Lixeira: the app tells `text`, with the
-    /// "Desfazer" that restores `target`.
+    /// "Desfazer" that restores `stay`, and only it (RF9).
     Trashed {
         text: String,
-        target: crate::trash::Target,
+        stay: crate::trash::TrashStay,
     },
 }
 
@@ -1202,17 +1202,14 @@ impl ProjectsPanel {
                     "Projeto “{}” movido para a Lixeira. As tarefas continuam com ele; restaure em Ajustes ▸ Lixeira.",
                     project.name
                 );
-                let row = crate::trash::row_of_uid(
-                    &store.conn,
-                    crate::trash::Kind::Project,
-                    &project.uid,
-                );
-                *asked = Some(match row {
-                    Ok(Some(id)) => Asked::Trashed {
+                let kind = crate::trash::Kind::Project;
+                *asked = Some(match store.trash_passage_of(kind, &project.uid) {
+                    Ok(Some(passage)) => Asked::Trashed {
                         text,
-                        target: crate::trash::Target {
-                            kind: crate::trash::Kind::Project,
-                            id,
+                        stay: crate::trash::TrashStay {
+                            kind,
+                            uid: project.uid.clone(),
+                            passage,
                         },
                     },
                     _ => Asked::Changed(Some(text)),
@@ -1928,9 +1925,9 @@ impl PonteApp {
                     self.message(text);
                 }
             }
-            Some(Asked::Trashed { text, target }) => {
+            Some(Asked::Trashed { text, stay }) => {
                 self.refresh();
-                self.message_with_action(text, "Desfazer", super::NoticeAction::Restore(target));
+                self.message_with_action(text, "Desfazer", super::NoticeAction::RestoreStay(stay));
             }
         }
     }
@@ -2540,24 +2537,27 @@ mod tests {
         let text = crate::widgets::painted(|ui| {
             panel.delete_confirmation(ui, &mut store, &project, &mut asked);
         });
-        assert!(
-            text.contains(
-                "Mover para a Lixeira
-"
-            ),
-            "{text}"
-        );
+        assert!(text.contains("Mover para a Lixeira\n"), "{text}");
         assert!(!text.contains("Excluir"), "{text}");
         panel.delete_now(&mut store, &project, &mut asked);
-        let Some(Asked::Trashed { text, target }) = asked else {
+        let Some(Asked::Trashed { text, stay }) = asked else {
             panic!("a notice with Desfazer");
         };
+        assert_eq!(
+            Some(stay.passage.clone()),
+            store.trash_passage_of(stay.kind, &project.uid).unwrap()
+        );
         assert_eq!(
             text,
             "Projeto “Projeto X” movido para a Lixeira. As tarefas continuam com ele; restaure em Ajustes ▸ Lixeira."
         );
         assert!(store.list_projects_active().unwrap().is_empty());
-        store.restore_item(target).unwrap();
+        assert_eq!(
+            store
+                .undo_trash_by_uid(stay.kind, &stay.uid, &stay.passage)
+                .unwrap(),
+            crate::trash::UndoFinds::Restored
+        );
         assert_eq!(store.list_projects_active().unwrap()[0].uid, project.uid);
     }
 }

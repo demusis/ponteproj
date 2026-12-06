@@ -5270,13 +5270,7 @@ mod rev5_tests {
             ),
             "{text}"
         );
-        assert!(
-            text.contains(
-                "Mover para a Lixeira
-"
-            ),
-            "{text}"
-        );
+        assert!(text.contains("Mover para a Lixeira\n"), "{text}");
         panel.run_use_action(&mut store, &data, ed, UseAction::Delete);
         assert_eq!(
             panel.message,

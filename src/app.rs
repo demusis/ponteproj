@@ -1176,6 +1176,8 @@ enum NoticeAction {
     ReopenTask(i64),
     /// Undo "excluir": the item comes back from the Lixeira.
     Restore(crate::trash::Target),
+    /// Undo a move by uid: only the stay it made comes back (RF9).
+    RestoreStay(crate::trash::TrashStay),
     /// Open Ajustes ▸ Lixeira.
     OpenTrash,
 }
@@ -1845,6 +1847,17 @@ impl PonteApp {
                 if self.area == Area::Settings {
                     self.settings_section = SettingsSection::Trash;
                 }
+            }
+            NoticeAction::RestoreStay(stay) => {
+                // Minimum to compile (F6d review): the row, whatever the stay.
+                let row = crate::trash::row_of_uid(&self.store.conn, stay.kind, &stay.uid);
+                if let Ok(Some(id)) = row {
+                    let _ = self.store.restore_item(crate::trash::Target {
+                        kind: stay.kind,
+                        id,
+                    });
+                }
+                self.refresh();
             }
             NoticeAction::Restore(target) => match self.store.restore_item(target.clone()) {
                 Ok(document) => {
@@ -4715,6 +4728,74 @@ mod tests {
             manifest["version"].as_str(),
             Some(super::EXTENSION_VERSION),
             "EXTENSION_VERSION em src/app.rs deve acompanhar extension/manifest.json"
+        );
+    }
+
+    /// Review M1 (RF9): the "Desfazer" of a project names its stay; after a
+    /// restore and a new move elsewhere, it restores nothing and says why.
+    #[test]
+    fn f6d_the_undo_of_a_project_never_restores_a_later_stay() {
+        use crate::trash::{Kind, TrashStay as Stay, UndoFinds};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acervo.sqlite3");
+        let mut store = crate::storage::Store::open(&path).unwrap();
+        let uid = store
+            .save_project(&crate::projects::Project::new("Projeto X"))
+            .unwrap()
+            .uid;
+        store.delete_project(&uid).unwrap();
+        let first = Stay {
+            kind: Kind::Project,
+            uid: uid.clone(),
+            passage: store
+                .trash_passage_of(Kind::Project, &uid)
+                .unwrap()
+                .unwrap(),
+        };
+        let row = crate::trash::row_of_uid(&store.conn, Kind::Project, &uid)
+            .unwrap()
+            .unwrap();
+        store
+            .restore_item(crate::trash::Target {
+                kind: Kind::Project,
+                id: row,
+            })
+            .unwrap();
+        store.delete_project(&uid).unwrap();
+        let mut app = super::PonteApp::new(store, path);
+        app.run_notice_action(super::NoticeAction::RestoreStay(first.clone()));
+        assert!(
+            app.store.list_projects_active().unwrap().is_empty(),
+            "still in the Lixeira"
+        );
+        let notice = app.notice.as_ref().unwrap();
+        assert!(notice.error);
+        assert_eq!(
+            notice.text,
+            crate::trash::undo_sentence(UndoFinds::LaterStay)
+        );
+        assert_eq!(
+            crate::trash::undo_sentence(UndoFinds::LaterStay),
+            "Não foi possível desfazer: o item saiu da Lixeira e voltou para ela depois. Se ainda for o caso, restaure-o em Ajustes ▸ Lixeira."
+        );
+        let now = Stay {
+            passage: app
+                .store
+                .trash_passage_of(Kind::Project, &uid)
+                .unwrap()
+                .unwrap(),
+            ..first
+        };
+        app.run_notice_action(super::NoticeAction::RestoreStay(now.clone()));
+        assert_eq!(app.store.list_projects_active().unwrap()[0].uid, uid);
+        assert_eq!(
+            app.notice.as_ref().unwrap().text,
+            "Item restaurado da Lixeira."
+        );
+        app.run_notice_action(super::NoticeAction::RestoreStay(now));
+        assert_eq!(
+            app.notice.as_ref().unwrap().text,
+            "Não há o que desfazer: o item já saiu da Lixeira, restaurado aqui ou em outro aparelho."
         );
     }
 

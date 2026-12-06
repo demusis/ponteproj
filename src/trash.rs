@@ -286,6 +286,36 @@ pub enum ItemState {
     /// Not in the library at all (nor in the Lixeira).
     Missing,
 }
+/// What the final effect of a purge took the link from (RF7, §6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unlinked {
+    pub tasks: usize,
+    pub documents: usize,
+    pub uses: usize,
+}
+/// A purge done: the document of the item and, when it was done here (not
+/// by the main computer), what lost the link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Purged {
+    pub document: Option<i64>,
+    pub unlinked: Option<Unlinked>,
+}
+/// "Projeto “X” apagado de vez. 3 tarefas ficaram sem projeto." (§6.1).
+pub fn purged_sentence(_kind: Kind, _name: &str, _unlinked: Option<Unlinked>) -> String {
+    String::new()
+}
+/// One stay of an item addressed by uid in the Lixeira: what the
+/// "Desfazer" of its move names (RF9), never a later stay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashStay {
+    pub kind: Kind,
+    pub uid: String,
+    pub passage: String,
+}
+/// What the computer says of a "Desfazer" by stay ([`UndoFinds`]).
+pub fn undo_sentence(_finds: UndoFinds) -> &'static str {
+    ""
+}
 /// What the "Desfazer" of a move by uid found ([`Store::undo_trash_by_uid`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UndoFinds {
@@ -1203,6 +1233,13 @@ impl Store {
     /// Deletes one trashed item for good: a document with everything it
     /// holds, a capture with its files, a task with its attachments, or one
     /// attachment. On a client computer the request goes to the main one.
+    /// [`Self::purge_trash_item`], with what lost the link (§6.1).
+    pub fn purge_trash_item_counted(&mut self, target: Target) -> Result<Purged> {
+        Ok(Purged {
+            document: self.purge_trash_item(target)?,
+            unlinked: None,
+        })
+    }
     pub fn purge_trash_item(&mut self, target: Target) -> Result<Option<i64>> {
         // An item no longer in this Lixeira is refused here, never queued
         // nor sent; it names the passage shown (RF9).
@@ -3237,10 +3274,6 @@ mod f6d {
                 ..Default::default()
             })
             .unwrap();
-        let mut task = Task::standalone();
-        task.title = "Pedir orçamento".into();
-        task.project_uid = project.uid.clone();
-        store.save_task(&task).unwrap();
         store
             .save_category(&crate::categories::Category {
                 name: "Categoria Beta".into(),
@@ -3248,6 +3281,16 @@ mod f6d {
             })
             .unwrap();
         let category = store.list_categories().unwrap()[0].uid.clone();
+        let mut task = Task::standalone();
+        task.title = "Pedir orçamento".into();
+        task.project_uid = project.uid.clone();
+        task.categories = vec![category.clone()];
+        store.save_task(&task).unwrap();
+        let mut att = crate::saiop::SaiopAttendance::new_manual();
+        att.reference_raw = "ORG-ATD-0001".into();
+        att.reference_norm = crate::saiop::normalize_reference("ORG-ATD-0001");
+        att.subject = "Pedido de vista".into();
+        let att = store.save_saiop_attendance(&att, None).unwrap();
         let room = store
             .save_resource(
                 &Resource {
@@ -3267,16 +3310,12 @@ mod f6d {
                     purpose: "Reunião de equipe".into(),
                     start: "2026-12-10T09:00".into(),
                     end: "2026-12-10T10:00".into(),
+                    saiop_id: Some(att),
                     ..Default::default()
                 },
                 None,
             )
             .unwrap();
-        let mut att = crate::saiop::SaiopAttendance::new_manual();
-        att.reference_raw = "ORG-ATD-0001".into();
-        att.reference_norm = crate::saiop::normalize_reference("ORG-ATD-0001");
-        att.subject = "Pedido de vista".into();
-        let att = store.save_saiop_attendance(&att, None).unwrap();
         store.delete_project(&project.uid).unwrap();
         store.delete_category(&category).unwrap();
         store.delete_resource_use(&used, None).unwrap();
@@ -3324,6 +3363,59 @@ mod f6d {
         assert!(
             text.contains("Restaurar devolve o atendimento com os anexos e os usos ligados."),
             "{text}"
+        );
+    }
+
+    /// Review M2 (§6.1, §6.2): "Apagar de vez" tells what lost the link, as
+    /// the final effect counted it.
+    #[test]
+    fn f6d_apagar_de_vez_tells_what_lost_the_link() {
+        let (_dir, mut store) = library();
+        let mut purged = |kind| {
+            let e = entry(&store, kind);
+            let done = store.purge_trash_item_counted(e.target.clone()).unwrap();
+            purged_sentence(kind, &e.name, done.unlinked)
+        };
+        assert_eq!(
+            purged(Kind::Project),
+            "Projeto “Projeto Alfa” apagado de vez. 1 tarefa ficou sem projeto."
+        );
+        assert_eq!(
+            purged(Kind::Category),
+            "Categoria “Categoria Beta” apagada de vez. Ela saiu de 1 tarefa."
+        );
+        assert_eq!(
+            purged(Kind::Saiop),
+            "Atendimento ORG-ATD-0001 apagado de vez. 1 reserva perdeu o vínculo com o atendimento."
+        );
+        assert_eq!(purged(Kind::ResourceUse), "Uso apagado de vez.");
+        let unlinked = |tasks, documents, uses| {
+            Some(Unlinked {
+                tasks,
+                documents,
+                uses,
+            })
+        };
+        assert_eq!(
+            purged_sentence(Kind::Project, "P", unlinked(3, 0, 0)),
+            "Projeto “P” apagado de vez. 3 tarefas ficaram sem projeto."
+        );
+        assert_eq!(
+            purged_sentence(Kind::Project, "P", unlinked(0, 0, 0)),
+            "Projeto “P” apagado de vez."
+        );
+        assert_eq!(
+            purged_sentence(Kind::Category, "C", unlinked(2, 1, 0)),
+            "Categoria “C” apagada de vez. Ela saiu de 2 tarefas e 1 documento."
+        );
+        assert_eq!(
+            purged_sentence(Kind::Saiop, "ORG-ATD-0002", unlinked(0, 0, 0)),
+            "Atendimento ORG-ATD-0002 apagado de vez."
+        );
+        // On a client the main computer does the counting: no number.
+        assert_eq!(
+            purged_sentence(Kind::Project, "P", None),
+            "Projeto “P” apagado de vez."
         );
     }
 

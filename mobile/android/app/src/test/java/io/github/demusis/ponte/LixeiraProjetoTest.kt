@@ -29,13 +29,13 @@ class LixeiraProjetoTest {
     @Test fun semPassagemNaoHaDesfazer() {
         val notice = ProjectRules.trashedNotice("")
         assertNull(notice.action)
-        assertEquals("Projeto movido para a Lixeira. Para restaurar, use a Lixeira no Ponte do computador.", notice.text)
+        assertEquals("Projeto movido para a Lixeira. Ele pode ser restaurado na Lixeira do Ponte no computador.", notice.text)
     }
 
     @Test fun oDesfazerDizQueOProjetoVoltou() {
         assertEquals("Projeto restaurado.", PhoneWords.PROJECT_RESTORED)
         assertEquals(
-            "Não foi possível desfazer. Restaure o projeto pela Lixeira, no Ponte do computador.",
+            "Não foi possível desfazer. Restaure o projeto na Lixeira do Ponte no computador.",
             PhoneWords.PROJECT_UNDO_FAILED
         )
     }
@@ -54,6 +54,35 @@ class LixeiraProjetoTest {
         assertEquals(
             "“Obra A” vai para a Lixeira. As 5 tarefas dele continuam em Tarefas, ligadas ao projeto.",
             ProjectRules.deleteQuestion("Obra A", 5)
+        )
+    }
+
+    // ---- revisão B4: o nome de uma categoria da Lixeira não oferece "Criar"
+
+    @Test fun aListaDeCategoriasTrazOsNomesDaLixeira() {
+        assertEquals(listOf("Categoria Lixo"), JSONObject("""{"categories":[],"in_trash":["Categoria Lixo"]}""").trashedCategoryNames())
+        assertEquals(emptyList<String>(), JSONObject("""{"categories":[]}""").trashedCategoryNames())
+    }
+
+    @Test fun umNomeDaLixeiraNaoOfereceCriarEDizOndeEsta() {
+        val all = listOf(Category("1", "Urgente", 0, false))
+        val inTrash = listOf("Categoria Lixo")
+        assertEquals(false, CategoryRules.canCreate(" categoria  LIXO ", all, inTrash))
+        assertEquals(true, CategoryRules.canCreate("Outra", all, inTrash))
+        assertEquals("Categoria Lixo", CategoryRules.trashedName("categoria lixo", inTrash))
+        assertNull(CategoryRules.trashedName("Outra", inTrash))
+        assertEquals(
+            "“Categoria Lixo” está na Lixeira. Para usá-la de novo, restaure-a na Lixeira do Ponte no computador.",
+            CategoryRules.inTrashNotice("Categoria Lixo")
+        )
+        val full = (1..CategoryRules.MAX_CATEGORIES - 1).map { Category("$it", "C$it", 0, false) }
+        assertEquals(false, CategoryRules.canCreate("Nova", full, inTrash))
+    }
+
+    @Test fun oLimiteComCategoriasNaLixeiraApontaParaOComputador() {
+        assertEquals(
+            "Já existem 100 categorias, o máximo permitido (3 delas na Lixeira). Apague alguma de vez na Lixeira do Ponte no computador antes de criar outra.",
+            PhoneWords.adapt("Já existem 100 categorias, o máximo permitido (3 delas na Lixeira). Apague alguma de vez antes de criar outra.")
         )
     }
 

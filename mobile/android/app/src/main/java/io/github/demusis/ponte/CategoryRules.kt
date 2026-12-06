@@ -108,6 +108,12 @@ internal object CategoryRules {
     fun filterOptions(all: List<Category>, chosen: Set<String>): List<Category> =
         all.filter { !it.archived || it.uid in chosen }
 
+    fun canCreate(query: String, all: List<Category>, inTrash: List<String>): Boolean = canCreate(query, all)
+
+    fun trashedName(query: String, inTrash: List<String>): String? = null
+
+    fun inTrashNotice(name: String): String = ""
+
     /** "Criar" is offered only for a usable name that no category (archived ones too) already has. */
     fun canCreate(query: String, all: List<Category>): Boolean {
         val name = query.trim()

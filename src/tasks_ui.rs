@@ -7471,3 +7471,51 @@ mod rev5_tests {
         assert!(!error.contains("outro computador"), "{error}");
     }
 }
+
+/// Review B5 (§6.1): a task whose project is in the Lixeira keeps it, and its
+/// row says "Projeto na Lixeira".
+#[cfg(test)]
+mod f6d_tests {
+    use super::*;
+
+    #[test]
+    fn f6d_a_task_row_says_its_project_is_in_the_lixeira() {
+        let mut task = Task::standalone();
+        task.id = 1;
+        task.title = "Pedir orçamento".into();
+        task.project_uid = "p1".into();
+        let tasks = vec![task.clone()];
+        let deps = crate::tasks::Dependencies::new(&tasks);
+        let counts = std::collections::BTreeMap::new();
+        let selected = BTreeSet::new();
+        let in_trash: BTreeSet<String> = ["p1".to_owned()].into();
+        let env = ListEnv {
+            tasks: &tasks,
+            documents: &[],
+            deps: &deps,
+            attachment_counts: &counts,
+            focus_before: &[],
+            focus_after: &[],
+            today: "2026-12-06",
+            editing: None,
+            editing_dirty: false,
+            selecting: false,
+            selected: &selected,
+            categories: &[],
+            projects: &[],
+            projects_in_trash: &in_trash,
+        };
+        let mut out = RowOut::default();
+        let text =
+            crate::widgets::painted(|ui| task_row(ui, &env, &task, true, true, false, &mut out));
+        assert!(text.contains("Projeto na Lixeira"), "{text}");
+        let none = BTreeSet::new();
+        let env = ListEnv {
+            projects_in_trash: &none,
+            ..env
+        };
+        let text =
+            crate::widgets::painted(|ui| task_row(ui, &env, &task, true, true, false, &mut out));
+        assert!(!text.contains("Projeto na Lixeira"), "{text}");
+    }
+}
