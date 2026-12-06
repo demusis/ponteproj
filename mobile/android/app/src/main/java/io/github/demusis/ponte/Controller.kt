@@ -1444,24 +1444,35 @@ internal object Controller {
         }, fail = "Não foi possível mudar a situação do projeto. Tente de novo.")
     }
 
-    /** Deletes the project; its tasks stay, with no project. */
+    /** Moves the project to the Lixeira; its tasks keep it. The notice offers the Desfazer (§6.1). */
     fun deleteProject(uid: String) {
         if (projectView.busy) return
         projectView = projectView.copy(busy = true)
-        SyncRunner.background({ Api.deleteProject(uid) }, { released ->
+        SyncRunner.background({ Api.deleteProject(uid) }, { passage ->
             stack.removeAll {
                 (it is Route.Project && it.uid == uid) || (it is Route.ProjectEdit && it.uid == uid) ||
                     (it is Route.ProjectInclude && it.uid == uid)
             }
             projectView = ProjectViewState()
             refreshTasks()
-            say(ProjectRules.deletedMessage(released), long = true)
+            val notice = ProjectRules.trashedNotice(passage)
+            say(notice.text, notice.action, long = true) { restoreProject(uid, passage) }
             requestSync(null, auto = true)
         }, {
             projectView = projectView.copy(busy = false)
             refreshProjects()
             say(it, long = true)
-        }, fail = "Não foi possível excluir o projeto. Tente de novo.")
+        }, fail = "Não foi possível mover o projeto para a Lixeira. Tente de novo.")
+    }
+
+    /** The Desfazer of [deleteProject]: the project comes back from the Lixeira, with its tasks. */
+    private fun restoreProject(uid: String, passage: String) {
+        SyncRunner.background({ Api.restoreProject(uid, passage) }, {
+            refreshProjects()
+            refreshTasks()
+            say(PhoneWords.PROJECT_RESTORED)
+            requestSync(null, auto = true)
+        }, { status(it, true) }, fail = PhoneWords.PROJECT_UNDO_FAILED)
     }
 
     /**

@@ -2315,13 +2315,13 @@ impl ResourcesPanel {
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Apagar de vez este uso? Ele não vai para a Lixeira. O recurso, o documento e a tarefa ligados permanecem.")
+                            RichText::new("Mover este uso para a Lixeira? O horário fica livre para outras reservas. O recurso, o documento e a tarefa ligados permanecem.")
                                 .color(fg),
                         )
                         .wrap(),
                     );
                     ui.horizontal(|ui| {
-                        if ui.add(widgets::danger("Apagar de vez")).clicked() {
+                        if ui.add(widgets::danger("Mover para a Lixeira")).clicked() {
                             *action = Some(UseAction::Delete);
                         }
                         if ui.add(widgets::secondary("Cancelar")).clicked() {
@@ -2419,9 +2419,9 @@ impl ResourcesPanel {
             if !new {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!is_dirty, widgets::danger("Apagar de vez…"))
-                        .on_hover_text("Apaga o uso sem passar pela Lixeira.")
-                        .on_disabled_hover_text("Salve ou descarte as alterações antes de apagar.")
+                        .add_enabled(!is_dirty, widgets::danger("Mover para a Lixeira…"))
+                        .on_hover_text("O uso sai da agenda e vai para a Lixeira, de onde pode ser restaurado se o horário ainda estiver livre.")
+                        .on_disabled_hover_text("Salve ou descarte as alterações antes.")
                         .clicked()
                     {
                         self.confirm_delete_use = true;
@@ -2929,7 +2929,10 @@ impl ResourcesPanel {
                     Ok(()) => {
                         self.close_ficha();
                         self.changed = true;
-                        self.set_notice("Uso apagado.", false);
+                        self.set_notice(
+                            "Uso movido para a Lixeira. Para restaurar, use Ajustes ▸ Lixeira.",
+                            false,
+                        );
                     }
                     Err(e) => {
                         self.use_error = error_sentence(&e.to_string(), "apagar o uso");
@@ -5262,11 +5265,18 @@ mod rev5_tests {
         panel.confirm_delete_use = true;
         let text = crate::widgets::painted(|ui| panel.use_footer(ui, &ed, false, &mut action));
         assert!(
-            text.contains("Mover este uso para a Lixeira? O horário fica livre para outras reservas."),
+            text.contains(
+                "Mover este uso para a Lixeira? O horário fica livre para outras reservas."
+            ),
             "{text}"
         );
-        assert!(text.contains("Mover para a Lixeira
-"), "{text}");
+        assert!(
+            text.contains(
+                "Mover para a Lixeira
+"
+            ),
+            "{text}"
+        );
         panel.run_use_action(&mut store, &data, ed, UseAction::Delete);
         assert_eq!(
             panel.message,

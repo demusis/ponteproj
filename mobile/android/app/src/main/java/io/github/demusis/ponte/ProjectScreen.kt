@@ -46,7 +46,7 @@ import java.time.LocalDate
 /**
  * One project: what it is (name, situation, objective, who, dates), how far along it is, and two tabs: its
  * tasks and its timeline. "Editar", "Nova tarefa" and "Incluir tarefas" are always at hand; "Arquivar" or
- * "Reabrir" and "Excluir projeto" are in the menu.
+ * "Reabrir" and "Mover para a Lixeira" are in the menu.
  */
 @Composable
 internal fun ProjectScreen(
@@ -99,7 +99,7 @@ internal fun ProjectScreen(
                         DropdownMenuItem(text = { Text("Reabrir", fontSize = 16.sp) }, onClick = { menu = false; onStatus(p, ProjectRules.ACTIVE) })
                     }
                     DropdownMenuItem(
-                        text = { Text("Excluir projeto", fontSize = 16.sp, color = c.error) },
+                        text = { Text(PhoneWords.PROJECT_TRASH_ACTION, fontSize = 16.sp, color = c.error) },
                         onClick = { menu = false; deleting = true }
                     )
                 }
@@ -130,14 +130,14 @@ internal fun ProjectScreen(
     if (deleting) {
         AlertDialog(
             onDismissRequest = { deleting = false },
-            title = { Text("Excluir o projeto?") },
+            title = { Text(PhoneWords.PROJECT_TRASH_TITLE) },
             text = {
                 Text(
-                    "“${p.name}” será excluído. " + ProjectRules.deleteQuestion(p.progress.total),
+                    ProjectRules.deleteQuestion(p.name, p.progress.total),
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
-            confirmButton = { TextButton(onClick = { deleting = false; onDelete(p.uid) }) { Text("Excluir projeto", color = c.error) } },
+            confirmButton = { TextButton(onClick = { deleting = false; onDelete(p.uid) }) { Text(PhoneWords.PROJECT_TRASH_ACTION, color = c.error) } },
             dismissButton = { TextButton(onClick = { deleting = false }) { Text("Cancelar") } }
         )
     }

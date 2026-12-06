@@ -278,6 +278,7 @@ impl ContextPanel {
             }
         }
         let all_categories = store.list_categories_active().unwrap_or_default();
+        let categories_in_trash = store.list_categories_in_trash().unwrap_or_default();
         let force_open = self.reveal == Some(id);
         if force_open {
             self.reveal = None;
@@ -291,7 +292,7 @@ impl ContextPanel {
             // The categories are part of the draft: the one "Salvar contexto"
             // below saves them with the rest, and "Cancelar" takes them back.
             crate::widgets::field_label(ui, "Categorias");
-            let mut picked = crate::category_ui::category_picker(ui, ("doc-categories", id), &mut draft.categories, &all_categories);
+            let mut picked = crate::category_ui::category_picker(ui, ("doc-categories", id), &mut draft.categories, &all_categories, &categories_in_trash);
             if let Err(e) = picked.finish(store, &mut draft.categories, &all_categories) { self.message = e; }
             self.manage_categories |= picked.manage;
             egui::ComboBox::from_id_salt(("purpose",id)).selected_text(format!("Finalidade: {}",purpose_label(&draft.purpose))).show_ui(ui,|ui| {

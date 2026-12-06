@@ -349,7 +349,10 @@ impl Store {
     /// The categories in the Lixeira (a name typed in the picker is looked
     /// for among them, F6d).
     pub fn list_categories_in_trash(&self) -> Result<Vec<Category>> {
-        Ok(Vec::new())
+        let trashed = crate::trash::trashed_uids(&self.conn, crate::trash::Kind::Category)?;
+        let mut all = self.list_categories()?;
+        all.retain(|c| trashed.contains(&c.uid));
+        Ok(all)
     }
 
     /// The version a screen hands back as `expected_version`; 0 when new.

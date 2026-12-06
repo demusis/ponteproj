@@ -794,11 +794,21 @@ struct TaskNames {
     projects: std::collections::HashMap<String, String>,
 }
 
+/// The name of every project a task may have; one in the Lixeira says so
+/// (the task keeps it, §6.1).
 fn project_names(store: &Store) -> Result<std::collections::HashMap<String, String>> {
+    let active: std::collections::HashSet<String> =
+        store.list_projects_active()?.into_iter().map(|p| p.uid).collect();
     Ok(store
         .list_projects()?
         .into_iter()
-        .map(|p| (p.uid, p.name))
+        .map(|p| {
+            let name = match active.contains(&p.uid) {
+                true => p.name,
+                false => format!("{} (na Lixeira)", p.name),
+            };
+            (p.uid, name)
+        })
         .collect())
 }
 
@@ -1470,18 +1480,37 @@ fn timeline_json(rows: &[ponteproj::projects::TimelineRow]) -> Vec<Value> {
 const PROJECT_GONE: &str =
     "Projeto não encontrado. Ele pode ter sido excluído em outro aparelho.";
 
-/// What the phone says when the project is in the Lixeira (F6d).
-const PROJECT_TRASHED: &str = PROJECT_GONE;
+/// What the phone says when the project is in the Lixeira (F6d): the phone
+/// has no Lixeira screen, the computer restores it.
+const PROJECT_TRASHED: &str =
+    "Este projeto está na Lixeira. Para trazê-lo de volta, restaure-o na Lixeira do Ponte no computador.";
 
 /// The "Desfazer" names a stay of the project in the Lixeira that is over.
-const PROJECT_LATER_STAY: &str = "";
+const PROJECT_LATER_STAY: &str = "Não foi possível desfazer: o projeto saiu da Lixeira e voltou para ela depois. Restaure-o pela Lixeira, no Ponte do computador.";
 
 /// The "Desfazer" finds the project out of the Lixeira.
-const PROJECT_NOT_IN_TRASH: &str = "";
+const PROJECT_NOT_IN_TRASH: &str =
+    "O projeto já não está na Lixeira: foi restaurado aqui ou em outro aparelho.";
 
-/// The "Desfazer" of [`delete_project`] (F6d).
-fn restore_project(_store: &mut Store, _uid: &str, _passage: &str) -> Result<Value> {
-    anyhow::bail!("ainda não")
+/// The project `uid` is not among those the phone shows: in the Lixeira, or
+/// not in the library at all.
+fn project_absent(store: &Store, uid: &str) -> anyhow::Error {
+    match store.trash_passage_of(ponteproj::trash::Kind::Project, uid) {
+        Ok(Some(_)) => anyhow::anyhow!(PROJECT_TRASHED),
+        _ => anyhow::anyhow!(PROJECT_GONE),
+    }
+}
+
+/// The "Desfazer" of [`delete_project`]: the project comes back from the
+/// Lixeira, only from the stay `passage` names. Answers `{restored}`.
+fn restore_project(store: &mut Store, uid: &str, passage: &str) -> Result<Value> {
+    use ponteproj::trash::{Kind, UndoFinds};
+    match store.undo_trash_by_uid(Kind::Project, uid, passage)? {
+        UndoFinds::Restored => Ok(json!({ "restored": true })),
+        UndoFinds::Gone => anyhow::bail!(PROJECT_GONE),
+        UndoFinds::NotInTrash => anyhow::bail!(PROJECT_NOT_IN_TRASH),
+        UndoFinds::LaterStay => anyhow::bail!(PROJECT_LATER_STAY),
+    }
 }
 
 /// What the phone says when the project changed under the form.
@@ -1495,7 +1524,7 @@ fn get_project(store: &Store, uid: &str, today: chrono::NaiveDate) -> Result<Val
         .project_overview(today)?
         .into_iter()
         .find(|item| item.project.uid == uid)
-        .context(PROJECT_GONE)?;
+        .ok_or_else(|| project_absent(store, uid))?;
     let numbers = document_numbers(store)?;
     let all = store.list_tasks()?;
     let day = today.format("%Y-%m-%d").to_string();
@@ -1529,9 +1558,9 @@ fn project_error(error: anyhow::Error) -> anyhow::Error {
     let text = format!("{error:#}");
     if text.starts_with(ponteproj::intranet::EDIT_CONFLICT) {
         anyhow::anyhow!(PROJECT_CHANGED)
-    } else if text.starts_with("Projeto não encontrado")
-        || text.starts_with(ponteproj::trash::PROJECT_IN_TRASH)
-    {
+    } else if text.starts_with(ponteproj::trash::PROJECT_IN_TRASH) {
+        anyhow::anyhow!(PROJECT_TRASHED)
+    } else if text.starts_with("Projeto não encontrado") {
         anyhow::anyhow!(PROJECT_GONE)
     } else {
         error
@@ -1608,7 +1637,8 @@ fn save_project(store: &mut Store, input: &Value) -> Result<Value> {
 /// The project `uid` out of the Lixeira: one in it is gone for the phone,
 /// which has no Lixeira (F6b).
 fn live_project(store: &Store, uid: &str) -> Result<ponteproj::projects::Project> {
-    store.list_projects_active()?.into_iter().find(|p| p.uid == uid).context(PROJECT_GONE)
+    let found = store.list_projects_active()?.into_iter().find(|p| p.uid == uid);
+    found.ok_or_else(|| project_absent(store, uid))
 }
 
 /// "Excluir" a project: it goes to the Lixeira (F6b) and its tasks keep it.
@@ -1663,6 +1693,21 @@ pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_deleteProject<'loc
     answer(&mut env, |env| {
         let uid = text(env, &uid)?;
         with_writing_store(|store| delete_project(store, &uid))
+    })
+}
+
+/// The "Desfazer" of `deleteProject` (see [`restore_project`]).
+#[no_mangle]
+pub extern "system" fn Java_io_github_demusis_ponte_PonteCore_restoreProject<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    uid: JString<'local>,
+    passage: JString<'local>,
+) -> jstring {
+    answer(&mut env, |env| {
+        let uid = text(env, &uid)?;
+        let passage = text(env, &passage)?;
+        with_writing_store(|store| restore_project(store, &uid, &passage))
     })
 }
 

@@ -69,11 +69,13 @@ internal object PhoneWords {
     const val TASK_RESTORED = "Tarefa restaurada."
 
     // A project goes to the Lixeira (F6d); the phone has no Lixeira screen, only the Desfazer.
-    const val PROJECT_TRASHED = ""
-    const val PROJECT_RESTORED = ""
-    const val PROJECT_UNDO_FAILED = ""
-    const val PROJECT_TRASH_TITLE = ""
-    const val PROJECT_TRASH_ACTION = ""
+    const val PROJECT_TRASHED =
+        "Projeto movido para a Lixeira. Para restaurar, toque em Desfazer agora ou use a Lixeira no computador."
+    const val PROJECT_TRASHED_NO_UNDO = "Projeto movido para a Lixeira. Para restaurar, use a Lixeira no Ponte do computador."
+    const val PROJECT_RESTORED = "Projeto restaurado."
+    const val PROJECT_UNDO_FAILED = "Não foi possível desfazer. Restaure o projeto pela Lixeira, no Ponte do computador."
+    const val PROJECT_TRASH_TITLE = "Mover o projeto para a Lixeira?"
+    const val PROJECT_TRASH_ACTION = "Mover para a Lixeira"
 
     /**
      * The Drive file became the stub of the shared file's new format (F2b): the person picks the
@@ -195,7 +197,12 @@ internal object PhoneWords {
         // src/intranet.rs:4323
         Regex("""de outras pastas""") to "de outras cópias",
         // src/intranet.rs:4351 and 4353: the revision number means nothing to the person
-        Regex("""\s*\(revisão \d+\)""") to ""
+        Regex("""\s*\(revisão \d+\)""") to "",
+        // src/projects.rs, src/categories.rs (F6b): a name taken in the Lixeira, which is on the computer
+        Regex("""(Restaure-[oa] ou apague-[oa] de vez na Lixeira)\.""") to "$1 do Ponte no computador.",
+        // src/trash.rs (CATEGORY_IN_TRASH): Ajustes ▸ Lixeira exists only on the computer
+        Regex("""A categoria está na Lixeira\. Restaure-a em Ajustes ▸ Lixeira antes de alterá-la\.""") to
+            "A categoria está na Lixeira. Para usá-la de novo, restaure-a na Lixeira do Ponte no computador."
     )
 
     /** Fragments of "this computer" (src/intranet.rs:2513..4312), for what is left. */

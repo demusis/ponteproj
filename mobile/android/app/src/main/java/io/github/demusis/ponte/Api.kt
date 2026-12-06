@@ -13,7 +13,7 @@ internal fun JSONArray?.objs(): List<JSONObject> {
 }
 
 /** The passage of `deleteProject`'s answer `{trashed, passage}`: what the Desfazer names (F6d). */
-internal fun JSONObject.toTrashedPassage(): String = ""
+internal fun JSONObject.toTrashedPassage(): String = s("passage")
 
 /** Typed wrappers over the core. Blocking: call them from SyncRunner.background only. */
 internal object Api {
@@ -70,8 +70,13 @@ internal object Api {
     /** Creates or changes a project ([ProjectRules.saveJson]); answers the project as stored. */
     fun saveProject(json: JSONObject): ProjectItem = c(core.saveProject(json.toString())).getJSONObject("project").toProject()
 
-    /** Deletes a project; answers how many tasks went back to no project. */
-    fun deleteProject(uid: String): Int = c(core.deleteProject(uid)).optInt("released")
+    /** Moves a project to the Lixeira (its tasks keep it); answers the passage the Desfazer names. */
+    fun deleteProject(uid: String): String = c(core.deleteProject(uid)).toTrashedPassage()
+
+    /** The Desfazer of [deleteProject]: the project comes back, only from the stay [passage] names. */
+    fun restoreProject(uid: String, passage: String) {
+        c(core.restoreProject(uid, passage))
+    }
 
     fun assignees(): List<String> {
         val names = c(core.assignees()).optJSONArray("names") ?: return emptyList()

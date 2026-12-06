@@ -235,14 +235,15 @@ fn add_candidates<'a>(tasks: &'a [Task], query: &str) -> Vec<&'a Task> {
     out
 }
 
-/// "Excluir o projeto …?": what deleting does, in the words of the question.
+/// "Mover o projeto … para a Lixeira?": what it does, in the words of the
+/// question. The tasks keep the project while it is in the Lixeira (§6.1).
 fn delete_sentence(name: &str, tasks: usize) -> String {
     let what = match tasks {
-        0 => "O projeto não tem tarefas.".to_owned(),
-        1 => "A 1 tarefa dele continua e volta para “Sem projeto”.".to_owned(),
-        n => format!("As {n} tarefas dele continuam e voltam para “Sem projeto”."),
+        0 => "Ele não tem tarefas.".to_owned(),
+        1 => "A tarefa dele continua com ele.".to_owned(),
+        n => format!("As {n} tarefas dele continuam com ele."),
     };
-    format!("Excluir o projeto “{name}”? {what}")
+    format!("Mover o projeto “{name}” para a Lixeira? {what}")
 }
 
 // ---------------------------------------------------------------------------
@@ -713,7 +714,7 @@ impl ProjectsPanel {
             widgets::heading(ui, "Projetos");
             crate::help_ui::help(
                 ui,
-                "Um projeto reúne as tarefas de um mesmo objetivo, com responsável e data-alvo. O progresso, os riscos e a linha do tempo são calculados a partir das tarefas. Uma tarefa pertence a no máximo um projeto, e excluir o projeto não exclui as tarefas.",
+                "Um projeto reúne as tarefas de um mesmo objetivo, com responsável e data-alvo. O progresso, os riscos e a linha do tempo são calculados a partir das tarefas. Uma tarefa pertence a no máximo um projeto, e mover o projeto para a Lixeira não leva as tarefas junto.",
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -916,7 +917,7 @@ impl ProjectsPanel {
                 }
                 let more = ui
                     .add(widgets::secondary(format!("Mais {}", icon::DOWN)))
-                    .on_hover_text("Arquivar ou excluir o projeto.");
+                    .on_hover_text("Arquivar o projeto ou movê-lo para a Lixeira.");
                 egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(190.0);
                     if project.status == ProjectStatus::Arquivado {
@@ -937,7 +938,7 @@ impl ProjectsPanel {
                         }
                     }
                     if ui
-                        .button(RichText::new("Excluir projeto…").color(c().danger))
+                        .button(RichText::new("Mover para a Lixeira…").color(c().danger))
                         .clicked()
                     {
                         ask_delete = true;
@@ -1152,7 +1153,7 @@ impl ProjectsPanel {
                     .wrap(),
                 );
                 ui.horizontal(|ui| {
-                    if ui.add(widgets::danger("Excluir o projeto")).clicked() {
+                    if ui.add(widgets::danger("Mover para a Lixeira")).clicked() {
                         delete = true;
                     }
                     if ui.add(widgets::quiet("Cancelar")).clicked() {
@@ -1169,11 +1170,10 @@ impl ProjectsPanel {
         }
     }
 
-    /// "Excluir o projeto", confirmed: `project` is the project as this
+    /// "Mover para a Lixeira", confirmed: `project` is the project as this
     /// screen shows it.
     fn delete_now(&mut self, store: &mut Store, project: &Project, asked: &mut Option<Asked>) {
         self.confirm_delete = false;
-        let tasks = self.data.project_tasks.len();
         // The version alone never proves the project is the one shown: one
         // changed elsewhere (even on the same number) is not deleted, and
         // the screen reads it again for the person to decide on it.
@@ -1188,7 +1188,7 @@ impl ProjectsPanel {
                     "este projeto foi alterado",
                     &meta,
                     &store.active_actor(),
-                    "A tela mostra agora o projeto como está salvo; confira-o e exclua de novo, se ainda for o caso.",
+                    "A tela mostra agora o projeto como está salvo; confira-o e mova-o de novo para a Lixeira, se ainda for o caso.",
                 ));
                 return;
             }
@@ -1198,17 +1198,25 @@ impl ProjectsPanel {
             Ok(()) => {
                 self.open = None;
                 self.data.stale = true;
-                *asked = Some(Asked::Changed(Some(match tasks {
-                    0 => format!("Projeto “{}” excluído.", project.name),
-                    1 => format!(
-                        "Projeto “{}” excluído. A tarefa dele continua, sem projeto.",
-                        project.name
-                    ),
-                    n => format!(
-                        "Projeto “{}” excluído. As {n} tarefas dele continuam, sem projeto.",
-                        project.name
-                    ),
-                })));
+                let text = format!(
+                    "Projeto “{}” movido para a Lixeira. As tarefas continuam com ele; restaure em Ajustes ▸ Lixeira.",
+                    project.name
+                );
+                let row = crate::trash::row_of_uid(
+                    &store.conn,
+                    crate::trash::Kind::Project,
+                    &project.uid,
+                );
+                *asked = Some(match row {
+                    Ok(Some(id)) => Asked::Trashed {
+                        text,
+                        target: crate::trash::Target {
+                            kind: crate::trash::Kind::Project,
+                            id,
+                        },
+                    },
+                    _ => Asked::Changed(Some(text)),
+                });
             }
             Err(error) => self.refused(error.to_string()),
         }
@@ -2176,12 +2184,10 @@ mod tests {
         assert_eq!(status_tone(ProjectStatus::Concluido), Tone::Info);
         assert_eq!(status_tone(ProjectStatus::Arquivado), Tone::Neutral);
         assert!(delete_sentence("Alfa", 0).contains("não tem tarefas"));
-        assert!(delete_sentence("Alfa", 1).contains("A 1 tarefa dele continua"));
+        assert!(delete_sentence("Alfa", 1).contains("A tarefa dele continua com ele"));
         let many = delete_sentence("Alfa", 5);
         assert!(
-            many.contains("“Alfa”")
-                && many.contains("As 5 tarefas")
-                && many.contains("Sem projeto")
+            many.contains("“Alfa”") && many.contains("As 5 tarefas") && many.contains("Lixeira")
         );
     }
 
@@ -2534,8 +2540,13 @@ mod tests {
         let text = crate::widgets::painted(|ui| {
             panel.delete_confirmation(ui, &mut store, &project, &mut asked);
         });
-        assert!(text.contains("Mover para a Lixeira
-"), "{text}");
+        assert!(
+            text.contains(
+                "Mover para a Lixeira
+"
+            ),
+            "{text}"
+        );
         assert!(!text.contains("Excluir"), "{text}");
         panel.delete_now(&mut store, &project, &mut asked);
         let Some(Asked::Trashed { text, target }) = asked else {

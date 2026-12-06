@@ -551,6 +551,8 @@ struct ListEnv<'a> {
     selected: &'a BTreeSet<i64>,
     categories: &'a [Category],
     projects: &'a [crate::projects::Project],
+    /// Uids of the projects in the Lixeira: a task keeps one (§6.1).
+    projects_in_trash: &'a BTreeSet<String>,
 }
 
 /// What the person asked for in the list during this frame.
@@ -816,6 +818,8 @@ fn task_row(
                                 .find(|p| !task.project_uid.is_empty() && p.uid == task.project_uid)
                             {
                                 crate::project_ui::project_chip(ui, project);
+                            } else if env.projects_in_trash.contains(&task.project_uid) {
+                                crate::project_ui::trashed_project_chip(ui);
                             }
                             if let Some(count) = env.attachment_counts.get(&task.id) {
                                 ui.add(
@@ -3301,6 +3305,9 @@ impl TaskPanel {
         let actor = store.active_actor();
         let categories = store.list_categories_active().unwrap_or_default();
         let projects = store.list_projects_active().unwrap_or_default();
+        let projects_in_trash =
+            crate::trash::trashed_uids(&store.conn, crate::trash::Kind::Project)
+                .unwrap_or_default();
         let data = std::mem::take(&mut self.data);
         let tasks = &data.tasks;
         let assignees = crate::task_filters::assignee_names(tasks, true);
@@ -3640,6 +3647,7 @@ impl TaskPanel {
                     selected: &self.selected,
                     categories: &categories,
                     projects: &projects,
+                    projects_in_trash: &projects_in_trash,
                 };
                 let mut groups: [Vec<&Task>; 5] = Default::default();
                 for task in &visible {
@@ -4242,7 +4250,11 @@ impl TaskPanel {
         }
         let current_actor = store.active_actor();
         let categories = store.list_categories_active().unwrap_or_default();
+        let categories_in_trash = store.list_categories_in_trash().unwrap_or_default();
         let projects = store.list_projects_active().unwrap_or_default();
+        let projects_in_trash =
+            crate::trash::trashed_uids(&store.conn, crate::trash::Kind::Project)
+                .unwrap_or_default();
         let mut category_error: Option<String> = None;
         let mut manage_categories = false;
         let deps = crate::tasks::Dependencies::new(tasks);
@@ -4707,7 +4719,7 @@ impl TaskPanel {
                         }
                         ui.add_space(S2);
                         widgets::field_label(ui, "Projeto");
-                        crate::project_ui::project_picker(ui, ("task-project", task_id), &mut task.project_uid, &projects, &Default::default());
+                        crate::project_ui::project_picker(ui, ("task-project", task_id), &mut task.project_uid, &projects, &projects_in_trash);
                         ui.add_space(S2);
                         two_columns(
                             ui,
@@ -4749,6 +4761,7 @@ impl TaskPanel {
                             ("task-categories", task_id),
                             &mut task.categories,
                             &categories,
+                            &categories_in_trash,
                         );
                         if let Err(error) = picked.finish(store, &mut task.categories, &categories) {
                             category_error = Some(error);

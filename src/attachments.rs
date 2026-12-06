@@ -930,6 +930,14 @@ impl Store {
                 .context("Anexo não encontrado.")?;
             (Owner::parse(&kind, owner_id)?, document)
         };
+        // The same guard as adding and deleting (F6c): the attachments of an
+        // atendimento in the Lixeira stay as they are.
+        if let Owner::Attendance(attendance) = owner {
+            ensure!(
+                !crate::trash::contains(&tx, crate::trash::Kind::Saiop, attendance)?,
+                "{ATTENDANCE_IN_TRASH}"
+            );
+        }
         Self::attachment_owner_document(&tx, owner)?;
         ensure!(
             !crate::trash::contains(&tx, crate::trash::Kind::Attachment, id)?,

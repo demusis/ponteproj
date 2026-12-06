@@ -3324,21 +3324,25 @@ const FICHA_WIDTH: f32 = 440.0;
 #[cfg(feature = "desktop")]
 const ROW_HEIGHT: f32 = 40.0;
 
-/// The question before "Mover para a Lixeira" an atendimento (F6d).
+/// The question before "Mover para a Lixeira" an atendimento (§6.1).
 #[cfg(feature = "desktop")]
 fn trash_question(reference: &str) -> String {
     format!(
-        "Apagar de vez o atendimento {}? Ele não vai para a Lixeira e seus anexos também são apagados. As tarefas e o documento ligado permanecem.",
+        "Mover o atendimento {} para a Lixeira? Os anexos vão com ele, e os usos ligados mantêm o vínculo. As tarefas e o documento ligado permanecem.",
         if reference.is_empty() { "sem referência" } else { reference }
     )
 }
 
-/// What is said once the atendimento is in the Lixeira (F6d).
+/// What is said once the atendimento is in the Lixeira.
 #[cfg(feature = "desktop")]
 fn trashed_notice(reference: &str) -> String {
     format!(
-        "Atendimento {} apagado.",
-        if reference.is_empty() { "sem referência" } else { reference }
+        "Atendimento {} movido para a Lixeira. Para restaurar, use Ajustes ▸ Lixeira.",
+        if reference.is_empty() {
+            "sem referência"
+        } else {
+            reference
+        }
     )
 }
 
@@ -3659,7 +3663,7 @@ pub struct SaiopPanel {
     focus_ficha: bool,
     /// "Anexos" block of the atendimento being edited.
     attachments: crate::attachments::AttachmentsPanel,
-    /// "Excluir…" was clicked for this atendimento; waiting for confirmation.
+    /// "Mover para a Lixeira…" was clicked for this atendimento; waiting for confirmation.
     confirm_delete: Option<i64>,
     /// "Registrar cobrança…" or "Próxima cobrança em…" is open for an atendimento.
     follow_up_dialog: Option<FollowUpDialog>,
@@ -5688,16 +5692,13 @@ impl SaiopPanel {
                                     ui.set_width(ui.available_width());
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!(
-                                                "Apagar de vez o atendimento {}? Ele não vai para a Lixeira e seus anexos também são apagados. As tarefas e o documento ligado permanecem.",
-                                                if ed.reference_raw.is_empty() { "sem referência" } else { &ed.reference_raw }
-                                            ))
+                                            RichText::new(trash_question(&ed.reference_raw))
                                             .color(fg),
                                         )
                                         .wrap(),
                                     );
                                     ui.horizontal(|ui| {
-                                        if ui.add(widgets::danger("Apagar de vez")).clicked() {
+                                        if ui.add(widgets::danger("Mover para a Lixeira")).clicked() {
                                             delete_confirmed = true;
                                         }
                                         if ui.add(widgets::secondary("Cancelar")).clicked() {
@@ -5738,9 +5739,9 @@ impl SaiopPanel {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .add_enabled(!is_dirty, widgets::danger("Apagar de vez…"))
-                                            .on_hover_text("Apaga o atendimento sem passar pela Lixeira. As tarefas criadas a partir dele continuam nos documentos.")
-                                            .on_disabled_hover_text("Salve ou descarte as alterações antes de apagar.")
+                                            .add_enabled(!is_dirty, widgets::danger("Mover para a Lixeira…"))
+                                            .on_hover_text("O atendimento vai para a Lixeira com os anexos, de onde pode ser restaurado. As tarefas criadas a partir dele continuam nos documentos.")
+                                            .on_disabled_hover_text("Salve ou descarte as alterações antes.")
                                             .clicked()
                                         {
                                             self.confirm_delete = Some(ed.id);
@@ -5860,21 +5861,12 @@ impl SaiopPanel {
                     self.editor = None;
                     self.saved_snapshot = None;
                     self.selected_id = None;
-                    self.set_notice(
-                        format!(
-                            "Atendimento {} apagado.",
-                            if ed.reference_raw.is_empty() {
-                                "sem referência"
-                            } else {
-                                &ed.reference_raw
-                            }
-                        ),
-                        false,
-                    );
+                    self.set_notice(trashed_notice(&ed.reference_raw), false);
                 }
-                Err(e) => {
-                    self.set_notice(format!("Não foi possível apagar o atendimento: {e}"), true)
-                }
+                Err(e) => self.set_notice(
+                    format!("Não foi possível mover o atendimento para a Lixeira: {e}"),
+                    true,
+                ),
             }
         } else if close_clicked {
             self.close_ficha();
@@ -8412,7 +8404,9 @@ mod f6d_tests {
             trash_question("ORG-ATD-0001"),
             "Mover o atendimento ORG-ATD-0001 para a Lixeira? Os anexos vão com ele, e os usos ligados mantêm o vínculo. As tarefas e o documento ligado permanecem."
         );
-        assert!(trash_question("").starts_with("Mover o atendimento sem referência para a Lixeira?"));
+        assert!(
+            trash_question("").starts_with("Mover o atendimento sem referência para a Lixeira?")
+        );
         assert_eq!(
             trashed_notice("ORG-ATD-0001"),
             "Atendimento ORG-ATD-0001 movido para a Lixeira. Para restaurar, use Ajustes ▸ Lixeira."

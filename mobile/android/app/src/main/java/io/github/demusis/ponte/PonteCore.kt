@@ -109,8 +109,11 @@ class PonteCore {
      */
     external fun saveProject(json: String): String
 
-    /** Deletes a project; its tasks stay with no project. Answer: {released: N tasks}. */
+    /** Moves a project to the Lixeira; its tasks keep it. Answer: {trashed, passage}. */
     external fun deleteProject(uid: String): String
+
+    /** The Desfazer of [deleteProject], by the passage it answered. Answer: {restored}. */
+    external fun restoreProject(uid: String, passage: String): String
 
     /** Names used as responsible person, most used first: {names: [String]}. */
     external fun assignees(): String

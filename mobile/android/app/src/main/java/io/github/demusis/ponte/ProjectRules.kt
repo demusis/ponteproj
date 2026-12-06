@@ -354,21 +354,15 @@ internal object ProjectRules {
     /** What the phone says once the project is in the Lixeira, and the button of the notice (F6d). */
     data class TrashNotice(val text: String, val action: String?)
 
-    fun trashedNotice(passage: String) = TrashNotice("", null)
+    fun trashedNotice(passage: String) =
+        if (passage.isEmpty()) TrashNotice(PhoneWords.PROJECT_TRASHED_NO_UNDO, null)
+        else TrashNotice(PhoneWords.PROJECT_TRASHED, "Desfazer")
 
-    fun deleteQuestion(name: String, total: Int): String = ""
-
-    /** What the confirmation of "Excluir projeto" says. */
-    fun deleteQuestion(total: Int): String = when (total) {
-        0 -> "O projeto será excluído. Não há tarefas nele."
-        1 -> "A tarefa do projeto continua em Tarefas e volta para “Sem projeto”."
-        else -> "As $total tarefas do projeto continuam em Tarefas e voltam para “Sem projeto”."
-    }
-
-    fun deletedMessage(released: Int): String = when (released) {
-        0 -> "Projeto excluído."
-        1 -> "Projeto excluído. 1 tarefa voltou para “Sem projeto”."
-        else -> "Projeto excluído. $released tarefas voltaram para “Sem projeto”."
+    /** What the confirmation of "Mover para a Lixeira" says: the tasks keep the project (§6.1). */
+    fun deleteQuestion(name: String, total: Int): String = "“$name” vai para a Lixeira. " + when (total) {
+        0 -> "Não há tarefas nele."
+        1 -> "A tarefa dele continua em Tarefas, ligada ao projeto."
+        else -> "As $total tarefas dele continuam em Tarefas, ligadas ao projeto."
     }
 
     // ------------------------------------------------------------ the Projeto field of a task, and the task filter

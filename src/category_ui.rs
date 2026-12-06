@@ -244,9 +244,41 @@ pub fn create_offer(query: &str, all: &[Category]) -> Option<String> {
     Some(name)
 }
 
-/// The category in the Lixeira that has the typed name (F6d).
-pub fn trashed_offer<'a>(_query: &str, _trashed: &'a [Category]) -> Option<&'a Category> {
-    None
+/// The category in the Lixeira that has the typed name, ignoring case and
+/// accents: the picker offers to restore it, never to create another (F6d).
+pub fn trashed_offer<'a>(query: &str, trashed: &'a [Category]) -> Option<&'a Category> {
+    let name = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return None;
+    }
+    let key = name_key(&name);
+    trashed.iter().find(|c| c.name_key() == key)
+}
+
+/// "Restaurar" in the picker: the category `uid` comes back from the
+/// Lixeira and is put on the item (it may be there already, hidden).
+pub fn restore_and_select(
+    store: &mut Store,
+    uid: &str,
+    selected: &mut Vec<String>,
+) -> Result<(), String> {
+    let kind = crate::trash::Kind::Category;
+    let id = crate::trash::row_of_uid(&store.conn, kind, uid)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "A categoria não existe mais.".to_owned())?;
+    let keeps = selected.iter().any(|u| u == uid);
+    if !keeps && !can_add(selected) {
+        return Err(format!(
+            "Um item pode ter no máximo {MAX_PER_ITEM} categorias."
+        ));
+    }
+    store
+        .restore_item(crate::trash::Target { kind, id })
+        .map_err(|e| e.to_string())?;
+    if !keeps {
+        selected.push(uid.to_owned());
+    }
+    Ok(())
 }
 
 /// The colour a new category gets: the first one no category uses, or the
@@ -317,6 +349,10 @@ impl PickerOutput {
             create_and_select(store, &name, selected, all)?;
             self.changed = true;
         }
+        if let Some(uid) = self.restore.take() {
+            restore_and_select(store, &uid, selected)?;
+            self.changed = true;
+        }
         Ok(())
     }
 }
@@ -329,6 +365,7 @@ pub fn category_picker(
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     selected: &mut Vec<String>,
     all: &[Category],
+    in_trash: &[Category],
 ) -> PickerOutput {
     let id = ui.make_persistent_id(("category-picker", id_salt));
     let query_id = id.with("query");
@@ -378,7 +415,10 @@ pub fn category_picker(
                     search.request_focus();
                     ui.data_mut(|d| d.insert_temp(id.with("seen"), true));
                 }
-                let offer = create_offer(&query, all);
+                // A name a category in the Lixeira has: restore it, never
+                // create another.
+                let trashed = trashed_offer(&query, in_trash);
+                let offer = create_offer(&query, all).filter(|_| trashed.is_none());
                 if search.lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && can_add(selected)
@@ -409,7 +449,7 @@ pub fn category_picker(
                                 }
                             });
                         }
-                        if rows.is_empty() && offer.is_none() {
+                        if rows.is_empty() && offer.is_none() && trashed.is_none() {
                             widgets::small_muted(
                                 ui,
                                 if all.iter().all(|c| c.archived) && query.trim().is_empty() {
@@ -420,6 +460,21 @@ pub fn category_picker(
                             );
                         }
                     });
+                if let Some(category) = trashed {
+                    ui.add_space(S1);
+                    widgets::small_muted(
+                        ui,
+                        format!("“{}” está na Lixeira.", shorten(&category.name, 30)),
+                    );
+                    if ui
+                        .add_enabled(!at_limit, widgets::quiet("Restaurar e usar"))
+                        .on_hover_text("Traz a categoria de volta da Lixeira e coloca neste item.")
+                        .clicked()
+                    {
+                        out.restore = Some(category.uid.clone());
+                        query.clear();
+                    }
+                }
                 if let Some(name) = &offer {
                     ui.add_space(S1);
                     if ui
@@ -566,19 +621,24 @@ fn count_text(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// What deleting says it will do, in the words of the confirmation line.
+/// What moving to the Lixeira does, in the words of the confirmation line:
+/// the tasks and documents keep the category, hidden (§6.1).
 pub fn delete_sentence(name: &str, tasks: usize, documents: usize) -> String {
-    let what = match (tasks, documents) {
-        (0, 0) => "Nenhuma tarefa nem documento usa esta categoria.".to_owned(),
-        (t, 0) => format!("Ela sai de {}.", count_text(t, "tarefa", "tarefas")),
-        (0, d) => format!("Ela sai de {}.", count_text(d, "documento", "documentos")),
+    let users = match (tasks, documents) {
+        (0, 0) => {
+            return format!(
+                "Mover a categoria “{name}” para a Lixeira? Nenhuma tarefa nem documento a usa."
+            )
+        }
+        (t, 0) => count_text(t, "tarefa", "tarefas"),
+        (0, d) => count_text(d, "documento", "documentos"),
         (t, d) => format!(
-            "Ela sai de {} e de {}.",
+            "{} e {}",
             count_text(t, "tarefa", "tarefas"),
             count_text(d, "documento", "documentos")
         ),
     };
-    format!("Apagar a categoria “{name}”? {what} As tarefas e os documentos continuam.")
+    format!("Mover a categoria “{name}” para a Lixeira? Ela deixa de aparecer em {users}; se for restaurada, volta a aparecer.")
 }
 
 impl CategoryManager {
@@ -719,7 +779,7 @@ impl CategoryManager {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = S3;
-                    if ui.add(widgets::quiet("Apagar de vez…")).clicked() {
+                    if ui.add(widgets::quiet("Mover para a Lixeira…")).clicked() {
                         self.open = Some((category.uid.clone(), RowMode::Delete));
                     }
                     let (label, hint) = if category.archived {
@@ -817,12 +877,12 @@ impl CategoryManager {
                                 .wrap(),
                             );
                             ui.horizontal(|ui| {
-                                if ui.add(widgets::danger("Apagar de vez")).clicked() {
+                                if ui.add(widgets::danger("Mover para a Lixeira")).clicked() {
                                     match store.delete_category(&category.uid) {
                                         Ok(()) => {
                                             out.changed = true;
                                             out.notice = Some((
-                                                format!("Categoria “{}” apagada.", category.name),
+                                                format!("Categoria “{}” movida para a Lixeira. Para restaurar, use Ajustes ▸ Lixeira.", category.name),
                                                 false,
                                             ));
                                             self.open = None;
@@ -1020,8 +1080,13 @@ mod tests {
         let text = crate::widgets::painted(|ui| {
             manager.ui(ui, &mut store);
         });
-        assert!(text.contains("Mover para a Lixeira
-"), "{text}");
+        assert!(
+            text.contains(
+                "Mover para a Lixeira
+"
+            ),
+            "{text}"
+        );
         assert!(!text.contains("Apagar de vez"), "{text}");
     }
 
@@ -1064,7 +1129,7 @@ mod tests {
         let mut selected = Vec::new();
         out.finish(&mut store, &mut selected, &all).unwrap();
         assert!(out.changed);
-        assert_eq!(selected, [gone.clone()]);
+        assert_eq!(selected, std::slice::from_ref(&gone));
         assert!(store
             .list_categories_active()
             .unwrap()
@@ -1144,7 +1209,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            let out = category_picker(ui, "t", &mut selected, &all);
+            let out = category_picker(ui, "t", &mut selected, &all, &[]);
             assert!(!out.changed && out.create.is_none() && !out.manage);
             category_chips(ui, &selected, &all);
             category_chips_compact(ui, &selected, &all, 1);

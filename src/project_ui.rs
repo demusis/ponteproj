@@ -41,8 +41,30 @@ pub fn project_chip(ui: &mut egui::Ui, project: &Project) -> egui::Response {
     })
 }
 
-/// The chip of a task whose project is in the Lixeira (F6d).
-pub fn trashed_project_chip(_ui: &mut egui::Ui) {}
+/// The chip of a task whose project is in the Lixeira (§6.1): the task keeps
+/// it, and the person sees where it went.
+pub fn trashed_project_chip(ui: &mut egui::Ui) -> egui::Response {
+    let p = c();
+    let galley = ui.painter().layout_no_wrap(
+        format!("{} {IN_TRASH}", icon::FOLDER),
+        theme::font_strong(12.0),
+        p.muted,
+    );
+    let size = galley.size() + egui::vec2(16.0, 4.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), p.sunken);
+        ui.painter()
+            .galley(rect.min + egui::vec2(8.0, 2.0), galley, p.muted);
+    }
+    response.on_hover_text(
+        "O projeto desta tarefa está na Lixeira. Restaure-o em Ajustes ▸ Lixeira para vê-lo de novo.",
+    )
+}
+
+/// What the picker and the row say of a project in the Lixeira.
+const IN_TRASH: &str = "Projeto na Lixeira";
 
 /// The projects the picker of the task form offers: the ones that are not
 /// archived, plus the one the task is in now even when it is archived.
@@ -63,20 +85,22 @@ pub fn inherited_project(current_uid: &str, parent_uid: Option<&str>) -> String 
 }
 
 /// "Projeto": a list with "Sem projeto" and the projects. Returns true when
-/// the choice changed. A uid that is not a project any more shows as none.
+/// the choice changed. A project in the Lixeira (`in_trash`) shows as
+/// "Projeto na Lixeira" and stays until another is chosen; a uid that is
+/// not a project any more shows as none.
 pub fn project_picker(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     current: &mut String,
     all: &[Project],
-    _in_trash: &std::collections::BTreeSet<String>,
+    in_trash: &std::collections::BTreeSet<String>,
 ) -> bool {
     let offered = picker_projects(all, current);
-    let selected = all
-        .iter()
-        .find(|p| p.uid == *current)
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| "Sem projeto".to_owned());
+    let selected = match all.iter().find(|p| p.uid == *current) {
+        Some(project) => project.name.clone(),
+        None if in_trash.contains(current.as_str()) => IN_TRASH.to_owned(),
+        None => "Sem projeto".to_owned(),
+    };
     let before = current.clone();
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(selected)
@@ -273,7 +297,13 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            assert!(!project_picker(ui, "p", &mut current, &all, &Default::default()));
+            assert!(!project_picker(
+                ui,
+                "p",
+                &mut current,
+                &all,
+                &Default::default()
+            ));
             assert!(!project_filter_button(ui, "f", &mut filter, &all));
             project_chip(ui, &all[0]);
         });

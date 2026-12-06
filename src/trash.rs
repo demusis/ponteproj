@@ -286,6 +286,17 @@ pub enum ItemState {
     /// Not in the library at all (nor in the Lixeira).
     Missing,
 }
+/// What the "Desfazer" of a move by uid found ([`Store::undo_trash_by_uid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndoFinds {
+    Restored,
+    /// Purged (or never here).
+    Gone,
+    /// Out of the Lixeira already: restored here or elsewhere.
+    NotInTrash,
+    /// In the Lixeira for a later stay than the one the "Desfazer" names.
+    LaterStay,
+}
 /// A purge met an item that is live again: another device restored it.
 pub const PURGE_RESTORED: &str = "O item foi restaurado da Lixeira ou alterado em outro aparelho e está em uso; por isso não foi apagado de vez.";
 /// A purge met an item that left the Lixeira with the document or task it
@@ -1404,6 +1415,21 @@ impl Store {
             None => None,
         })
     }
+    /// The "Desfazer" of a move by uid (the phone's, F6d): restores the
+    /// stay `passage` names (its passage or an alias), never a later one.
+    pub fn undo_trash_by_uid(&mut self, kind: Kind, uid: &str, passage: &str) -> Result<UndoFinds> {
+        let Some(id) = row_of_uid(&self.conn, kind, uid)? else {
+            return Ok(UndoFinds::Gone);
+        };
+        let Some(seen) = stay(&self.conn, kind, id)? else {
+            return Ok(UndoFinds::NotInTrash);
+        };
+        if !same_stay(&seen, passage) {
+            return Ok(UndoFinds::LaterStay);
+        }
+        self.restore_item(Target { kind, id })?;
+        Ok(UndoFinds::Restored)
+    }
     /// The move with `passage` (none before 0.54: the passage of legacy). A
     /// change from elsewhere that finds the item in the Lixeira is done
     /// without effect; its passage becomes an alias only when it saw the
@@ -1570,8 +1596,11 @@ impl Store {
             let (kind, id, document, deleted_at) = row?;
             let kind = Kind::parse(&kind)?;
             let (_, label) = label(&self.conn, kind, id)?;
-            let (name, belongs) =
-                describe(&self.conn, kind, id).unwrap_or_else(|_| (label.clone(), String::new()));
+            let (name, belongs) = match self.describe_by_uid(kind, id) {
+                Some(found) => found,
+                None => describe(&self.conn, kind, id)
+                    .unwrap_or_else(|_| (label.clone(), String::new())),
+            };
             let parent_trashed = match document {
                 Some(document) if kind != Kind::Document => {
                     contains(&self.conn, Kind::Document, document)?
@@ -1589,6 +1618,60 @@ impl Store {
             })
         })
         .collect()
+    }
+    /// The name and the line under it of a project, a category, a use or an
+    /// atendimento in the Lixeira, in the words of their screens (F6d).
+    fn describe_by_uid(&self, kind: Kind, id: i64) -> Option<(String, String)> {
+        if kind == Kind::Saiop {
+            let att = self
+                .list_saiop_attendances()
+                .ok()?
+                .into_iter()
+                .find(|a| a.id == id)?;
+            let name = match att.reference_raw.trim() {
+                "" => "Atendimento sem referência".to_owned(),
+                reference => reference.to_owned(),
+            };
+            return Some((name, att.subject.trim().to_owned()));
+        }
+        let uid = uid_of_row(&self.conn, kind, id).ok()??;
+        Some(match kind {
+            Kind::Project => {
+                let name = crate::projects::name_of(&self.conn, &uid).ok()?;
+                let tasks = self.list_tasks().ok()?;
+                let belongs = match tasks.iter().filter(|t| t.project_uid == uid).count() {
+                    0 => String::new(),
+                    1 => "1 tarefa continua com ele.".to_owned(),
+                    n => format!("{n} tarefas continuam com ele."),
+                };
+                (name, belongs)
+            }
+            Kind::Category => (
+                crate::categories::name_of(&self.conn, &uid).ok()?,
+                String::new(),
+            ),
+            Kind::ResourceUse => {
+                let item = self
+                    .list_resource_uses_all()
+                    .ok()?
+                    .into_iter()
+                    .find(|u| u.uid == uid)?;
+                let resource = self
+                    .list_resources()
+                    .ok()?
+                    .into_iter()
+                    .find(|r| r.uid == item.resource_uid)
+                    .map_or_else(|| "Recurso".to_owned(), |r| r.name);
+                let period = crate::resources::period_text(&item.start, &item.end);
+                let belongs = [item.who.trim(), item.purpose.trim()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                (format!("{resource} — {period}"), belongs)
+            }
+            _ => return None,
+        })
     }
     pub fn restore_item(&mut self, target: Target) -> Result<Option<i64>> {
         let (passage, _) =
@@ -2157,11 +2240,8 @@ impl Panel {
                                 if entry.parent_trashed {
                                     widgets::small_muted(ui, "Restaure o documento primeiro para recuperar este item individualmente.");
                                 }
-                                if entry.target.kind == Kind::Capture {
-                                    widgets::small_muted(ui, "Restaurar devolve a versão ao histórico; não troca a versão em uso.");
-                                }
-                                if entry.target.kind == Kind::Attachment {
-                                    widgets::small_muted(ui, "Restaurar devolve o arquivo à lista de anexos do documento ou da tarefa.");
+                                if let Some(hint) = restore_hint(entry.target.kind) {
+                                    widgets::small_muted(ui, hint);
                                 }
                             });
                             ui.with_layout(
@@ -2391,7 +2471,10 @@ fn purge_question(ask: &Ask) -> (String, String) {
                 Kind::Task => "Esta tarefa será apagada de vez, com os anexos dela.",
                 Kind::Capture => "Esta versão importada será apagada de vez, com os arquivos dela.",
                 Kind::Attachment => "Este anexo será apagado de vez.",
-                _ => "Este item será apagado de vez.",
+                Kind::Project => "Este projeto será apagado de vez. As tarefas continuam, sem projeto.",
+                Kind::Category => "Esta categoria será apagada de vez e sai das tarefas e dos documentos que a usam.",
+                Kind::ResourceUse => "Este uso será apagado de vez.",
+                Kind::Saiop => "Este atendimento será apagado de vez, com os anexos dele. Os usos ligados a ele perdem o vínculo.",
             }
             .to_owned(),
         ),
@@ -2433,6 +2516,26 @@ fn purge_result(count: usize, failures: &[String]) -> String {
             failures.len()
         ),
     }
+}
+
+/// What restoring an item of this kind brings back, when it needs saying.
+#[cfg(feature = "desktop")]
+fn restore_hint(kind: Kind) -> Option<&'static str> {
+    Some(match kind {
+        Kind::Capture => "Restaurar devolve a versão ao histórico; não troca a versão em uso.",
+        Kind::Attachment => {
+            "Restaurar devolve o arquivo à lista de anexos do documento ou da tarefa."
+        }
+        Kind::Project => {
+            "Restaurar devolve o projeto às listas, com as tarefas que continuam nele."
+        }
+        Kind::Category => {
+            "Restaurar volta a mostrar a categoria nas tarefas e nos documentos que a têm."
+        }
+        Kind::ResourceUse => "Restaurar só dá certo se o horário ainda estiver livre.",
+        Kind::Saiop => "Restaurar devolve o atendimento com os anexos e os usos ligados.",
+        Kind::Document | Kind::Task => return None,
+    })
 }
 
 /// What an item of the trash is called to the person.
@@ -3241,10 +3344,7 @@ mod f6d {
             body(Kind::Category),
             "Esta categoria será apagada de vez e sai das tarefas e dos documentos que a usam."
         );
-        assert_eq!(
-            body(Kind::ResourceUse),
-            "Este uso será apagado de vez."
-        );
+        assert_eq!(body(Kind::ResourceUse), "Este uso será apagado de vez.");
         assert_eq!(
             body(Kind::Saiop),
             "Este atendimento será apagado de vez, com os anexos dele. Os usos ligados a ele perdem o vínculo."
