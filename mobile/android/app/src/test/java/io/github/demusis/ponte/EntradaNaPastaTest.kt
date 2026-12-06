@@ -69,12 +69,13 @@ class EntradaNaPastaTest {
 
     @Test fun aFileNotUpdatedYetKeepsTheWorkHere() {
         val kept = ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que ficam guardados aqui até a pasta ser atualizada " +
-            "por um computador com esta versão do Ponte e então entram nela (as outras alterações que esperam envio ficam em Conflitos de edição)"
+            "por um computador com esta versão do Ponte e então entram nela (não aparecem aqui até lá; as outras alterações que esperam envio ficam em Conflitos de edição)"
         val said = PhoneWords.adapt(asked("2 documentos", kept))
         assertEquals(
             "Este aparelho ainda não sincronizou com este arquivo e tem 2 documentos no acervo. " +
                 "Ao entrar, o acervo daqui passa a ser o do arquivo (revisão 41, 3 documentos, gravada em 27/11/2026 18:02). " +
-                "Os registros, tarefas e fotos criados aqui que esperam envio ficam guardados neste aparelho e entram no arquivo quando um computador o atualizar; " +
+                "Os registros, tarefas e fotos criados aqui que esperam envio ficam guardados neste aparelho e entram no arquivo quando um computador o atualizar " +
+                "(não aparecem aqui até lá); " +
                 "o que não puder entrar fica anotado no fim da sincronização. " +
                 "Antes, uma cópia do acervo daqui é guardada neste aparelho.",
             said

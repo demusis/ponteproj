@@ -398,23 +398,29 @@ fn e1_team_first_entry_in_two_steps() {
     let error = client.sync_from_host(false).unwrap_err().to_string();
     let first = crate::replace::token_of(&error);
 
-    // A folder's token is no "sim" to it: asked what comes in, nothing
-    // replaced.
+    // A folder's token is no "sim" to it: the first question again, without
+    // contacting the main computer (none answers at this address).
     let folder = ReplaceToken::Folder {
         lineage: "ORG-0001".into(),
         destination: 3,
         revision: 1,
         content: "abc".into(),
     };
+    let mut cfg = client.load_intranet_config().unwrap();
+    let address = cfg.host_url.clone();
+    cfg.host_url = "http://127.0.0.1:9".into();
+    client.save_intranet_config(&cfg).unwrap();
     let error = client
         .sync_from_host_confirmed(false, Some(&folder))
         .unwrap_err()
         .to_string();
-    let (_, asked) = crate::replace::question(&error).expect("a pergunta");
-    assert!(
-        matches!(asked, ReplaceToken::Team { revision, .. } if revision > 0),
-        "{asked:?}"
+    assert_eq!(
+        crate::replace::token_of(&error),
+        crate::replace::first_entry(),
+        "{error}"
     );
+    cfg.host_url = address;
+    client.save_intranet_config(&cfg).unwrap();
     assert_eq!(titles(&client), mine());
     assert_eq!(kept(), 0);
 
@@ -535,4 +541,64 @@ fn e1_queue_task_without_project_and_category_of_cards() {
         .unwrap()
         .iter()
         .all(|p| p.name != "Projeto de B"));
+}
+
+/// A creation of the queue waits while the folder is of format 8, and the
+/// library, now the folder's, gets a note on the folder's record of the same
+/// number. Once the folder rises, the note lands on the folder's record and
+/// the creation comes in with a number of its own: the two numberings never
+/// mix.
+#[test]
+fn e1_waiting_creation_and_note_on_folder_record_of_same_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, file) = folder_of_a(dir.path());
+    let theirs = a.list_documents("").unwrap()[0].id;
+    let mut b = newcomer(dir.path(), &file);
+    let mine = b
+        .create_manual_document(&fields("Registro de B"))
+        .unwrap()
+        .document_id;
+    assert_eq!(mine, theirs, "o mesmo número nos dois acervos");
+    crate::idents::hooks::PROMOTION.with(|c| c.set(true));
+
+    // B joins the folder only read: the creation waits.
+    let error = exchange(&mut b, None).unwrap_err().to_string();
+    // Said in the question (checked at the end).
+    let said = error.contains("não aparecem aqui até lá");
+    let shown = crate::replace::token_of(&error);
+    exchange(&mut b, Some(&shown)).unwrap();
+    assert_eq!(titles(&b), ["Registro de A"]);
+    assert!(!b.list_offline_outbox().unwrap().is_empty());
+    // A note on the folder's record, of the same number.
+    b.save_note(theirs, "Nota de B no registro de A").unwrap();
+
+    // A raises the folder; B exchanges again.
+    exchange(&mut a, None).unwrap();
+    assert!(crate::sharedfolder::g3_path(&file).is_file());
+    let mut cfg = b.load_intranet_config().unwrap();
+    cfg.folder_files = vec![current_file(&file).display().to_string()];
+    b.save_intranet_config(&cfg).unwrap();
+    exchange(&mut b, None).unwrap();
+    assert!(b.list_offline_outbox().unwrap().is_empty());
+    assert!(b.list_sync_conflicts().unwrap().is_empty());
+    let by_title = |title: &str| {
+        b.list_documents("")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.title == title)
+            .unwrap_or_else(|| panic!("{title}"))
+    };
+    let folder_record = by_title("Registro de A");
+    assert_eq!(
+        b.load_document(folder_record.id).unwrap().note,
+        "Nota de B no registro de A"
+    );
+    let created = by_title("Registro de B");
+    assert_ne!(created.id, folder_record.id);
+    assert_ne!(
+        b.load_document(created.id).unwrap().note,
+        "Nota de B no registro de A"
+    );
+    assert!(folder_titles(&current_file(&file)).contains(&"Registro de B".to_owned()));
+    assert!(said, "a pergunta diz que as criações não aparecem aqui até lá");
 }

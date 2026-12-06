@@ -9235,6 +9235,7 @@ dia 2026-12-26 Recesso do celular
         let text = answer["error"].as_str().unwrap();
         assert!(!text.contains("que entram na pasta"), "{text}");
         assert!(text.contains("ficam guardados aqui"), "{text}");
+        assert!(text.contains("não aparecem aqui até lá"), "{text}");
         let token = ReplaceToken::from_text(answer["token"].as_str().unwrap_or_default())
             .expect("a ficha da pergunta");
 
