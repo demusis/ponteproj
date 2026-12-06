@@ -300,6 +300,8 @@ pub struct Purged {
     pub document: Option<i64>,
     pub unlinked: Option<Unlinked>,
 }
+/// The name in the Lixeira of an attendance without reference.
+const NO_REFERENCE: &str = "Atendimento sem referência";
 /// "Projeto “X” apagado de vez. 3 tarefas ficaram sem projeto." (§6.1),
 /// for an item in the Lixeira called `name`; without the count (`None`, the
 /// main computer purged it) only the first sentence.
@@ -1722,7 +1724,7 @@ impl Store {
                 .into_iter()
                 .find(|a| a.id == id)?;
             let name = match att.reference_raw.trim() {
-                "" => "Atendimento sem referência".to_owned(),
+                "" => NO_REFERENCE.to_owned(),
                 reference => reference.to_owned(),
             };
             return Some((name, att.subject.trim().to_owned()));
@@ -3476,6 +3478,11 @@ mod f6d {
         assert_eq!(
             purged_sentence(Kind::Saiop, "ORG-ATD-0002", unlinked(0, 0, 0)),
             "Atendimento ORG-ATD-0002 apagado de vez."
+        );
+        // An attendance without reference is named so already: no doubling.
+        assert_eq!(
+            purged_sentence(Kind::Saiop, NO_REFERENCE, unlinked(0, 0, 1)),
+            "Atendimento sem referência apagado de vez. 1 reserva perdeu o vínculo com o atendimento."
         );
         // On a client the main computer does the counting: no number.
         assert_eq!(
