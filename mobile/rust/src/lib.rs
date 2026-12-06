@@ -5835,7 +5835,7 @@ mod tests {
         let mut cfg = store.load_intranet_config().unwrap();
         cfg.folder_files = vec![drive.display().to_string()];
         store.save_intranet_config(&cfg).unwrap();
-        store.sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent()).unwrap();
+        store.sync_with_folders(&cfg, KEY, None, &ponteproj::ai::Reporter::silent()).unwrap();
     }
 
     /// F6b (§6.1): the phone lists no category in the Lixeira, and a name

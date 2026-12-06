@@ -23,7 +23,7 @@ fn config(member: &str, file: &Path) -> IntranetConfig {
 fn sync(store: &mut Store) -> FolderSyncReport {
     let cfg = store.load_intranet_config().unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap()
 }
 

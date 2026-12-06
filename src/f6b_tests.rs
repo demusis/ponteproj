@@ -28,7 +28,7 @@ fn sync(store: &mut Store, file: &Path) {
     cfg.folder_files = vec![file.display().to_string()];
     store.save_intranet_config(&cfg).unwrap();
     store
-        .sync_with_folders(&cfg, KEY, false, &crate::ai::Reporter::silent())
+        .sync_with_folders(&cfg, KEY, None, &crate::ai::Reporter::silent())
         .unwrap();
 }
 

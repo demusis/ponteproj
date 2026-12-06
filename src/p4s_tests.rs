@@ -32,7 +32,7 @@ fn silent() -> crate::ai::Reporter {
 
 fn sync_with(store: &mut Store, key: &str) -> anyhow::Result<FolderSyncReport> {
     let cfg = store.load_intranet_config().unwrap();
-    store.sync_with_folders(&cfg, key, false, &silent())
+    store.sync_with_folders(&cfg, key, None, &silent())
 }
 
 fn type_key(store: &mut Store, key: &str) {
