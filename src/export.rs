@@ -92,11 +92,7 @@ fn document_numbers(store: &Store) -> Result<BTreeMap<i64, String>> {
 }
 
 fn attendance_references(store: &Store) -> Result<BTreeMap<i64, String>> {
-    Ok(store
-        .list_saiop_attendances()?
-        .into_iter()
-        .map(|a| (a.id, a.reference_raw.trim().to_owned()))
-        .collect())
+    store.attendance_references()
 }
 
 /// `recursos.csv`: one row per resource (no notes).
@@ -554,7 +550,7 @@ fn projects_table(store: &Store) -> Result<Table> {
 fn attendances_table(store: &Store) -> Result<Table> {
     let numbers = document_numbers(store)?;
     let mut rows = Vec::new();
-    for item in store.list_saiop_attendances()? {
+    for item in store.list_saiop_attendances_active()? {
         let entry = iso_date(&item.entry_date);
         rows.push(vec![
             item.id.to_string(),

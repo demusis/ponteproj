@@ -71,7 +71,7 @@ fn removing_an_attendance_held_across_sync_removes_only_that_attendance() {
     sync(&mut a);
     sync(&mut b);
     assert_eq!(made(&b).len(), 2, "B has both");
-    b.delete_saiop_attendance(held).unwrap();
+    crate::f6c_tests::delete_attendance_for_good(&mut b, held);
     sync(&mut b);
     sync(&mut a);
 

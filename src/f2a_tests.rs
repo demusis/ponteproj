@@ -1260,7 +1260,13 @@ fn f2a_behaviour_unchanged() {
     sync(&mut p.b);
     // Every variant of `IntranetMutation`, made through the product.
     crate::f2a_parity::every_variant(&mut p.a, "a");
-    p.a.delete_resource_use(&shared_use, None).unwrap();
+    crate::f2a_parity::old_delete(
+        &mut p.a,
+        crate::intranet::IntranetMutation::DeleteResourceUse {
+            uid: shared_use.clone(),
+            expected_version: None,
+        },
+    );
     p.a.delete_resource(&shared_resource, None).unwrap();
     crate::f2a_parity::old_delete(
         &mut p.a,

@@ -71,6 +71,12 @@ fn nine_content(path: &Path) -> (Value, usize, String) {
     copy.payload.snapshot.schema_version = crate::storage::FOLDER_CONTENT_SCHEMA;
     copy.payload.snapshot.subida = None;
     copy.payload.snapshot.manual_high.clear();
+    // Nor atendimentos and uses in the Lixeira (F6c): an 8 has no place for
+    // them, the rows stay.
+    copy.payload
+        .snapshot
+        .trash
+        .retain(|t| t.kind != "saiop" && t.kind != "resource_use");
     for e in copy.payload.journal.iter_mut() {
         e.idents.clear();
         e.refs = None;
@@ -216,9 +222,13 @@ fn f2b_a_library_migrated_through_f2b_exchanges_every_variant_with_another() {
         "{variants:?}"
     );
     sync(&mut b);
+    // Except one: in a folder of level 3 an old delete of a use that is no
+    // longer there is done ("já apagado", RF10, F6c), not a card.
+    let mut eight = cards_in_format_8();
+    eight.retain(|(item, _)| item != "Exclusão de uso de recurso");
     assert_eq!(
         cards(&b),
-        cards_in_format_8(),
+        eight,
         "the same cards as the exchange in format 8"
     );
     assert!(b.list_offline_outbox().unwrap().is_empty());

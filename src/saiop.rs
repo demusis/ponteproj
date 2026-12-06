@@ -1290,18 +1290,40 @@ impl Store {
         Ok(out)
     }
 
-    /// The atendimentos the lists and choices show (F6c: none in the
-    /// Lixeira). Stub of the red step.
+    /// The atendimentos the lists and choices show: none in the Lixeira
+    /// (RF7). What reads a link uses [`Store::list_saiop_attendances`].
     pub fn list_saiop_attendances_active(&self) -> Result<Vec<SaiopAttendance>> {
-        self.list_saiop_attendances()
+        let trashed = self.trashed_attendances()?;
+        let mut all = self.list_saiop_attendances()?;
+        all.retain(|a| !trashed.contains(&a.id));
+        Ok(all)
     }
 
-    /// The reference of every atendimento, by number (stub of the red step).
+    /// The numbers of the atendimentos in the Lixeira.
+    pub fn trashed_attendances(&self) -> Result<BTreeSet<i64>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT item_id FROM trash WHERE kind='saiop'")?;
+        let rows = statement.query_map([], |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The reference of every atendimento a link may name, by number; one in
+    /// the Lixeira says so ("ORG-… (na Lixeira)").
     pub fn attendance_references(&self) -> Result<BTreeMap<i64, String>> {
+        let trashed = self.trashed_attendances()?;
         Ok(self
             .list_saiop_attendances()?
             .into_iter()
-            .map(|a| (a.id, a.reference_raw.trim().to_owned()))
+            .map(|a| {
+                let reference = a.reference_raw.trim().to_owned();
+                let shown = if trashed.contains(&a.id) {
+                    format!("{reference} (na Lixeira)")
+                } else {
+                    reference
+                };
+                (a.id, shown)
+            })
             .collect())
     }
 
@@ -1437,6 +1459,10 @@ impl Store {
         }
 
         if next.id > 0 {
+            ensure!(
+                !crate::trash::contains(tx, crate::trash::Kind::Saiop, next.id)?,
+                "Atendimento na Lixeira. Restaure-o antes de editar."
+            );
             let existing_blob: Vec<u8> = tx
                 .query_row(
                     "SELECT payload FROM saiop_attendances WHERE id = ?1",
@@ -1657,8 +1683,10 @@ impl Store {
 
         // Attendances already in the control, by (reference, entry date): an
         // updated copy of the same spreadsheet must not duplicate them.
+        // One in the Lixeira is not found: its row creates a new one
+        // (decision 8 of 22/11).
         let mut existing: BTreeMap<(String, String), i64> = BTreeMap::new();
-        for att in self.list_saiop_attendances()? {
+        for att in self.list_saiop_attendances_active()? {
             if !att.reference_norm.is_empty() {
                 existing
                     .entry((att.reference_norm.clone(), att.entry_date.trim().to_owned()))
@@ -2073,12 +2101,23 @@ impl Store {
     /// holding attachments, as decided by `kept_on_undo`. Returns
     /// (removed, kept). On a client computer it is sent to the main one.
     pub fn undo_saiop_batch(&mut self, batch_id: i64) -> Result<(usize, usize)> {
+        self.undo_saiop_batch_with_links(batch_id)
+            .map(|(removed, kept, _)| (removed, kept))
+    }
+
+    /// [`Store::undo_saiop_batch`], with how many uses lost the link to an
+    /// atendimento removed (in the same commit). On a client computer that
+    /// count is what this copy foresaw.
+    pub fn undo_saiop_batch_with_links(&mut self, batch_id: i64) -> Result<(usize, usize, usize)> {
         if let Some(cfg) = self.client_config()? {
+            let unlinked = self.unlinked_on_undo(batch_id)?;
             return match self.remote_mutate(
                 &cfg,
                 crate::intranet::IntranetMutation::UndoSaiopBatch { batch_id },
             )? {
-                crate::intranet::MutationReply::Counts(removed, kept) => Ok((removed, kept)),
+                crate::intranet::MutationReply::Counts(removed, kept) => {
+                    Ok((removed, kept, unlinked))
+                }
                 _ => bail!("O computador principal respondeu de forma inesperada ao desfazer a importação."),
             };
         }
@@ -2100,6 +2139,7 @@ impl Store {
 
         let mut removed = 0usize;
         let mut preserved = 0usize;
+        let mut unlinked = 0usize;
         for (id, blob) in rows {
             let att: SaiopAttendance = serde_json::from_slice(&unseal(&blob)?)?;
             if kept_on_undo(&tx, id, &att)? {
@@ -2129,6 +2169,7 @@ impl Store {
                     "DELETE FROM item_versions WHERE kind = 'saiop' AND item_id = ?1",
                     params![id],
                 )?;
+                unlinked += crate::resources::unlink_attendance(&tx, &actor, id)?;
             }
         }
         tx.execute("DELETE FROM saiop_batches WHERE id = ?1", params![batch_id])?;
@@ -2146,7 +2187,22 @@ impl Store {
         )?;
         crate::intranet::forget_orphan_versions(&tx)?;
         tx.commit()?;
-        Ok((removed, preserved))
+        Ok((removed, preserved, unlinked))
+    }
+
+    /// The uses that undoing the batch would leave without their atendimento.
+    fn unlinked_on_undo(&self, batch_id: i64) -> Result<usize> {
+        let mut gone = BTreeSet::new();
+        for att in self.list_saiop_attendances()? {
+            if att.batch_id == Some(batch_id) && !kept_on_undo(&self.conn, att.id, &att)? {
+                gone.insert(att.id);
+            }
+        }
+        Ok(self
+            .list_resource_uses_all()?
+            .iter()
+            .filter(|u| u.saiop_id.is_some_and(|id| gone.contains(&id)))
+            .count())
     }
 
     /// Creates a task for an atendimento and records it in the atendimento's
@@ -2294,19 +2350,21 @@ impl Store {
         crate::resources::unlink_attendance(tx, actor, id)
     }
 
-    /// Removes one atendimento for good, with its attachments (there is no
-    /// trash for atendimentos). Tasks it created stay (with their documents, or without one).
-    /// On a client computer the request goes to the main computer.
+    /// "Excluir" an atendimento: it goes to the Lixeira with its attachments
+    /// (F6c); the uses linked to it keep the link. On a client computer the
+    /// move goes to the main computer.
     pub fn delete_saiop_attendance(&mut self, id: i64) -> Result<()> {
-        if let Some(cfg) = self.client_config()? {
-            return match self.remote_mutate(
-                &cfg,
-                crate::intranet::IntranetMutation::DeleteSaiopAttendance { id },
-            )? {
-                crate::intranet::MutationReply::Unit => Ok(()),
-                _ => bail!("O computador principal respondeu de forma inesperada ao excluir o atendimento."),
-            };
-        }
+        self.trash_item(crate::trash::Target {
+            kind: crate::trash::Kind::Saiop,
+            id,
+        })
+        .map(|_| ())
+    }
+
+    /// Removes one atendimento for good, with its attachments, as before
+    /// 0.54: an old change of a folder still below level 3 (RF10). Tasks it
+    /// created stay.
+    pub(crate) fn delete_saiop_attendance_for_good(&mut self, id: i64) -> Result<()> {
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let (document_id, blob): (Option<i64>, Vec<u8>) = tx
@@ -2365,13 +2423,6 @@ impl Store {
         Ok(())
     }
 
-    /// [`Store::undo_saiop_batch`] with the uses that lost their link
-    /// (stub of the red step).
-    pub fn undo_saiop_batch_with_links(&mut self, batch_id: i64) -> Result<(usize, usize, usize)> {
-        let (removed, kept) = self.undo_saiop_batch(batch_id)?;
-        Ok((removed, kept, 0))
-    }
-
     /// What `undo_saiop_batch` would do, as (removed, kept), without doing it.
     pub fn undo_saiop_batch_plan(&self, batch_id: i64) -> Result<(usize, usize)> {
         let mut removed = 0;
@@ -2389,9 +2440,13 @@ impl Store {
     }
 }
 
-/// "2 reservas perderam o vínculo com o atendimento" (stub of the red step).
-pub fn unlinked_sentence(_count: usize) -> String {
-    String::new()
+/// "2 reservas perderam o vínculo com o atendimento", empty for none.
+pub fn unlinked_sentence(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => "1 reserva perdeu o vínculo com o atendimento".to_owned(),
+        n => format!("{n} reservas perderam o vínculo com o atendimento"),
+    }
 }
 
 /// One atendimento as stored, read inside a transaction.
@@ -2426,6 +2481,10 @@ fn load_attendance_tx(conn: &rusqlite::Connection, id: i64) -> Result<SaiopAtten
 /// that document's atendimento again). The preview and the undo itself both
 /// ask here, so they never disagree.
 fn kept_on_undo(conn: &rusqlite::Connection, id: i64, att: &SaiopAttendance) -> Result<bool> {
+    // One in the Lixeira is not touched: it stays there, without its batch.
+    if crate::trash::contains(conn, crate::trash::Kind::Saiop, id)? {
+        return Ok(true);
+    }
     if att.human_edited || att.linked_by_import || !att.task_ids.is_empty() {
         return Ok(true);
     }
@@ -4037,7 +4096,7 @@ impl SaiopPanel {
         if self.dirty() {
             return false;
         }
-        let Ok(list) = store.list_saiop_attendances() else {
+        let Ok(list) = store.list_saiop_attendances_active() else {
             return false;
         };
         let Some(saved) = list.into_iter().find(|a| a.id == id) else {
@@ -4477,7 +4536,7 @@ impl SaiopPanel {
         if self.dirty() {
             return self.selected_id == Some(id);
         }
-        let Ok(list) = store.list_saiop_attendances() else {
+        let Ok(list) = store.list_saiop_attendances_active() else {
             return false;
         };
         let Some(att) = list.into_iter().find(|a| a.id == id) else {
@@ -4502,7 +4561,7 @@ impl SaiopPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, store: &mut Store) -> Option<i64> {
         let mut open_document = None;
         let today = Local::now().date_naive();
-        let all_items = match store.list_saiop_attendances() {
+        let all_items = match store.list_saiop_attendances_active() {
             Ok(list) => list,
             Err(e) => {
                 notice_line(
@@ -5506,11 +5565,12 @@ impl SaiopPanel {
                                     )).color(fg)).wrap());
                                     ui.horizontal(|ui| {
                                         if ui.add(widgets::danger("Desfazer importação")).clicked() {
-                                            match store.undo_saiop_batch(pending.id) {
-                                                Ok((removed, kept)) => self.set_notice(
+                                            match store.undo_saiop_batch_with_links(pending.id) {
+                                                Ok((removed, kept, unlinked)) => self.set_notice(
                                                     format!(
-                                                        "Importação desfeita. Atendimentos removidos: {removed}. Mantidos, por terem sido editados ou terem tarefa: {kept}."
-                                                    ),
+                                                        "Importação desfeita. Atendimentos removidos: {removed}. Mantidos, por terem sido editados ou terem tarefa: {kept}. {}",
+                                                        unlinked_sentence(unlinked)
+                                                    ).trim_end().to_owned(),
                                                     false,
                                                 ),
                                                 Err(e) => self.set_notice(format!("Não foi possível desfazer: {e}"), true),
@@ -6899,7 +6959,16 @@ pub(crate) mod tests {
         store.delete_attachment(second).unwrap();
         assert_eq!(store.list_attachments(owner).unwrap().len(), 1);
 
+        // "Excluir" moves it to the Lixeira (F6c); "Apagar de vez" takes it
+        // with its attachments.
         store.delete_saiop_attendance(id).unwrap();
+        assert!(store.list_saiop_attendances_active().unwrap().is_empty());
+        store
+            .purge_trash_item(crate::trash::Target {
+                kind: crate::trash::Kind::Saiop,
+                id,
+            })
+            .unwrap();
         assert!(store.list_saiop_attendances().unwrap().is_empty());
         assert!(store.attachment_counts("saiop").unwrap().is_empty());
         assert!(

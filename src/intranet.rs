@@ -4825,12 +4825,19 @@ impl Store {
             } => self
                 .save_resource_use(&item, expected_version)
                 .map(|_| MutationReply::Unit),
+            // An old delete (RF10), its proofs already checked: a move where
+            // the Lixeira of level 3 exists, the delete of 0.53 elsewhere.
             IntranetMutation::DeleteResourceUse {
                 uid,
                 expected_version,
-            } => self
-                .delete_resource_use(&uid, expected_version)
-                .map(|()| MutationReply::Unit),
+            } => (|| {
+                if !self.old_delete_moves()? {
+                    return self.delete_resource_use_for_good(&uid, expected_version);
+                }
+                let row = crate::trash::row_of_uid(&self.conn, TrashKind::ResourceUse, &uid)?;
+                self.move_old_delete(TrashKind::ResourceUse, row, expected_version)
+            })()
+            .map(|()| MutationReply::Unit),
             IntranetMutation::SaveCategory {
                 category,
                 expected_version,
@@ -5073,9 +5080,17 @@ impl Store {
             IntranetMutation::UndoSaiopBatch { batch_id } => self
                 .undo_saiop_batch(batch_id)
                 .map(|(r, k)| MutationReply::Counts(r, k)),
-            IntranetMutation::DeleteSaiopAttendance { id } => self
-                .delete_saiop_attendance(id)
-                .map(|()| MutationReply::Unit),
+            // Proved gone (`Refs::resolve`): done.
+            IntranetMutation::DeleteSaiopAttendance { id } if id <= 0 => Ok(MutationReply::Unit),
+            IntranetMutation::DeleteSaiopAttendance { id } => (|| {
+                if !self.old_delete_moves()? {
+                    return self.delete_saiop_attendance_for_good(id);
+                }
+                let found = crate::trash::purge_finds(&self.conn, TrashKind::Saiop, id)?;
+                let row = (found != crate::trash::PurgeFinds::Gone).then_some(id);
+                self.move_old_delete(TrashKind::Saiop, row, None)
+            })()
+            .map(|()| MutationReply::Unit),
             IntranetMutation::CreateTaskForSaiop {
                 attendance_id,
                 task,
@@ -10986,7 +11001,7 @@ impl Store {
             }
             IntranetMutation::SaveResourceUse { item, .. } if !item.uid.is_empty() => {
                 let current = self
-                    .list_resource_uses()
+                    .list_resource_uses_all()
                     .ok()?
                     .into_iter()
                     .find(|u| u.uid == item.uid)?;
@@ -12217,7 +12232,7 @@ impl Store {
             IntranetMutation::SaveResourceUse { item: local, .. } => {
                 let ver = self.uid_version("resource_use", &local.uid);
                 let host = self
-                    .list_resource_uses()?
+                    .list_resource_uses_all()?
                     .into_iter()
                     .find(|u| u.uid == local.uid);
                 let base_item = match base {
@@ -12498,7 +12513,7 @@ impl Store {
             }
             IntranetMutation::SaveResourceUse { item, .. } => {
                 let Some(host) = self
-                    .list_resource_uses()
+                    .list_resource_uses_all()
                     .ok()
                     .and_then(|all| all.into_iter().find(|h| h.uid == item.uid))
                 else {
@@ -13437,7 +13452,7 @@ impl Store {
                 .and_then(|all| all.into_iter().find(|r| r.uid == resource.uid))
                 .is_some_and(|host| host.same_content(resource)),
             IntranetMutation::SaveResourceUse { item, .. } => self
-                .list_resource_uses()
+                .list_resource_uses_all()
                 .ok()
                 .and_then(|all| all.into_iter().find(|u| u.uid == item.uid))
                 .is_some_and(|host| host.same_content(item)),
@@ -23502,7 +23517,14 @@ mod resources_sync_tests {
         back.status = UseStatus::Returned;
         back.returned_at = Some(format!("{DAY}T09:40"));
         a.save_resource_use(&back, None).unwrap();
-        b.delete_resource_use(&uid, None).unwrap();
+        // A delete as the 0.53 made it (a folder below level 3, F6c).
+        crate::f2a_parity::old_delete(
+            &mut b,
+            IntranetMutation::DeleteResourceUse {
+                uid: uid.clone(),
+                expected_version: None,
+            },
+        );
         assert!(uses_of(&b).is_empty());
         sync(&mut a);
         let report = sync(&mut b);
@@ -25483,7 +25505,7 @@ Connection: close
             .find(|c| c.kind == crate::idmap::IdKind::Saiop && c.slot == "import")
             .expect("the import created its atendimento")
             .id;
-        host.delete_saiop_attendance(attendance).unwrap();
+        crate::f6c_tests::delete_attendance_for_good(&mut host, attendance);
         let (again, _) = created_of(process_rpc(&mut host, &cfg, import()).unwrap());
         assert_eq!(again, first, "the numbers of the first answer");
         // What the library suggests now is something else (the old derivation).

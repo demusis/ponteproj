@@ -948,7 +948,7 @@ impl PonteApp {
 
     /// Attendances of the cabinet control that point at this document.
     fn saiop_links(&mut self, ui: &mut egui::Ui, detail: &DocumentDetail) {
-        let Ok(all) = self.store.list_saiop_attendances() else {
+        let Ok(all) = self.store.list_saiop_attendances_active() else {
             return;
         };
         let mine: Vec<_> = all
@@ -1967,7 +1967,7 @@ impl PonteApp {
                 .collect(),
             attendances: self
                 .store
-                .list_saiop_attendances()
+                .list_saiop_attendances_active()
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|a| a.document_id == Some(id))

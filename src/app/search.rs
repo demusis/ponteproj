@@ -660,7 +660,7 @@ impl GlobalSearch {
             }
             Err(error) => errors.push(error.to_string()),
         }
-        match store.list_saiop_attendances() {
+        match store.list_saiop_attendances_active() {
             Ok(list) => {
                 results.attendances = Group::limited(
                     list.into_iter()

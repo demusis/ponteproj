@@ -2034,7 +2034,7 @@ fn f0_no_version_row_outlives_its_item_of_any_kind() {
     purge(&mut p.a, Kind::Capture, ids["capture(older)"]);
     purge(&mut p.a, Kind::Attachment, ids["attachment(document)"]);
     purge(&mut p.a, Kind::Task, ids["task(alone)"]);
-    p.a.delete_saiop_attendance(ids["saiop"]).unwrap();
+    crate::f6c_tests::delete_attendance_for_good(&mut p.a, ids["saiop"]);
     p.a.undo_saiop_batch(ids["saiop_batch"]).unwrap();
     p.a.delete_attachment(ids["attachment(task)"]).unwrap();
     p.a.delete_example(&made.example).unwrap();

@@ -682,7 +682,7 @@ impl LinkPicker {
         };
         match kind {
             PickKind::Attendance => {
-                for att in store.list_saiop_attendances().unwrap_or_default() {
+                for att in store.list_saiop_attendances_active().unwrap_or_default() {
                     if all(&format!(
                         "{} {} {}",
                         att.reference_raw, att.subject, att.assignee
@@ -1113,7 +1113,12 @@ impl ResourcesPanel {
                     .list_saiop_attendances()
                     .ok()
                     .and_then(|list| list.into_iter().find(|a| a.id == id))
-                    .map(|a| attendance_name(&a))
+                    .map(|a| match store.trashed_attendances() {
+                        Ok(trashed) if trashed.contains(&id) => {
+                            format!("{} (Atendimento na Lixeira)", attendance_name(&a))
+                        }
+                        _ => attendance_name(&a),
+                    })
                     .unwrap_or_else(|| "Atendimento não encontrado".to_owned())
             }),
             task: item.task_id.map(|id| {
@@ -1443,12 +1448,7 @@ fn export_text(store: &Store, data: &Data, shown: &[ResourceUse]) -> String {
         .into_iter()
         .map(|d| (d.id, d.document_number))
         .collect();
-    let attendances: BTreeMap<i64, String> = store
-        .list_saiop_attendances()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| (a.id, a.reference_raw.trim().to_owned()))
-        .collect();
+    let attendances: BTreeMap<i64, String> = store.attendance_references().unwrap_or_default();
     crate::export::resource_uses_csv(&data.resources, shown, &documents, &attendances, &data.now)
 }
 
@@ -4692,8 +4692,15 @@ mod tests {
             "the task made a moment ago was taken back"
         );
         assert!(panel.pending_task.is_none());
-        // Saved again elsewhere and shown again: trying again makes
-        // exactly one.
+        // Restored and saved again elsewhere (a use in the Lixeira is not
+        // edited, F6c) and shown again: trying again makes exactly one.
+        let kind = crate::trash::Kind::ResourceUse;
+        let id = crate::trash::row_of_uid(&store.conn, kind, &read.uid)
+            .unwrap()
+            .unwrap();
+        store
+            .restore_item(crate::trash::Target { kind, id })
+            .unwrap();
         let now = store
             .item_version(
                 "resource_use",

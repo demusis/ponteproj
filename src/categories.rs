@@ -466,7 +466,7 @@ impl Store {
                 expected_version,
             } if client_schema < crate::intranet::PROPOSALS_SCHEMA && !item.uid.is_empty() => {
                 if let Some(stored) = self
-                    .list_resource_uses()?
+                    .list_resource_uses_all()?
                     .into_iter()
                     .find(|u| u.uid == item.uid)
                 {

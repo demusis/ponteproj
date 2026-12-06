@@ -96,7 +96,7 @@ impl TodayData {
             }
             Err(error) => data.error = Some(error.to_string()),
         }
-        match store.list_saiop_attendances() {
+        match store.list_saiop_attendances_active() {
             Ok(list) => {
                 data.dated_attendances = list
                     .iter()

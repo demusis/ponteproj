@@ -761,6 +761,14 @@ fn label(conn: &Connection, kind: Kind, id: i64) -> Result<(Option<i64>, String)
 /// The label of an atendimento and of the kinds addressed by uid.
 fn other_label(conn: &Connection, kind: Kind, id: i64) -> Result<String> {
     if kind == Kind::Saiop {
+        ensure!(
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM saiop_attendances WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "Atendimento não encontrado (já excluído?)."
+        );
         return Ok(format!("Atendimento #{id}"));
     }
     let uid = uid_of_row(conn, kind, id)?.context("Item não encontrado.")?;
@@ -1378,37 +1386,15 @@ impl Store {
         let Some(id) = row_of_uid(&self.conn, kind, uid)? else {
             return Ok(());
         };
-        // Replayed on a copy of format 8, where these kinds have no Lixeira
-        // (§6.3): the effect it had there before.
-        if crate::intranet::passages_unknown() {
+        // Where these kinds have no Lixeira (a copy of format 8 replayed, a
+        // folder still below level 3, §6.3): the effect it had there before.
+        if !self.old_delete_moves()? {
             return match kind {
                 Kind::Project => self.delete_project_as_before(uid, expected_version),
                 _ => self.delete_category_as_before(uid, expected_version),
             };
         }
-        // Already in the Lixeira, moved from another version than the one
-        // this deletion saw: a card (RF10, step 3), never an alias.
-        let from: Option<Option<i64>> = self
-            .conn
-            .query_row(
-                "SELECT from_version FROM trash WHERE kind=?1 AND item_id=?2",
-                params![kind.key(), id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let (Some(from), Some(expected)) = (from, expected_version) {
-            ensure!(
-                from == Some(expected),
-                "{}: este item foi movido para a Lixeira em outro lugar a partir de outra versão (#{}) que a vista por esta exclusão (#{expected}). Nada foi alterado; confira o item na Lixeira.",
-                crate::intranet::EDIT_CONFLICT,
-                from.unwrap_or_default()
-            );
-        }
-        let change = crate::intranet::replayed_change_uid()
-            .unwrap_or_else(|| format!("{}:{uid}", kind.key()));
-        let passage = converted_passage(&change);
-        self.trash_item_as(Target { kind, id }, &passage, expected_version, true)
-            .map(|_| ())
+        self.old_delete_move(kind, id, uid, expected_version, false)
     }
     /// The passage of the stay of the item `uid` of `kind` in the Lixeira
     /// (the "Desfazer" of the phone names it).
@@ -1643,6 +1629,9 @@ impl Store {
         if target.kind == Kind::Document {
             ensure_tasks_readable(&tx, target.id)?;
         }
+        if target.kind == Kind::ResourceUse {
+            crate::resources::ensure_slot_free(&tx, target.id)?;
+        }
         let mut repaired_tasks = Vec::new();
         if matches!(target.kind, Kind::Task | Kind::Document) {
             let all = all_tasks(&tx)?;
@@ -1745,6 +1734,88 @@ impl Store {
         Ok(document)
     }
 }
+impl Store {
+    /// Whether an old delete (`DeleteSaiopAttendance`, `DeleteResourceUse`)
+    /// becomes a move to the Lixeira here: only where the Lixeira of level
+    /// 3 exists. A copy of format 8 being replayed, or a folder still below
+    /// level 3, keeps the delete of 0.53 (§6.3).
+    pub(crate) fn old_delete_moves(&self) -> Result<bool> {
+        if crate::intranet::passages_unknown() {
+            return Ok(false);
+        }
+        let cfg = self.load_intranet_config()?;
+        if cfg.mode != crate::intranet::IntranetMode::SharedFolder {
+            return Ok(true);
+        }
+        let floor = self.floor(&cfg.folder_lineage)?;
+        Ok(floor.format >= crate::sharedfolder::FORMAT_9
+            && floor.level >= crate::sharedfolder::LEVEL)
+    }
+
+    /// An old delete of an atendimento or a use turned into a move (RF10),
+    /// after its proofs were checked: none left (`row` absent) is done; the
+    /// rest as [`Store::old_delete_move`]. With no version of its own (the
+    /// atendimento, or a use deleted without one), it is of the stay it
+    /// meets: its passage becomes an alias there.
+    pub(crate) fn move_old_delete(
+        &mut self,
+        kind: Kind,
+        row: Option<i64>,
+        expected_version: Option<i64>,
+    ) -> Result<()> {
+        let Some(id) = row.filter(|id| *id > 0) else {
+            return Ok(());
+        };
+        let key = if kind.by_uid() {
+            uid_of_row(&self.conn, kind, id)?
+        } else {
+            crate::idents::ident_of(&self.conn, kind.key(), id)?
+        }
+        .unwrap_or_else(|| id.to_string());
+        self.old_delete_move(kind, id, &key, expected_version, true)
+    }
+
+    /// The move an old delete becomes (RF10), shared by every kind: an item
+    /// already in the Lixeira, moved from another version than the one the
+    /// delete saw, is a card (step 3), never an alias; the passage derives
+    /// from the uid of the change replayed (`kind:key` without one).
+    /// `of_the_stay`: a delete without a version takes the stay's.
+    pub(crate) fn old_delete_move(
+        &mut self,
+        kind: Kind,
+        id: i64,
+        key: &str,
+        expected_version: Option<i64>,
+        of_the_stay: bool,
+    ) -> Result<()> {
+        let from: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT from_version FROM trash WHERE kind=?1 AND item_id=?2",
+                params![kind.key(), id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let (Some(from), Some(expected)) = (from, expected_version) {
+            ensure!(
+                from == Some(expected),
+                "{}: este item foi movido para a Lixeira em outro lugar a partir de outra versão (#{}) que a vista por esta exclusão (#{expected}). Nada foi alterado; confira o item na Lixeira.",
+                crate::intranet::EDIT_CONFLICT,
+                from.unwrap_or_default()
+            );
+        }
+        let expected = match of_the_stay {
+            true => expected_version.or(from.flatten()),
+            false => expected_version,
+        };
+        let change = crate::intranet::replayed_change_uid()
+            .unwrap_or_else(|| format!("{}:{key}", kind.key()));
+        let passage = converted_passage(&change);
+        self.trash_item_as(Target { kind, id }, &passage, expected, true)
+            .map(|_| ())
+    }
+}
+
 #[cfg(feature = "desktop")]
 #[derive(Default)]
 pub struct Panel {

@@ -904,13 +904,22 @@ impl Refs {
         frame: &dyn IdentFrame,
         epoch: Option<&str>,
     ) -> Result<Option<(IntranetMutation, Option<IntranetMutation>, Refs)>, String> {
-        let IntranetMutation::PurgeTrash {
-            kind,
-            expected_passage,
-            ..
-        } = mutation
-        else {
-            return Ok(None);
+        // An old delete of an atendimento (RF10) is done the same way: the
+        // record it proves is already gone.
+        let done = match mutation {
+            IntranetMutation::PurgeTrash {
+                kind,
+                expected_passage,
+                ..
+            } => IntranetMutation::PurgeTrash {
+                kind: kind.clone(),
+                id: 0,
+                expected_passage: expected_passage.clone(),
+            },
+            IntranetMutation::DeleteSaiopAttendance { .. } => {
+                IntranetMutation::DeleteSaiopAttendance { id: 0 }
+            }
+            _ => return Ok(None),
         };
         let same_epoch = epoch.is_some_and(|e| !e.is_empty() && e == self.frame.epoch);
         let (true, None, [site]) = (same_epoch, base, self.mutation.as_slice()) else {
@@ -927,11 +936,7 @@ impl Refs {
             return Ok(None);
         }
         Ok(Some((
-            IntranetMutation::PurgeTrash {
-                kind: kind.clone(),
-                id: 0,
-                expected_passage: expected_passage.clone(),
-            },
+            done,
             None,
             Refs {
                 mutation: Vec::new(),

@@ -148,7 +148,7 @@ pub(crate) fn every_variant(store: &mut Store, tag: &str) {
     spare.reference_norm = crate::saiop::normalize_reference(&spare.reference_raw);
     spare.subject = format!("Avulso-{tag}");
     let spare = store.save_saiop_attendance(&spare, None).unwrap();
-    store.delete_saiop_attendance(spare).unwrap();
+    old_delete(store, IntranetMutation::DeleteSaiopAttendance { id: spare });
     let batch = one(store, "SELECT max(id) FROM saiop_batches");
     store.undo_saiop_batch(batch).unwrap();
     // SetTemplateStatus, SetBlockStatus, DeleteExample, DeleteTemplate,
@@ -212,7 +212,13 @@ pub(crate) fn every_variant(store: &mut Store, tag: &str) {
         )))
         .unwrap()
         .uid;
-    store.delete_resource_use(&spare_use, None).unwrap();
+    old_delete(
+        store,
+        IntranetMutation::DeleteResourceUse {
+            uid: spare_use,
+            expected_version: None,
+        },
+    );
     store.delete_resource(&spare_resource, None).unwrap();
     old_delete(
         store,

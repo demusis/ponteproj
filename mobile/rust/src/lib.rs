@@ -1942,7 +1942,7 @@ fn today_lists(store: &Store, today: &str) -> Result<Value> {
         list.iter().map(|t| task_json_on(t, &numbers, today)).collect::<Vec<_>>()
     };
     let mut attendances: Vec<_> = store
-        .list_saiop_attendances()?
+        .list_saiop_attendances_active()?
         .into_iter()
         .filter(|a| a.is_open() && !a.due_date.is_empty() && a.due_date.as_str() <= today)
         .collect();
@@ -2554,7 +2554,7 @@ fn attendance_reference(a: &ponteproj::saiop::SaiopAttendance) -> &str {
 /// the closed ones after (most recently closed first).
 fn attendance_rows(store: &Store, today: &str) -> Result<Value> {
     let (mut open, mut closed): (Vec<_>, Vec<_>) = store
-        .list_saiop_attendances()?
+        .list_saiop_attendances_active()?
         .into_iter()
         .partition(|a| a.is_open());
     let by_deadline = |a: &ponteproj::saiop::SaiopAttendance| (a.due_date.trim().is_empty(), a.due_date.trim().to_owned());
@@ -2596,7 +2596,7 @@ fn attendance_item_json(a: &ponteproj::saiop::SaiopAttendance, today: &str) -> V
 fn follow_up_rows(store: &Store, today: &str) -> Result<Value> {
     use ponteproj::saiop as s;
     let day = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d").context("Data inválida.")?;
-    let all = store.list_saiop_attendances()?;
+    let all = store.list_saiop_attendances_active()?;
     let rows = s::follow_ups_due_today(all.iter(), day, s::DEFAULT_FOLLOW_UP_QUIET_DAYS)
         .into_iter()
         .filter_map(|f| {
@@ -3084,7 +3084,7 @@ fn search_all(store: &Store, query: &str, today: &str) -> Result<Value> {
         .map(|t| task_json_on(t, &numbers, today))
         .collect::<Vec<_>>();
     let attendances = store
-        .list_saiop_attendances()?
+        .list_saiop_attendances_active()?
         .into_iter()
         .filter(|a| fields_match(&needle, &[&a.reference_raw, &a.subject, &a.observation, &a.assignee]))
         .map(|a| {
@@ -4519,6 +4519,33 @@ mod tests {
         // A closed one is never late or due today, even with a past deadline.
         let closed = rows.iter().find(|r| r["reference"] == json!("ENCERRADO")).unwrap();
         assert_eq!((closed["open"].clone(), closed["late"].clone()), (json!(false), json!(false)));
+    }
+
+    /// F6c: an atendimento in the Lixeira leaves the phone's list;
+    /// restored, it comes back.
+    #[test]
+    fn attendance_in_the_lixeira_leaves_the_phone_lists() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        // A library of its own (no shared folder of format 8, which keeps
+        // atendimentos out of the Lixeira).
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        let mut store = Store::open(&dir.0.join("solo.sqlite3")).unwrap();
+        let id = add_attendance(&mut store, "ORG-ATD-0042", "Pedido na Lixeira", "em_analise", "2026-11-05", "");
+        let ids = |store: &Store| -> Vec<i64> {
+            attendance_rows(store, "2026-11-10").unwrap()["attendances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_i64().unwrap())
+                .collect()
+        };
+        assert!(ids(&store).contains(&id));
+        let target = ponteproj::trash::Target { kind: ponteproj::trash::Kind::Saiop, id };
+        store.trash_item(target.clone()).unwrap();
+        assert!(!ids(&store).contains(&id));
+        store.restore_item(target).unwrap();
+        assert!(ids(&store).contains(&id));
     }
 
     /// An atendimento with a follow-up marked for `next` (`dd/mm/aaaa`) and an official deadline.

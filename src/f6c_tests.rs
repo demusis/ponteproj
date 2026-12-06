@@ -229,6 +229,21 @@ fn queue_old(store: &Store, mutation: IntranetMutation, proofs: bool) -> String 
     uid
 }
 
+/// "Excluir" e "Apagar de vez" (o que "Excluir" fazia antes da F6c), para
+/// os testes de antes que tratam do atendimento apagado. Numa pasta ainda
+/// de formato 8 (sem Lixeira para atendimentos), a exclusão da 0.53.
+pub(crate) fn delete_attendance_for_good(store: &mut Store, id: i64) {
+    match store.delete_saiop_attendance(id) {
+        Ok(()) => {
+            store.purge_trash_item(att(id)).unwrap();
+        }
+        Err(error) => {
+            assert_eq!(error.to_string(), crate::intranet::FOLDER_NOT_LEVEL_3);
+            crate::f2a_parity::old_delete(store, IntranetMutation::DeleteSaiopAttendance { id });
+        }
+    }
+}
+
 /// A passagem derivada do uid da alteração convertida (§6.2).
 fn converted(uid: &str) -> String {
     format!(

@@ -60,7 +60,7 @@ impl ProposalView {
         let document_id = detail.summary.id;
         let tasks = store.list_tasks().unwrap_or_default();
         let attendances = store.list_saiop_attendances().unwrap_or_default();
-        let uses = store.list_resource_uses().unwrap_or_default();
+        let uses = store.list_resource_uses_all().unwrap_or_default();
         let ids: BTreeSet<&str> = analysis.proposals.iter().flat_map(proposal_ids).collect();
         let used = used_records(&tasks, &attendances, &uses, &ids);
         let document_tasks: Vec<Task> = tasks

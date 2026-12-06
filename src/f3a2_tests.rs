@@ -653,7 +653,7 @@ fn f3_0a2r_empty_nine_base_still_resolves_the_proofs() {
     let on_a = a.list_documents("").unwrap()[0].id;
     a.delete_document(on_a).unwrap();
     for attendance in a.list_saiop_attendances().unwrap() {
-        a.delete_saiop_attendance(attendance.id).unwrap();
+        crate::f6c_tests::delete_attendance_for_good(&mut a, attendance.id);
     }
     fsync(&mut a);
     let base = nine(&path);

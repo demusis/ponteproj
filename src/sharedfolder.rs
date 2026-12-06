@@ -1037,10 +1037,24 @@ pub(crate) fn pack(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
     pack_json(serde_json::to_vec(payload)?, blobs)
 }
 
+/// What a copy of format 8 says to a library with atendimentos or uses in
+/// its Lixeira (F6c): that copy has no place for them.
+pub(crate) const FOLDER_8_ATTENDANCES_IN_TRASH: &str = "Este acervo tem atendimentos ou reservas na Lixeira, que a pasta compartilhada, ainda usada por uma versão anterior do Ponte, não guarda. Restaure esses itens ou apague-os de vez na Lixeira, ou atualize o Ponte nos outros computadores e sincronize; nada foi gravado.";
+
 /// [`pack`] of a copy of format 8, the one of 0.51: the passages of the
 /// Lixeira (F6a, level 3 only) stay out of it, and what only level 3 knows
 /// (the kinds by uid, the atendimento) is refused, never dropped.
 fn pack_8(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
+    // F6c: a library already holding atendimentos or uses in its Lixeira
+    // is told what to do with them, not only "update the others".
+    ensure!(
+        !payload
+            .snapshot
+            .trash
+            .iter()
+            .any(|t| t.kind == "saiop" || t.kind == "resource_use"),
+        FOLDER_8_ATTENDANCES_IN_TRASH
+    );
     ensure!(
         !payload
             .journal

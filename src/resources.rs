@@ -692,10 +692,13 @@ fn new_uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Every use of one resource, read inside a transaction.
+/// Every use of one resource that takes it, read inside a transaction: one
+/// in the Lixeira takes nothing (F6c).
 fn uses_of(conn: &Connection, resource_uid: &str) -> Result<Vec<ResourceUse>> {
-    let mut statement =
-        conn.prepare("SELECT uid,payload FROM resource_uses WHERE resource_uid=?1")?;
+    let mut statement = conn.prepare(
+        "SELECT uid,payload FROM resource_uses u WHERE resource_uid=?1
+         AND NOT EXISTS(SELECT 1 FROM trash t WHERE t.kind='resource_use' AND t.uid=u.uid)",
+    )?;
     let rows = statement
         .query_map([resource_uid], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -748,6 +751,45 @@ pub(crate) fn unlink_attendance(tx: &Connection, actor: &str, id: i64) -> Result
         count += 1;
     }
     Ok(count)
+}
+
+/// Whether the use `uid` is in the Lixeira.
+fn use_in_trash(conn: &Connection, uid: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trash WHERE kind='resource_use' AND uid=?1)",
+        [uid],
+        |r| r.get(0),
+    )?)
+}
+
+/// What restoring a use says when its time was taken meanwhile.
+pub const RESTORE_SLOT_TAKEN: &str =
+    "Esse horário já foi reservado por outro uso; a reserva continua na Lixeira.";
+
+/// The occupation of a use restored from the Lixeira (row `id`), checked in
+/// the transaction of the restoration (§6.1): one that no longer fits stays
+/// in the Lixeira.
+pub(crate) fn ensure_slot_free(tx: &Connection, id: i64) -> Result<()> {
+    let (uid, resource_uid, blob): (String, String, Vec<u8>) = tx.query_row(
+        "SELECT uid,resource_uid,payload FROM resource_uses WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut item: ResourceUse = decode(&blob)?;
+    item.uid = uid;
+    item.resource_uid = resource_uid;
+    if !item.status.occupying() {
+        return Ok(());
+    }
+    let Some(resource) = load_resource(tx, &item.resource_uid)? else {
+        return Ok(());
+    };
+    let uses = uses_of(tx, &resource.uid)?;
+    ensure!(
+        clashes(&resource, &uses, &item, &now_moment()).is_empty(),
+        "{RESTORE_SLOT_TAKEN}"
+    );
+    Ok(())
 }
 
 fn load_resource(conn: &Connection, uid: &str) -> Result<Option<Resource>> {
@@ -829,11 +871,22 @@ impl Store {
         Ok(out)
     }
 
-    /// Every use, by start, memoized until the library changes. The document
-    /// link comes from the library's column; a task or an atendimento that
-    /// no longer exists is dropped from the link.
+    /// Every use the agenda and the lists show, by start, memoized until the
+    /// library changes: none in the Lixeira (F6c). The document link comes
+    /// from the library's column; a task or an atendimento that no longer
+    /// exists is dropped from the link (one in the Lixeira stays, RF7).
     pub fn list_resource_uses(&self) -> Result<Vec<ResourceUse>> {
-        self.cached("resource_uses", || self.list_resource_uses_uncached())
+        self.cached("resource_uses", || {
+            let mut all = self.list_resource_uses_all()?;
+            let trashed = crate::trash::trashed_uids(&self.conn, crate::trash::Kind::ResourceUse)?;
+            all.retain(|u| !trashed.contains(&u.uid));
+            Ok(all)
+        })
+    }
+
+    /// Every use, also those in the Lixeira: what a merge or a link reads.
+    pub(crate) fn list_resource_uses_all(&self) -> Result<Vec<ResourceUse>> {
+        self.cached("resource_uses_all", || self.list_resource_uses_uncached())
     }
 
     fn list_resource_uses_uncached(&self) -> Result<Vec<ResourceUse>> {
@@ -1007,11 +1060,17 @@ impl Store {
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let resource = load_resource(&tx, uid)?.context("Recurso não encontrado (já apagado?).")?;
-        let uses: i64 = tx.query_row(
-            "SELECT count(*) FROM resource_uses WHERE resource_uid=?1",
+        let (uses, trashed): (i64, i64) = tx.query_row(
+            "SELECT count(*), count(t.uid) FROM resource_uses u
+             LEFT JOIN trash t ON t.kind='resource_use' AND t.uid=u.uid
+             WHERE u.resource_uid=?1",
             [uid],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        ensure!(
+            trashed == 0,
+            "Este recurso tem usos registrados (alguns na Lixeira). Marque-o como Fora de uso ou esvazie a Lixeira primeiro."
+        );
         ensure!(
             uses == 0,
             "Este recurso tem usos registrados e não pode ser apagado. Marque-o como Fora de uso para que ele deixe de aparecer nas reservas."
@@ -1079,6 +1138,10 @@ impl Store {
             Some(blob) => Some(decode(&blob)?),
             None => None,
         };
+        ensure!(
+            !use_in_trash(&tx, &uid)?,
+            "Reserva na Lixeira. Restaure-a antes de editar."
+        );
         let mut stored = item.clone();
         stored.updated_at = timestamp.clone();
         match &previous {
@@ -1371,20 +1434,38 @@ impl Store {
         Ok((uids, created))
     }
 
-    /// Permanent removal of a use; there is no trash for it.
+    /// "Excluir" a use: it goes to the Lixeira (F6c) and stops taking the
+    /// resource. `expected_version`, when given, is the one the screen read.
     pub fn delete_resource_use(&mut self, uid: &str, expected_version: Option<i64>) -> Result<()> {
         check_uid(uid)?;
         if let Some(cfg) = self.client_config()? {
             self.ensure_host_stores_resources(&cfg)?;
-            self.remote_mutate(
-                &cfg,
-                IntranetMutation::DeleteResourceUse {
-                    uid: uid.to_owned(),
-                    expected_version,
-                },
-            )?;
-            return Ok(());
         }
+        let id = crate::trash::row_of_uid(&self.conn, crate::trash::Kind::ResourceUse, uid)?
+            .context("Uso não encontrado (já apagado?).")?;
+        if let Some(expected) = expected_version {
+            let current = self.resource_use_version(uid)?;
+            ensure!(
+                current == expected,
+                "{}: este uso já foi atualizado (versão #{current}). Atualize ou cancele antes de excluir.",
+                crate::intranet::EDIT_CONFLICT
+            );
+        }
+        self.trash_item(crate::trash::Target {
+            kind: crate::trash::Kind::ResourceUse,
+            id,
+        })
+        .map(|_| ())
+    }
+
+    /// Permanent removal of a use, as before 0.54: an old change of a folder
+    /// still below level 3 (RF10).
+    pub(crate) fn delete_resource_use_for_good(
+        &mut self,
+        uid: &str,
+        expected_version: Option<i64>,
+    ) -> Result<()> {
+        check_uid(uid)?;
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let (resource_uid, document_id, blob): (String, Option<i64>, Vec<u8>) = tx
@@ -2238,6 +2319,9 @@ mod tests {
         assert!(store.save_resource_use(&back, None).is_err());
         store.delete_resource_use(&uid, None).unwrap();
         store.delete_resource_use(&gone_uid, None).unwrap();
+        // Uses in the Lixeira still hold the resource (F6c).
+        assert!(store.delete_resource(&used.uid, None).is_err());
+        store.purge_all_trash().unwrap();
         store.delete_resource(&used.uid, None).unwrap();
         assert!(store.list_resources().unwrap().is_empty());
     }

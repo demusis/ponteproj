@@ -2885,7 +2885,7 @@ impl PonteApp {
         let extras = ai::AnalyzeExtras {
             has_attendance: self
                 .store
-                .list_saiop_attendances()
+                .list_saiop_attendances_active()
                 .map(|all| all.iter().any(|a| a.document_id == Some(document_id)))
                 .unwrap_or(false),
             ..Default::default()

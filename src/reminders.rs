@@ -90,7 +90,7 @@ impl Counts {
                 counts.reminders += 1;
             }
         }
-        let attendances = store.list_saiop_attendances()?;
+        let attendances = store.list_saiop_attendances_active()?;
         counts.follow_ups = crate::saiop::follow_ups_due_today(
             &attendances,
             today_date,
