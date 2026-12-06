@@ -169,7 +169,7 @@ internal object PhoneWords {
         // then what of the work waiting here goes in: now, once a computer updates the file, or nothing of it.
         joinQuestion("que ficam guardados aqui") to joinAnswer(
             "Os registros, tarefas e fotos criados aqui que esperam envio ficam guardados neste aparelho e entram no arquivo " +
-                "quando um computador o atualizar; o que não puder entrar fica anotado no fim da sincronização."
+                "quando um computador o atualizar (não aparecem aqui até lá); o que não puder entrar fica anotado no fim da sincronização."
         ),
         joinQuestion("que entram na pasta") to joinAnswer(
             "Os registros, tarefas e fotos criados aqui que esperam envio entram nele; o que não puder entrar fica anotado no fim da sincronização."

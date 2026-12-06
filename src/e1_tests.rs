@@ -600,5 +600,8 @@ fn e1_waiting_creation_and_note_on_folder_record_of_same_number() {
         "Nota de B no registro de A"
     );
     assert!(folder_titles(&current_file(&file)).contains(&"Registro de B".to_owned()));
-    assert!(said, "a pergunta diz que as criações não aparecem aqui até lá");
+    assert!(
+        said,
+        "a pergunta diz que as criações não aparecem aqui até lá"
+    );
 }

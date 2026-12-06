@@ -5396,7 +5396,11 @@ impl Store {
         // the folder's, and the team's when its history broke).
         // Its "sim" only lets the main computer be read: a second question,
         // bound to the library read, says what comes in.
-        if let (Some(items), None) = (&joining_with_items, accept_host_history) {
+        // Any token but a team's is no "sim" to it (a folder's): asked again.
+        if let (Some(items), false) = (
+            &joining_with_items,
+            matches!(accept_host_history, Some(ReplaceToken::Team { .. })),
+        ) {
             crate::replace::confirm(None, &crate::replace::first_entry(), || {
                 format!(
                 "Este computador ainda não sincronizou com este computador principal e tem {items} no acervo. Ao sincronizar pela primeira vez, o acervo daqui será substituído pelo do computador principal; o que só existe aqui deixa de aparecer. Nada foi enviado nem substituído. Se você confirmar, o Ponte consulta o computador principal, sem enviar nada, e mostra o que vai entrar, para você confirmar de novo."
@@ -7518,7 +7522,7 @@ impl Store {
                 let kept_queue = match (queued, frozen) {
                     (false, _) => "",
                     (true, false) => ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que entram na pasta (as outras alterações que esperam envio ficam em Conflitos de edição)",
-                    (true, true) => ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que ficam guardados aqui até a pasta ser atualizada por um computador com esta versão do Ponte e então entram nela (as outras alterações que esperam envio ficam em Conflitos de edição)",
+                    (true, true) => ", exceto os registros, tarefas e anexos criados aqui que esperam envio, que ficam guardados aqui até a pasta ser atualizada por um computador com esta versão do Ponte e então entram nela (não aparecem aqui até lá; as outras alterações que esperam envio ficam em Conflitos de edição)",
                 };
                 crate::replace::confirm(allow_replace, &shown, || {
                     format!(
@@ -8558,11 +8562,19 @@ impl Store {
             // What the queue of a library joining created here (E1).
             let mut joined = crate::idmap::IdMap::strict();
             for entry in &outbox {
-                // Of a queue from before the join, still waiting (E1).
-                let joining = joining || cfg.joined_queue.contains(&entry.uid);
+                // Of a queue from before the join, still waiting (E1): its
+                // numbers are the old library's, learned only by the strict
+                // map of the join (`joined`), never by `ids`, the map of the
+                // numbers of the folder's library.
+                let late = !joining && cfg.joined_queue.contains(&entry.uid);
+                let joining = joining || late;
                 processed_outbox.push((entry.id, entry.uid.clone()));
                 if gathered.contains(&entry.uid) {
-                    ids.learn(&entry.created, None);
+                    if late {
+                        joined.learn(&entry.created, None);
+                    } else {
+                        ids.learn(&entry.created, None);
+                    }
                     cards_here.kept_in_card(&entry.mutation, &entry.created);
                     applied.insert(entry.uid.clone());
                     continue;
@@ -8573,7 +8585,11 @@ impl Store {
                     // Without it in the journal (compacted), it is shared
                     // history: same numbers.
                     if let Some(Some(there)) = resolved.get(&entry.uid) {
-                        ids.learn(&entry.created, Some(there));
+                        if late {
+                            joined.learn(&entry.created, Some(there));
+                        } else {
+                            ids.learn(&entry.created, Some(there));
+                        }
                         // A creation joined to the very record the same
                         // creation made there: what it found is what it
                         // made, as when it was replayed (review of
@@ -8595,7 +8611,9 @@ impl Store {
                 if joining {
                     // Made on a library that the folder's one has replaced:
                     // its numbers mean nothing there.
-                    ids.learn(&entry.created, None);
+                    if !late {
+                        ids.learn(&entry.created, None);
+                    }
                     if let IntranetMutation::SaveSetting { key, seed, .. } = &entry.mutation {
                         // A setting has no numbers and is never a conflict: the
                         // folder's own value wins, and this computer's file
@@ -8647,7 +8665,9 @@ impl Store {
                     } else {
                         match self.replay_joining(&mut store, entry, &mut joined)? {
                             Ok((mutation, reply, created)) => {
-                                ids.relearn(&entry.created, &created);
+                                if !late {
+                                    ids.relearn(&entry.created, &created);
+                                }
                                 if let (Some(doc), Some(outcome)) = (
                                     crate::renumber::creation_document(
                                         &entry.mutation,
