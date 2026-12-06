@@ -2487,8 +2487,13 @@ mod tests {
             "{:?}",
             panel.banner.as_ref().map(|b| &b.text)
         );
+        // "Excluir" moves it to the Lixeira (F6b).
         assert!(
-            store.get_project(&project.uid).unwrap().is_none(),
+            !store
+                .list_projects_active()
+                .unwrap()
+                .iter()
+                .any(|p| p.uid == project.uid),
             "deleted"
         );
     }

@@ -179,6 +179,54 @@ pub fn trashed_uids(conn: &Connection, kind: Kind) -> Result<BTreeSet<String>> {
     let rows = statement.query_map([kind.key()], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
+/// An edit of a project or a category in the Lixeira (§6.4): refused here,
+/// a card where it is replayed; it never restores the item.
+pub const PROJECT_IN_TRASH: &str =
+    "O projeto está na Lixeira. Restaure-o em Ajustes ▸ Lixeira antes de alterá-lo.";
+pub const CATEGORY_IN_TRASH: &str =
+    "A categoria está na Lixeira. Restaure-a em Ajustes ▸ Lixeira antes de alterá-la.";
+/// Refuses with `message` when the item `uid` of `kind` is in the Lixeira.
+pub(crate) fn require_out_of_trash(
+    conn: &Connection,
+    kind: Kind,
+    uid: &str,
+    message: &str,
+) -> Result<()> {
+    let inside: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trash WHERE kind=?1 AND uid=?2)",
+        params![kind.key(), uid],
+        |r| r.get(0),
+    )?;
+    ensure!(!inside, "{message}");
+    Ok(())
+}
+/// The passage of an old deletion turned into a move (RF10): derived from
+/// the uid of the change, so every replay of it gives the same one.
+pub(crate) fn converted_passage(change: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(format!("ponte-passagem-conv\n{change}").as_bytes())
+    )
+}
+/// The label a queued change of the Lixeira by uid keeps, with the name
+/// of its item as this library has it (the card of a restoration of an
+/// item purged elsewhere says it, §6.4).
+pub(crate) fn queue_label(
+    conn: &Connection,
+    mutation: &crate::intranet::IntranetMutation,
+) -> Option<String> {
+    use crate::intranet::IntranetMutation as M;
+    let (verb, kind, uid) = match mutation {
+        M::TrashByUid { kind, uid, .. } => ("Mover para a lixeira", kind, uid),
+        M::RestoreByUid { kind, uid, .. } => ("Restaurar da lixeira", kind, uid),
+        M::PurgeByUid { kind, uid, .. } => ("Apagar de vez da lixeira", kind, uid),
+        _ => return None,
+    };
+    let kind = Kind::parse(kind).ok()?;
+    let id = row_of_uid(conn, kind, uid).ok()??;
+    Some(format!("{verb}: {}", other_label(conn, kind, id).ok()?))
+}
 /// The uid of the local row `id` of a kind addressed by uid.
 pub fn uid_of_row(conn: &Connection, kind: Kind, id: i64) -> Result<Option<String>> {
     Ok(conn
@@ -1280,6 +1328,77 @@ impl Store {
             return replied(self.remote_mutate(&cfg, mutation)?, "excluir o item");
         }
         self.trash_item_as(target, &passage, None, false)
+    }
+    /// "Excluir" a project or a category (F6b): to the Lixeira by uid, with
+    /// the version the screen saw. `gone`: what to say when it is not here.
+    pub(crate) fn trash_by_uid(
+        &mut self,
+        kind: Kind,
+        uid: &str,
+        expected_version: Option<i64>,
+        gone: &str,
+    ) -> Result<()> {
+        let id = row_of_uid(&self.conn, kind, uid)?.context(gone.to_owned())?;
+        // A second click is refused here, never queued.
+        ensure!(
+            !contains(&self.conn, kind, id)?,
+            "O item já está na lixeira."
+        );
+        let passage = new_passage();
+        if let Some(cfg) = self.client_config()? {
+            let seen = match expected_version {
+                Some(v) => v,
+                None => seen_version(&self.conn, kind.key(), id)?,
+            };
+            let mutation = crate::intranet::IntranetMutation::TrashByUid {
+                kind: kind.key().to_owned(),
+                uid: uid.to_owned(),
+                expected_version: Some(seen),
+                passage,
+            };
+            self.remote_mutate(&cfg, mutation)?;
+            return Ok(());
+        }
+        self.trash_item_as(Target { kind, id }, &passage, expected_version, false)
+            .map(|_| ())
+    }
+    /// An old deletion of a project or a category (`DeleteProject`,
+    /// `DeleteCategory`) still queued from before 0.54 (RF10), met by the
+    /// executor after its receipt, its proofs and its resolution: it becomes
+    /// a move with the same change uid and a passage derived from it. Its
+    /// expected version is checked by the move (a card when it differs); an
+    /// item already in the Lixeira takes the passage as an alias; an item
+    /// purged already is done, nothing recreated.
+    pub(crate) fn old_delete_as_trash(
+        &mut self,
+        kind: Kind,
+        uid: &str,
+        expected_version: Option<i64>,
+    ) -> Result<()> {
+        let Some(id) = row_of_uid(&self.conn, kind, uid)? else {
+            return Ok(());
+        };
+        // Replayed on a copy of format 8, where these kinds have no Lixeira
+        // (§6.3): the effect it had there before.
+        if crate::intranet::passages_unknown() {
+            return match kind {
+                Kind::Project => self.delete_project_as_before(uid, expected_version),
+                _ => self.delete_category_as_before(uid, expected_version),
+            };
+        }
+        let change = crate::intranet::replayed_change_uid()
+            .unwrap_or_else(|| format!("{}:{uid}", kind.key()));
+        let passage = converted_passage(&change);
+        self.trash_item_as(Target { kind, id }, &passage, expected_version, true)
+            .map(|_| ())
+    }
+    /// The passage of the stay of the item `uid` of `kind` in the Lixeira
+    /// (the "Desfazer" of the phone names it).
+    pub fn trash_passage_of(&self, kind: Kind, uid: &str) -> Result<Option<String>> {
+        Ok(match row_of_uid(&self.conn, kind, uid)? {
+            Some(id) => stay(&self.conn, kind, id)?.map(|(passage, _)| passage),
+            None => None,
+        })
     }
     /// The move with `passage` (none before 0.54: the passage of legacy). A
     /// change from elsewhere that finds the item in the Lixeira is done

@@ -158,16 +158,16 @@ fn task_titled(store: &Store, title: &str) -> Task {
         .collect::<Result<_, _>>()
         .unwrap();
     rows.into_iter()
-        .map(|b| {
-            serde_json::from_slice::<Task>(&crate::protection::unseal(&b).unwrap()).unwrap()
-        })
+        .map(|b| serde_json::from_slice::<Task>(&crate::protection::unseal(&b).unwrap()).unwrap())
         .find(|t| t.title == title)
         .unwrap_or_else(|| panic!("sem a tarefa {title}"))
 }
 
-/// Uma exclusão feita antes da atualização, ainda na fila deste aparelho.
+/// Uma exclusão feita antes da atualização, ainda na fila deste aparelho,
+/// com as provas que a 0.53 já capturava.
 fn queue_old(store: &Store, mutation: IntranetMutation) -> String {
     let uid = uuid::Uuid::new_v4().simple().to_string();
+    let refs = crate::idrefs::Refs::capture(&store.conn, &mutation, None).unwrap();
     let entry = OutboxEntry {
         id: 0,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -179,7 +179,7 @@ fn queue_old(store: &Store, mutation: IntranetMutation) -> String {
         created: Vec::new(),
         attempted: false,
         idents: Vec::new(),
-        refs: None,
+        refs,
         leaves: None,
     };
     store
@@ -274,7 +274,10 @@ fn f6_project_purge_after_delete_frees_tasks_and_marks_the_uid() {
     task_in(&mut c, "Tarefa", &p, std::slice::from_ref(&k));
     c.delete_project(&p).unwrap();
     c.delete_category(&k).unwrap();
-    let (tp, tk) = (target(&c, Kind::Project, &p), target(&c, Kind::Category, &k));
+    let (tp, tk) = (
+        target(&c, Kind::Project, &p),
+        target(&c, Kind::Category, &k),
+    );
     c.purge_trash_item(tp).unwrap();
     c.purge_trash_item(tk).unwrap();
     let t = task_titled(&c, "Tarefa");
@@ -319,7 +322,8 @@ fn f6_project_purge_restored_elsewhere() {
     }
     let said = reasons(&w.b);
     assert!(
-        said.iter().any(|r| r.contains(crate::trash::PURGE_RESTORED)),
+        said.iter()
+            .any(|r| r.contains(crate::trash::PURGE_RESTORED)),
         "{said:?}"
     );
 }
@@ -340,13 +344,12 @@ fn f6_edit_of_project_or_category_in_the_lixeira_is_refused() {
     edit.name = "Projeto P, alterado".into();
     let error = w.a.save_project(&edit).unwrap_err().to_string();
     assert!(error.contains("Lixeira"), "{error}");
-    let mut kedit = w
-        .a
-        .list_categories()
-        .unwrap()
-        .into_iter()
-        .find(|c| c.uid == k)
-        .unwrap();
+    let mut kedit =
+        w.a.list_categories()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.uid == k)
+            .unwrap();
     kedit.name = "Categoria K, alterada".into();
     let error = w.a.save_category(&kedit).unwrap_err().to_string();
     assert!(error.contains("Lixeira"), "{error}");
@@ -438,7 +441,10 @@ fn f6_category_trash_hides_chip_and_restore_brings_back() {
             .unwrap()
             .iter()
             .any(|c| c.uid == k));
-        assert_eq!(task_titled(store, "Tarefa marcada").categories, vec![k.clone()]);
+        assert_eq!(
+            task_titled(store, "Tarefa marcada").categories,
+            vec![k.clone()]
+        );
         let doc = store.list_documents("").unwrap()[0].id;
         assert_eq!(
             store.load_work_context(doc).unwrap().categories,
@@ -455,7 +461,10 @@ fn f6_category_trash_hides_chip_and_restore_brings_back() {
             .unwrap()
             .iter()
             .any(|c| c.uid == k));
-        assert_eq!(task_titled(store, "Tarefa marcada").categories, vec![k.clone()]);
+        assert_eq!(
+            task_titled(store, "Tarefa marcada").categories,
+            vec![k.clone()]
+        );
         assert!(cards(store).is_empty(), "{:?}", reasons(store));
     }
 }
@@ -613,7 +622,10 @@ fn f6_team_old_queue_delete_project_becomes_trash() {
     let vp = t.client.project_version(&p).unwrap();
     let up = queue_old(&t.client, old_delete_project(&p, vp));
     t.client.sync_from_host(false).unwrap();
-    assert!(trashed(&t.host, Kind::Project, &p), "na Lixeira do principal");
+    assert!(
+        trashed(&t.host, Kind::Project, &p),
+        "na Lixeira do principal"
+    );
     assert_eq!(stay(&t.host, Kind::Project, &p).0, converted(&up));
     assert!(trashed(&t.client, Kind::Project, &p));
     assert!(cards(&t.client).is_empty(), "{:?}", reasons(&t.client));
@@ -682,4 +694,39 @@ fn f6_format_8_copy_with_projects_in_the_lixeira_says_what_to_do() {
     assert!(error.contains("projetos ou categorias"), "{error}");
     assert!(error.contains("Lixeira"), "{error}");
     assert!(!path.exists(), "nada gravado");
+}
+
+/// "Excluir" e, em seguida, "Apagar de vez" (o que "Excluir" fazia antes da
+/// F6b), para os testes de antes que tratam do item apagado.
+/// Numa pasta ainda de formato 8 (sem Lixeira para esses tipos), a
+/// exclusão antiga, como a 0.53 a fazia.
+pub(crate) fn delete_for_good(store: &mut Store, kind: Kind, uid: &str) {
+    let moved = match kind {
+        Kind::Project => store.delete_project(uid),
+        _ => store.delete_category(uid),
+    };
+    if let Err(error) = moved {
+        assert_eq!(error.to_string(), crate::intranet::FOLDER_NOT_LEVEL_3);
+        let (uid, expected_version) = (uid.to_owned(), None);
+        crate::f2a_parity::old_delete(
+            store,
+            match kind {
+                Kind::Project => IntranetMutation::DeleteProject {
+                    uid,
+                    expected_version,
+                },
+                _ => IntranetMutation::DeleteCategory {
+                    uid,
+                    expected_version,
+                },
+            },
+        );
+        return;
+    }
+    // Um cliente de equipe vê a Lixeira do principal depois de sincronizar.
+    if store.load_intranet_config().unwrap().mode == IntranetMode::Client {
+        store.sync_from_host(false).unwrap();
+    }
+    let target = target(store, kind, uid);
+    store.purge_trash_item(target).unwrap();
 }

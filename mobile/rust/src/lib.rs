@@ -1475,7 +1475,9 @@ fn project_error(error: anyhow::Error) -> anyhow::Error {
     let text = format!("{error:#}");
     if text.starts_with(ponteproj::intranet::EDIT_CONFLICT) {
         anyhow::anyhow!(PROJECT_CHANGED)
-    } else if text.starts_with("Projeto não encontrado") {
+    } else if text.starts_with("Projeto não encontrado")
+        || text.starts_with(ponteproj::trash::PROJECT_IN_TRASH)
+    {
         anyhow::anyhow!(PROJECT_GONE)
     } else {
         error
@@ -1505,7 +1507,7 @@ fn save_project(store: &mut Store, input: &Value) -> Result<Value> {
     let mut project = if uid.is_empty() {
         ponteproj::projects::Project::default()
     } else {
-        store.get_project(&uid)?.context(PROJECT_GONE)?
+        live_project(store, &uid)?
     };
     let text = |key: &str| input[key].as_str().map(str::to_owned);
     if let Some(name) = text("name") {
@@ -1549,13 +1551,19 @@ fn save_project(store: &mut Store, input: &Value) -> Result<Value> {
     }))
 }
 
-/// Deletes a project; its tasks stay, with no project (`released` tells how
-/// many).
+/// The project `uid` out of the Lixeira: one in it is gone for the phone,
+/// which has no Lixeira (F6b).
+fn live_project(store: &Store, uid: &str) -> Result<ponteproj::projects::Project> {
+    store.list_projects_active()?.into_iter().find(|p| p.uid == uid).context(PROJECT_GONE)
+}
+
+/// "Excluir" a project: it goes to the Lixeira (F6b) and its tasks keep it.
+/// Answers `{trashed, passage}`; the passage is what the "Desfazer" names.
 fn delete_project(store: &mut Store, uid: &str) -> Result<Value> {
-    store.get_project(uid)?.context(PROJECT_GONE)?;
-    let released = store.project_tasks(uid)?.len();
+    live_project(store, uid)?;
     store.delete_project(uid).map_err(project_error)?;
-    Ok(json!({ "released": released }))
+    let passage = store.trash_passage_of(ponteproj::trash::Kind::Project, uid)?;
+    Ok(json!({ "trashed": true, "passage": passage.unwrap_or_default() }))
 }
 
 #[no_mangle]
@@ -5861,8 +5869,16 @@ mod tests {
         assert!(create_task(&mut store, &json!({"title": "Ruim", "project_uid": "abc"})).is_err());
         assert!(create_task(&mut store, &json!({"title": "Ruim", "project_uid": 5})).is_err());
 
-        // Deleting moves it to the Lixeira (F6b): the tasks keep it, and the
-        // passage is told for the "Desfazer".
+        // Deleting moves it to the Lixeira (F6b), which exists only in a
+        // folder of level 3: the library joins one first. The tasks keep the
+        // project, and the passage is told for the "Desfazer".
+        promote_on();
+        let drive = dir.0.join("drive").join("ponte-sync.ponte");
+        std::fs::create_dir_all(drive.parent().unwrap()).unwrap();
+        let mut cfg = store.load_intranet_config().unwrap();
+        cfg.folder_files = vec![drive.display().to_string()];
+        store.save_intranet_config(&cfg).unwrap();
+        store.sync_with_folders(&cfg, KEY, false, &ponteproj::ai::Reporter::silent()).unwrap();
         let gone = delete_project(&mut store, &uid).unwrap();
         assert_eq!(gone["trashed"], true);
         assert_eq!(gone["passage"].as_str().unwrap().len(), 32);
@@ -6597,8 +6613,12 @@ mod tests {
     fn the_projects_of_the_computer_reach_the_phone_and_the_phone_changes_reach_back() {
         let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _reset = ResetHolidays;
+        // A folder of level 3: the Lixeira of projects exists only there.
+        promote_on();
         let dir = Dir::new();
-        let (mut computer, drive, _) = first_transport(&dir.0);
+        let (mut computer, named, _) = first_transport(&dir.0);
+        // The copy lives at the destination of level 3.
+        let drive = named.with_file_name("ponte-sync-g3.ponte");
         let project = computer
             .save_project(&ponteproj::projects::Project::new("Reforma"))
             .unwrap();
@@ -6610,7 +6630,8 @@ mod tests {
         let reporter = ponteproj::ai::Reporter::silent();
         computer.sync_with_folders(&cfg, KEY, false, &reporter).unwrap();
 
-        let work = dir.0.join("work.ponte");
+        let work = dir.0.join("trabalho").join("ponte-sync-g3.ponte");
+        std::fs::create_dir_all(work.parent().unwrap()).unwrap();
         std::fs::copy(&drive, &work).unwrap();
         let work_s = work.display().to_string();
         let mut phone = open(&dir.0, "celular.sqlite3", "Celular de teste");

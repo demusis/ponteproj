@@ -680,8 +680,9 @@ impl Store {
         let tasks = self.list_tasks()?;
         let projections = crate::projection::project(&tasks);
         let risks = risk::deliveries_at_risk_with(&tasks, today, &projections);
+        // A project in the Lixeira is not listed (RF7).
         Ok(self
-            .list_projects()?
+            .list_projects_active()?
             .into_iter()
             .map(|project| ProjectOverview {
                 progress: progress(&project.uid, &tasks, today),
@@ -766,7 +767,17 @@ impl Store {
             // Applied from another computer (see `save_project_applied`).
             project.validate_applied()?;
         }
+        // An edit never brings a project back from the Lixeira (§6.4).
+        let in_trash = |conn: &Connection| {
+            crate::trash::require_out_of_trash(
+                conn,
+                crate::trash::Kind::Project,
+                &project.uid,
+                crate::trash::PROJECT_IN_TRASH,
+            )
+        };
         if let Some(cfg) = self.client_config()? {
+            in_trash(&self.conn)?;
             self.ensure_host_stores_projects(&cfg)?;
             // The rules are checked here first, so a refusal is told now and
             // not found in the queue of changes later.
@@ -783,6 +794,7 @@ impl Store {
         let actor = self.active_actor();
         let timestamp = now_stamp();
         let tx = crate::storage::write_tx(&self.conn)?;
+        in_trash(&tx)?;
         let all = read_all(&tx)?;
         check_unique(&all, &project, enforce_max)?;
         let previous = all.iter().find(|p| p.uid == project.uid);
@@ -837,8 +849,8 @@ impl Store {
         Ok(stored)
     }
 
-    /// Deletes a project. Its tasks are NOT deleted: they go back to no
-    /// project, in the same transaction.
+    /// "Excluir" a project: it goes to the Lixeira (F6b). Its tasks keep it,
+    /// and lose it only when it is purged (RF7).
     pub fn delete_project(&mut self, uid: &str) -> Result<()> {
         let version = self.project_version(uid).ok().filter(|v| *v > 0);
         self.delete_project_checked(uid, version)
@@ -850,23 +862,29 @@ impl Store {
         expected_version: Option<i64>,
     ) -> Result<()> {
         ensure!(valid_uid(uid), "A identificação do projeto é inválida.");
+        // Told now, in every mode: a project this library does not have.
+        ensure!(
+            self.project_exists(uid),
+            "Projeto não encontrado (já apagado?)."
+        );
         if let Some(cfg) = self.client_config()? {
-            // Told now, in every mode: a project this library does not have
-            // (deleted elsewhere already) has nothing to delete here.
-            ensure!(
-                self.project_exists(uid),
-                "Projeto não encontrado (já apagado?)."
-            );
             self.ensure_host_stores_projects(&cfg)?;
-            self.remote_mutate(
-                &cfg,
-                IntranetMutation::DeleteProject {
-                    uid: uid.to_owned(),
-                    expected_version,
-                },
-            )?;
-            return Ok(());
         }
+        self.trash_by_uid(
+            crate::trash::Kind::Project,
+            uid,
+            expected_version,
+            "Projeto não encontrado (já apagado?).",
+        )
+    }
+
+    /// An old deletion replayed on a copy where the Lixeira of a project
+    /// does not exist (format 8, §6.3): the effect it had before 0.54.
+    pub(crate) fn delete_project_as_before(
+        &mut self,
+        uid: &str,
+        expected_version: Option<i64>,
+    ) -> Result<()> {
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let project = read_all(&tx)?
@@ -874,7 +892,6 @@ impl Store {
             .find(|p| p.uid == uid)
             .context("Projeto não encontrado (já apagado?).")?;
         tx.execute("DELETE FROM projects WHERE uid=?1", [uid])?;
-        tx.execute("DELETE FROM trash WHERE kind='project' AND uid=?1", [uid])?;
         // Tasks in the trash cannot be edited and are left as they are: the
         // uid they keep means nothing once the project is gone, and a task
         // read from the library never shows it.

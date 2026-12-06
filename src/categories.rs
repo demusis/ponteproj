@@ -543,7 +543,17 @@ impl Store {
             category.uid = new_uid();
         }
         category.validate()?;
+        // An edit never brings a category back from the Lixeira (§6.4).
+        let in_trash = |conn: &Connection| {
+            crate::trash::require_out_of_trash(
+                conn,
+                crate::trash::Kind::Category,
+                &category.uid,
+                crate::trash::CATEGORY_IN_TRASH,
+            )
+        };
         if let Some(cfg) = self.client_config()? {
+            in_trash(&self.conn)?;
             self.ensure_host_stores_categories(&cfg)?;
             // The rules are checked here first, so a refusal is told now and
             // not found in the queue of changes later.
@@ -560,6 +570,7 @@ impl Store {
         let actor = self.active_actor();
         let timestamp = now_stamp();
         let tx = crate::storage::write_tx(&self.conn)?;
+        in_trash(&tx)?;
         let all = read_all(&tx)?;
         check_unique(&all, &category, enforce_max)?;
         let previous = all.iter().find(|c| c.uid == category.uid);
@@ -625,7 +636,8 @@ impl Store {
         self.save_category_checked(&category, version)
     }
 
-    /// Deletes a category and takes it off every task and document that has it.
+    /// "Excluir" a category: it goes to the Lixeira (F6b). Tasks and
+    /// documents keep it, and lose it only when it is purged (RF7).
     pub fn delete_category(&mut self, uid: &str) -> Result<()> {
         let version = self.category_version(uid).ok().filter(|v| *v > 0);
         self.delete_category_checked(uid, version)
@@ -639,15 +651,22 @@ impl Store {
         ensure!(valid_uid(uid), "A identificação da categoria é inválida.");
         if let Some(cfg) = self.client_config()? {
             self.ensure_host_stores_categories(&cfg)?;
-            self.remote_mutate(
-                &cfg,
-                IntranetMutation::DeleteCategory {
-                    uid: uid.to_owned(),
-                    expected_version,
-                },
-            )?;
-            return Ok(());
         }
+        self.trash_by_uid(
+            crate::trash::Kind::Category,
+            uid,
+            expected_version,
+            "Categoria não encontrada (já apagada?).",
+        )
+    }
+
+    /// An old deletion replayed on a copy where the Lixeira of a category
+    /// does not exist (format 8, §6.3): the effect it had before 0.54.
+    pub(crate) fn delete_category_as_before(
+        &mut self,
+        uid: &str,
+        expected_version: Option<i64>,
+    ) -> Result<()> {
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let category = read_all(&tx)?
@@ -655,7 +674,6 @@ impl Store {
             .find(|c| c.uid == uid)
             .context("Categoria não encontrada (já apagada?).")?;
         tx.execute("DELETE FROM categories WHERE uid=?1", [uid])?;
-        tx.execute("DELETE FROM trash WHERE kind='category' AND uid=?1", [uid])?;
         // Items in the trash cannot be edited and are left as they are.
         let tasks = tx
             .prepare("SELECT t.id,t.payload FROM tasks t WHERE NOT EXISTS(SELECT 1 FROM trash x WHERE x.kind='task' AND x.item_id=t.id) AND NOT EXISTS(SELECT 1 FROM trash x WHERE x.kind='document' AND x.item_id=t.document_id)")?
@@ -825,7 +843,7 @@ mod tests {
                 .archived
         );
         // Delete.
-        store.delete_category(&other.uid).unwrap();
+        crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Category, &other.uid);
         assert_eq!(store.list_categories().unwrap().len(), 1);
         assert!(store
             .delete_category(&other.uid)
@@ -932,7 +950,7 @@ mod tests {
         let usage = store.category_usage().unwrap();
         assert_eq!(usage[&a.uid], (2, 1));
         assert_eq!(usage[&b.uid], (1, 1));
-        store.delete_category(&a.uid).unwrap();
+        crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Category, &a.uid);
         assert_eq!(categories_of_task(&store, first), uids(&[&b]));
         assert!(categories_of_task(&store, second).is_empty());
         assert_eq!(store.document_categories(document).unwrap(), uids(&[&b]));
@@ -1088,7 +1106,7 @@ mod tests {
         assert_eq!(a.document_categories(document).unwrap(), uids(&[&extra]));
 
         // A deletes one: it leaves the task on both computers.
-        a.delete_category(&contract.uid).unwrap();
+        crate::f6b_tests::delete_for_good(&mut a, crate::trash::Kind::Category, &contract.uid);
         sync(&mut a);
         sync(&mut b);
         assert_eq!(b.list_categories().unwrap().len(), 2);
@@ -1144,7 +1162,7 @@ mod tests {
             client.category_version(&created.uid).unwrap(),
             host.category_version(&created.uid).unwrap()
         );
-        client.delete_category(&created.uid).unwrap();
+        crate::f6b_tests::delete_for_good(&mut client, crate::trash::Kind::Category, &created.uid);
         assert!(host.list_categories().unwrap().is_empty());
         assert!(categories_of_task(&host, id).is_empty());
         assert!(host.document_categories(document).unwrap().is_empty());
@@ -1428,7 +1446,7 @@ mod tests {
     fn deleting_a_category_already_deleted_is_not_a_conflict_when_applied() {
         let (_dir, mut host, _cfg, _document) = host_with_document();
         let made = make(&mut host, "Prazo");
-        host.delete_category(&made.uid).unwrap();
+        crate::f6b_tests::delete_for_good(&mut host, crate::trash::Kind::Category, &made.uid);
         host.execute_mutation(
             "Servidor B",
             IntranetMutation::DeleteCategory {

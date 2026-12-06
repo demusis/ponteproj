@@ -214,10 +214,20 @@ pub(crate) fn every_variant(store: &mut Store, tag: &str) {
         .uid;
     store.delete_resource_use(&spare_use, None).unwrap();
     store.delete_resource(&spare_resource, None).unwrap();
-    store
-        .delete_category_checked(&spare_category, None)
-        .unwrap();
-    store.delete_project_checked(&spare_project, None).unwrap();
+    old_delete(
+        store,
+        IntranetMutation::DeleteCategory {
+            uid: spare_category,
+            expected_version: None,
+        },
+    );
+    old_delete(
+        store,
+        IntranetMutation::DeleteProject {
+            uid: spare_project,
+            expected_version: None,
+        },
+    );
     // SaveSetting.
     store.set_library_setting("holidays", "uf SP\n").unwrap();
     // RestoreItem, TrashItem again, PurgeTrash.
@@ -242,6 +252,15 @@ pub(crate) fn every_variant(store: &mut Store, tag: &str) {
     );
     let gone = store.import_capture(&extra).unwrap().document_id;
     store.delete_document(gone).unwrap();
+}
+
+/// An old deletion (`DeleteCategory`, `DeleteProject`) as a Ponte before
+/// 0.54 queued it, with the effect it had: since F6b "Excluir" moves to the
+/// Lixeira and no product path makes them.
+pub(crate) fn old_delete(store: &mut Store, mutation: IntranetMutation) {
+    let _old = crate::intranet::Flag::set(&crate::intranet::PASSAGES_UNKNOWN, true);
+    let cfg = store.load_intranet_config().unwrap();
+    store.remote_mutate(&cfg, mutation).unwrap();
 }
 
 /// The variants the script makes: those of 0.51, whose published content it

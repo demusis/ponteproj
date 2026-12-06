@@ -936,30 +936,33 @@ fn rev3_the_next_save_never_overflows() {
     }
 }
 
-/// Review 3: a creation merged with later edits and then with its deletion
-/// is queued as a deletion without `leaves` (the item is gone; the file of
-/// format 8 stays the one 0.51 writes).
+/// Review 3: a deletion never carries `leaves` (the item is gone; the file
+/// of format 8 stays the one 0.51 writes). Since F6b "Excluir" a project is
+/// a move to the Lixeira; an old deletion still queued keeps the rule.
 #[test]
 fn rev3_a_deletion_never_carries_leaves() {
+    let old = crate::intranet::IntranetMutation::DeleteProject {
+        uid: "a".repeat(32),
+        expected_version: Some(3),
+    };
+    assert_eq!(crate::intranet::sound_leaves(&old, Some(5)), None);
     let mut p = pair();
     let project =
         p.a.save_project(&crate::projects::Project::new("Projeto efêmero"))
             .unwrap();
     let held = p.a.project_version(&project.uid).unwrap();
-    let mut edited = project.clone();
-    edited.objective = "um".into();
-    p.a.save_project_checked(&edited, Some(held)).unwrap();
-    let held = p.a.project_version(&project.uid).unwrap();
     p.a.delete_project_checked(&project.uid, Some(held))
         .unwrap();
     let queue = p.a.list_offline_outbox().unwrap();
-    let entry = queue
-        .iter()
-        .find(|e| {
-            matches!(&e.mutation, crate::intranet::IntranetMutation::DeleteProject { uid, .. } if *uid == project.uid)
-        })
-        .expect("the deletion is queued");
-    assert_eq!(entry.leaves, None);
+    assert!(queue.iter().any(|e| {
+        matches!(&e.mutation, crate::intranet::IntranetMutation::TrashByUid { uid, .. } if *uid == project.uid)
+    }));
+    assert!(!queue.iter().any(|e| {
+        matches!(
+            &e.mutation,
+            crate::intranet::IntranetMutation::DeleteProject { .. }
+        )
+    }));
     sync(&mut p.a);
-    assert!(p.a.get_project(&project.uid).unwrap().is_none());
+    assert!(p.a.list_projects_active().unwrap().is_empty());
 }

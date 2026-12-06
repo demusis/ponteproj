@@ -89,7 +89,7 @@ fn projects_are_created_renamed_archived_and_deleted() {
     );
 
     // Delete.
-    store.delete_project(&reform.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Project, &reform.uid);
     assert_eq!(names(&store), ["Análise"]);
     assert!(store
         .delete_project(&reform.uid)
@@ -204,7 +204,7 @@ fn versions_refuse_a_stale_edit_and_a_deleted_project_is_not_brought_back() {
         store.get_project(&project.uid).unwrap().unwrap().assignee,
         "Ana"
     );
-    store.delete_project(&project.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Project, &project.uid);
     // An edit made from an older view of it does not resurrect it.
     for version in [None, Some(v2)] {
         let error = store
@@ -315,7 +315,7 @@ fn deleting_a_project_keeps_its_tasks_with_no_project() {
             id: trashed,
         })
         .unwrap();
-    store.delete_project(&a.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Project, &a.uid);
     assert_eq!(names(&store), ["B"]);
     for id in [one, two] {
         assert!(stored(&store, id).project_uid.is_empty());
@@ -548,7 +548,7 @@ fn the_shared_folder_carries_projects_and_their_tasks_both_ways() {
 
     // A deletes a project: it leaves the tasks on both computers, and the
     // tasks stay.
-    a.delete_project(&extra.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut a, crate::trash::Kind::Project, &extra.uid);
     sync(&mut a);
     sync(&mut b);
     assert_eq!(names(&b), ["Reforma geral"]);
@@ -567,7 +567,7 @@ fn a_project_deleted_elsewhere_is_not_brought_back_and_its_late_tasks_lose_it() 
     sync(&mut b);
     // B works offline: edits the project A deletes, and files a new task in
     // it and another in a project that stays.
-    a.delete_project(&gone.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut a, crate::trash::Kind::Project, &gone.uid);
     sync(&mut a);
     let mut edit = b.get_project(&gone.uid).unwrap().unwrap();
     edit.assignee = "Beto".into();
@@ -724,7 +724,7 @@ fn a_client_changes_projects_through_the_main_computer() {
         client.project_version(&created.uid).unwrap(),
         host.project_version(&created.uid).unwrap()
     );
-    client.delete_project(&created.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut client, crate::trash::Kind::Project, &created.uid);
     assert!(host.list_projects().unwrap().is_empty());
     // The task stays, with no project, on the host and on the client.
     assert!(stored(&host, id).project_uid.is_empty());
@@ -754,21 +754,16 @@ fn a_client_working_offline_queues_its_project_changes_in_order() {
     edit.assignee = "Ana".into();
     client.save_project(&edit).unwrap();
     client.delete_project(&created.uid).unwrap();
-    assert!(client.list_projects().unwrap().is_empty());
-    assert!(stored(&client, id).project_uid.is_empty());
-    // The delete takes the place of the offline edits of the same project
-    // (as for categories); the task queued after it follows it.
+    // "Excluir" is a move to the Lixeira (F6b): the task keeps the project,
+    // and the move is queued by uid after the edit, never the old deletion.
+    assert_eq!(stored(&client, id).project_uid, created.uid);
     let outbox = client.list_offline_outbox().unwrap();
     assert!(outbox
         .iter()
-        .any(|e| matches!(e.mutation, IntranetMutation::DeleteProject { .. })));
+        .any(|e| matches!(e.mutation, IntranetMutation::TrashByUid { .. })));
     assert!(!outbox
         .iter()
-        .any(|e| matches!(e.mutation, IntranetMutation::SaveProject { .. })));
-    assert!(matches!(
-        outbox.last().unwrap().mutation,
-        IntranetMutation::SaveTask { .. }
-    ));
+        .any(|e| matches!(e.mutation, IntranetMutation::DeleteProject { .. })));
 }
 
 fn old_request(mutation: IntranetMutation) -> RpcRequest {
@@ -887,7 +882,7 @@ fn applying_a_project_with_a_taken_name_renames_it_and_ignores_the_limit() {
 fn deleting_a_project_already_deleted_is_not_a_conflict_when_applied() {
     let (_dir, mut host, _cfg, _server, _client) = host_with_server();
     let made = make(&mut host, "Prazo");
-    host.delete_project(&made.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut host, crate::trash::Kind::Project, &made.uid);
     host.execute_mutation(
         "Servidor B",
         IntranetMutation::DeleteProject {
@@ -958,7 +953,7 @@ fn a_schema_20_mirror_with_the_higher_revision_does_not_erase_the_projects_of_a_
     let mut a = Store::open(&dir.path().join("a.sqlite3")).unwrap();
     let kept = make(&mut a, "Reforma");
     let gone = make(&mut a, "Apagado");
-    a.delete_project(&gone.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut a, crate::trash::Kind::Project, &gone.uid);
     a.save_intranet_config(&folder_config("Servidor A", &files(&[&f1])))
         .unwrap();
     // A library with its own items joining a folder is asked first (and,
@@ -1070,7 +1065,7 @@ fn a_pending_delete_is_not_undone_by_the_older_copy_of_a_project_grafted_from_th
     assert_eq!(a.project_version(&project.uid).unwrap(), 2);
     let guard = dir.path().join("a.sqlite3-guarda.ponte");
     let _ = std::fs::remove_file(guard);
-    a.delete_project(&project.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut a, crate::trash::Kind::Project, &project.uid);
     assert!(a.list_projects().unwrap().is_empty());
     // The folder A wrote is now seen as a copy of the old format with the
     // higher revision; the donor still holds the project at version 1.

@@ -7393,7 +7393,7 @@ mod rev5_tests {
         let id = store.save_task(&task).unwrap();
         let mut panel = TaskPanel::default();
         assert!(panel.open_task(&get(&store, id), &store));
-        store.delete_category(&category.uid).unwrap();
+        crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Category, &category.uid);
         panel.set_draft_title("revisada");
         let error = panel.save_draft(&mut store).unwrap_err();
         assert!(error.contains("categoria"), "{error}");
@@ -7419,7 +7419,7 @@ mod rev5_tests {
         let id = store.save_task(&task).unwrap();
         let mut panel = TaskPanel::default();
         assert!(panel.open_task(&get(&store, id), &store));
-        store.delete_project(&project.uid).unwrap();
+        crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Project, &project.uid);
         panel.set_draft_title("revisada");
         let error = panel.save_draft(&mut store).unwrap_err();
         assert!(error.contains("projeto"), "{error}");

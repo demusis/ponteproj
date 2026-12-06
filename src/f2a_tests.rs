@@ -6,7 +6,7 @@
 #![allow(clippy::all)]
 
 use crate::idents::{test_support, Rekeyed, SlotIdent};
-use crate::intranet::{IntranetConfig, IntranetMode, OutboxEntry};
+use crate::intranet::{IntranetConfig, IntranetMode, IntranetMutation, OutboxEntry};
 use crate::storage::Store;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1262,8 +1262,20 @@ fn f2a_behaviour_unchanged() {
     crate::f2a_parity::every_variant(&mut p.a, "a");
     p.a.delete_resource_use(&shared_use, None).unwrap();
     p.a.delete_resource(&shared_resource, None).unwrap();
-    p.a.delete_category_checked(&shared_category, None).unwrap();
-    p.a.delete_project_checked(&shared_project, None).unwrap();
+    crate::f2a_parity::old_delete(
+        &mut p.a,
+        IntranetMutation::DeleteCategory {
+            uid: shared_category.clone(),
+            expected_version: None,
+        },
+    );
+    crate::f2a_parity::old_delete(
+        &mut p.a,
+        IntranetMutation::DeleteProject {
+            uid: shared_project.clone(),
+            expected_version: None,
+        },
+    );
     assert_invariants(&p.a, "A, depois de preencher");
     let queued_a = outbox(&p.a);
     assert!(queued_a.len() > 10);

@@ -719,7 +719,7 @@ fn an_interrupted_section_whose_project_was_deleted_is_missing_in_the_dry_run_an
     );
     stop_failing(&store);
     let first = project_named(&store, PROJECT).expect("the first was created");
-    store.delete_project(&first.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Project, &first.uid);
 
     let dry = run(&mut store, &plan, true);
     assert_eq!(dry["project_results"][0]["state"], "missing", "{dry}");
@@ -750,7 +750,7 @@ fn an_interrupted_section_whose_category_was_deleted_is_refused_alike_by_the_dry
     assert!(said.contains("falha simulada"), "{said}");
     stop_failing(&store);
     let first = category_named(&store, "Fornecedores").expect("the first was created");
-    store.delete_category(&first.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Category, &first.uid);
     let before = traces(&store);
 
     let dry = store
@@ -776,7 +776,7 @@ fn a_pending_task_in_a_deleted_project_of_the_plan_is_refused() {
     assert!(said.contains("falha simulada"), "{said}");
     stop_failing(&store);
     let project = project_named(&store, PROJECT).unwrap();
-    store.delete_project(&project.uid).unwrap();
+    crate::f6b_tests::delete_for_good(&mut store, crate::trash::Kind::Project, &project.uid);
     let before = traces(&store);
     let said = refusal(&mut store, &project_only_plan());
     assert!(said.contains("tasks[2].project"), "{said}");

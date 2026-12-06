@@ -1272,6 +1272,34 @@ thread_local! {
     /// expects found) takes it.
     static REPLAY_LEAVES: std::cell::RefCell<Option<LeavesFloor>> =
         const { std::cell::RefCell::new(None) };
+    /// The uid of the queued change being replayed (an old deletion turned
+    /// into a move derives its passage from it, RF10).
+    static REPLAY_UID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The uid of the change [`replaying_change`] is replaying, if any.
+pub(crate) fn replayed_change_uid() -> Option<String> {
+    REPLAY_UID.with(|cell| cell.borrow().clone())
+}
+
+/// [`replaying_to`] of the queued change `uid`, which the executor can ask
+/// for ([`replayed_change_uid`]) while it runs.
+pub(crate) fn replaying_change<T>(
+    uid: &str,
+    mutation: &IntranetMutation,
+    leaves: Option<i64>,
+    replay: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            REPLAY_UID.with(|cell| cell.borrow_mut().take());
+        }
+    }
+    let _clear = Clear;
+    REPLAY_UID.with(|cell| *cell.borrow_mut() = (!uid.is_empty()).then(|| uid.to_owned()));
+    replaying_to(mutation, leaves, replay)
 }
 
 /// Runs `replay` (the replay of a queued change) so that the change leaves
@@ -4807,15 +4835,12 @@ impl Store {
             } => self
                 .save_category_applied(&category, expected_version)
                 .map(|_| MutationReply::Unit),
-            // Deleted already (two computers deleted it offline): nothing to do.
-            IntranetMutation::DeleteCategory { uid, .. } if !self.category_exists(&uid) => {
-                Ok(MutationReply::Unit)
-            }
+            // An old deletion (RF10): a move to the Lixeira.
             IntranetMutation::DeleteCategory {
                 uid,
                 expected_version,
             } => self
-                .delete_category_checked(&uid, expected_version)
+                .old_delete_as_trash(TrashKind::Category, &uid, expected_version)
                 .map(|()| MutationReply::Unit),
             IntranetMutation::SaveProject {
                 project,
@@ -4823,15 +4848,11 @@ impl Store {
             } => self
                 .save_project_applied(&project, expected_version)
                 .map(|_| MutationReply::Unit),
-            // Deleted already (two computers deleted it offline): nothing to do.
-            IntranetMutation::DeleteProject { uid, .. } if !self.project_exists(&uid) => {
-                Ok(MutationReply::Unit)
-            }
             IntranetMutation::DeleteProject {
                 uid,
                 expected_version,
             } => self
-                .delete_project_checked(&uid, expected_version)
+                .old_delete_as_trash(TrashKind::Project, &uid, expected_version)
                 .map(|()| MutationReply::Unit),
             IntranetMutation::SaveSetting { key, value, seed } => self
                 .save_setting_applied(&key, &value, seed)
@@ -8202,7 +8223,7 @@ impl Store {
                         plain_edit_conflict(mutation, base.as_ref(), &store).and_then(|_| {
                             // Saves merged into it leave the item where
                             // they left it where they were made.
-                            match replaying_to(mutation, entry.leaves, || {
+                            match replaying_change(&entry.uid, mutation, entry.leaves, || {
                                 store.execute_carrying(
                                     &entry.actor,
                                     mutation.clone(),
@@ -8624,7 +8645,7 @@ impl Store {
                             // it gave its rows here.
                             // Saves merged into it leave the item where
                             // they left it where they were made.
-                            match replaying_to(mutation, entry.leaves, || {
+                            match replaying_change(&entry.uid, mutation, entry.leaves, || {
                                 store.execute_carrying(
                                     &entry.actor,
                                     mutation.clone(),
@@ -9763,18 +9784,19 @@ impl Store {
             let outcome = match &remapped {
                 Ok(mutation) => plain_edit_conflict(mutation, entry.base.as_ref(), &*store)
                     .and_then(|_| {
-                        let logged = match replaying_to(mutation, entry.leaves, || {
-                            store.run_logged(|s| {
-                                s.execute_replayed(&entry.actor, mutation.clone(), None)
-                            })
-                        }) {
-                            Ok(logged) => logged,
-                            Err(error) => {
-                                // The log did not open: nothing was applied.
-                                broken = Some(error);
-                                return Err(String::new());
-                            }
-                        };
+                        let logged =
+                            match replaying_change(&entry.uid, mutation, entry.leaves, || {
+                                store.run_logged(|s| {
+                                    s.execute_replayed(&entry.actor, mutation.clone(), None)
+                                })
+                            }) {
+                                Ok(logged) => logged,
+                                Err(error) => {
+                                    // The log did not open: nothing was applied.
+                                    broken = Some(error);
+                                    return Err(String::new());
+                                }
+                            };
                         let reply = logged.result.map_err(|e| e.to_string())?;
                         match logged.closed.and(logged.inserted) {
                             Ok(found) => inserted = found,
@@ -11167,7 +11189,8 @@ impl Store {
             id: 0,
             created_at: now_iso(),
             actor: actor.to_owned(),
-            label: mutation_label(&mutation),
+            label: crate::trash::queue_label(&self.conn, &mutation)
+                .unwrap_or_else(|| mutation_label(&mutation)),
             mutation,
             base,
             uid,
@@ -15226,6 +15249,10 @@ pub(crate) fn lixeira_of_level_3(mutation: &IntranetMutation) -> bool {
 }
 
 /// What a folder still below level 3 says to a change of [`lixeira_of_level_3`].
+/// What a copy of format 8 says to a library that already has projects or
+/// categories in its Lixeira (F6b): what to do with them.
+pub(crate) const FOLDER_8_TRASH_BY_UID: &str = "Há projetos ou categorias na Lixeira deste computador, e a pasta compartilhada ainda é usada por uma versão anterior do Ponte, que não os conhece. Restaure-os ou apague-os de vez em Ajustes ▸ Lixeira, ou atualize o Ponte nos outros computadores e sincronize; nada foi gravado na pasta.";
+
 pub(crate) const FOLDER_NOT_LEVEL_3: &str = "A pasta compartilhada ainda é usada por uma versão anterior do Ponte, que não conhece este item na Lixeira. Atualize o Ponte nos outros computadores e sincronize; nada foi alterado.";
 
 /// O nível que o retrato de um principal mostra: o esquema 23 só sai de um
@@ -16510,7 +16537,7 @@ fn process_rpc_at(
                 store.expected_frame = frame.filter(|_| unproven);
                 // The rows it inserts take the identities they have on the
                 // client (V2).
-                let logged = replaying_to(&applied, leaves, || {
+                let logged = replaying_change(&mutation_uid, &applied, leaves, || {
                     store.run_logged(|store| match had {
                         Some(id) => Ok(MutationReply::Id(id)),
                         None => store.execute_prepared(
