@@ -605,3 +605,53 @@ fn e1_waiting_creation_and_note_on_folder_record_of_same_number() {
         "a pergunta diz que as criações não aparecem aqui até lá"
     );
 }
+
+/// The same as above with an edit of the folder's manual record (its
+/// number, the same local number as the waiting creation): once the folder
+/// rises, the edit lands on the folder's record, never on the creation.
+#[test]
+fn e1_waiting_creation_and_edit_of_folder_manual_record_of_same_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, file) = folder_of_a(dir.path());
+    let theirs = a.list_documents("").unwrap()[0].id;
+    let mut b = newcomer(dir.path(), &file);
+    let mine = b
+        .create_manual_document(&fields("Registro de B"))
+        .unwrap()
+        .document_id;
+    assert_eq!(mine, theirs, "o mesmo número nos dois acervos");
+    crate::idents::hooks::PROMOTION.with(|c| c.set(true));
+
+    let error = exchange(&mut b, None).unwrap_err().to_string();
+    let shown = crate::replace::token_of(&error);
+    exchange(&mut b, Some(&shown)).unwrap();
+    assert_eq!(titles(&b), ["Registro de A"]);
+    // An edit of the folder's manual record, of the same number.
+    b.update_manual_document(theirs, &fields("Registro de A editado por B"))
+        .unwrap();
+
+    exchange(&mut a, None).unwrap();
+    assert!(crate::sharedfolder::g3_path(&file).is_file());
+    let mut cfg = b.load_intranet_config().unwrap();
+    cfg.folder_files = vec![current_file(&file).display().to_string()];
+    b.save_intranet_config(&cfg).unwrap();
+    exchange(&mut b, None).unwrap();
+    assert!(b.list_offline_outbox().unwrap().is_empty());
+    assert!(b.list_sync_conflicts().unwrap().is_empty());
+    assert_eq!(
+        titles(&b),
+        ["Registro de A editado por B", "Registro de B"],
+        "a edição no registro da pasta, a criação com o seu título"
+    );
+    let numbers: Vec<String> = b
+        .list_documents("")
+        .unwrap()
+        .into_iter()
+        .map(|d| d.document_number)
+        .collect();
+    assert_ne!(numbers[0], numbers[1], "{numbers:?}");
+    assert_eq!(
+        folder_titles(&current_file(&file)),
+        ["Registro de A editado por B", "Registro de B"]
+    );
+}
