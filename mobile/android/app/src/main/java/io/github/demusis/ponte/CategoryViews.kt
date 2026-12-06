@@ -58,6 +58,9 @@ import androidx.compose.ui.unit.sp
 /** The library's categories, for every chip to find the name and colour of an uid. */
 internal val LocalCategories = staticCompositionLocalOf { emptyList<Category>() }
 
+/** The names of the categories in the Lixeira: the picker offers no "Criar" with one (F6d). */
+internal val LocalCategoriesInTrash = staticCompositionLocalOf { emptyList<String>() }
+
 /** One category as a colour dot and its name (muted when archived), not a filled chip. */
 @Composable
 internal fun CategoryChip(category: Category, modifier: Modifier = Modifier) {
@@ -219,7 +222,14 @@ internal fun CategoryPickerContent(
                     )
                 }
             }
-            if (CategoryRules.canCreate(query, all)) {
+            val inTrash = LocalCategoriesInTrash.current
+            val trashed = CategoryRules.trashedName(query, inTrash)
+            if (trashed != null) {
+                Text(
+                    CategoryRules.inTrashNotice(trashed), style = MaterialTheme.typography.bodySmall,
+                    color = p.muted, modifier = Modifier.padding(vertical = 8.dp)
+                )
+            } else if (CategoryRules.canCreate(query, all, inTrash)) {
                 val name = query.trim()
                 PickRow(false, enabled = !busy && !full, description = "Criar a categoria $name", onClick = { onCreate(name) }, showCheck = false) {
                     Icon(Icons.Outlined.Add, contentDescription = null, tint = p.accent, modifier = Modifier.size(20.dp))

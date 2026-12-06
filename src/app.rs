@@ -1849,15 +1849,22 @@ impl PonteApp {
                 }
             }
             NoticeAction::RestoreStay(stay) => {
-                // Minimum to compile (F6d review): the row, whatever the stay.
-                let row = crate::trash::row_of_uid(&self.store.conn, stay.kind, &stay.uid);
-                if let Ok(Some(id)) = row {
-                    let _ = self.store.restore_item(crate::trash::Target {
-                        kind: stay.kind,
-                        id,
-                    });
+                use crate::trash::UndoFinds;
+                match self
+                    .store
+                    .undo_trash_by_uid(stay.kind, &stay.uid, &stay.passage)
+                {
+                    Ok(UndoFinds::Restored) => {
+                        self.refresh();
+                        self.message(crate::trash::undo_sentence(UndoFinds::Restored));
+                    }
+                    Ok(UndoFinds::NotInTrash) => {
+                        self.refresh();
+                        self.message(crate::trash::undo_sentence(UndoFinds::NotInTrash));
+                    }
+                    Ok(finds) => self.error(crate::trash::undo_sentence(finds)),
+                    Err(error) => self.error(format!("Não foi possível restaurar: {error}")),
                 }
-                self.refresh();
             }
             NoticeAction::Restore(target) => match self.store.restore_item(target.clone()) {
                 Ok(document) => {

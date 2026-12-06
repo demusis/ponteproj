@@ -300,9 +300,41 @@ pub struct Purged {
     pub document: Option<i64>,
     pub unlinked: Option<Unlinked>,
 }
-/// "Projeto “X” apagado de vez. 3 tarefas ficaram sem projeto." (§6.1).
-pub fn purged_sentence(_kind: Kind, _name: &str, _unlinked: Option<Unlinked>) -> String {
-    String::new()
+/// "Projeto “X” apagado de vez. 3 tarefas ficaram sem projeto." (§6.1),
+/// for an item in the Lixeira called `name`; without the count (`None`, the
+/// main computer purged it) only the first sentence.
+pub fn purged_sentence(kind: Kind, name: &str, unlinked: Option<Unlinked>) -> String {
+    let count = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    let u = unlinked.unwrap_or_default();
+    match kind {
+        Kind::Project => match u.tasks {
+            0 => format!("Projeto “{name}” apagado de vez."),
+            1 => format!("Projeto “{name}” apagado de vez. 1 tarefa ficou sem projeto."),
+            n => format!("Projeto “{name}” apagado de vez. {n} tarefas ficaram sem projeto."),
+        },
+        Kind::Category => {
+            let users = match (u.tasks, u.documents) {
+                (0, 0) => return format!("Categoria “{name}” apagada de vez."),
+                (t, 0) => count(t, "tarefa", "tarefas"),
+                (0, d) => count(d, "documento", "documentos"),
+                (t, d) => format!(
+                    "{} e {}",
+                    count(t, "tarefa", "tarefas"),
+                    count(d, "documento", "documentos")
+                ),
+            };
+            format!("Categoria “{name}” apagada de vez. Ela saiu de {users}.")
+        }
+        Kind::Saiop => match crate::saiop::unlinked_sentence(u.uses) {
+            lost if lost.is_empty() => format!("Atendimento {name} apagado de vez."),
+            lost => format!("Atendimento {name} apagado de vez. {lost}."),
+        },
+        Kind::ResourceUse => "Uso apagado de vez.".to_owned(),
+        _ => "1 item apagado de vez.".to_owned(),
+    }
 }
 /// One stay of an item addressed by uid in the Lixeira: what the
 /// "Desfazer" of its move names (RF9), never a later stay.
@@ -313,8 +345,13 @@ pub struct TrashStay {
     pub passage: String,
 }
 /// What the computer says of a "Desfazer" by stay ([`UndoFinds`]).
-pub fn undo_sentence(_finds: UndoFinds) -> &'static str {
-    ""
+pub fn undo_sentence(finds: UndoFinds) -> &'static str {
+    match finds {
+        UndoFinds::Restored => "Item restaurado da Lixeira.",
+        UndoFinds::Gone => "Não foi possível desfazer: o item já foi apagado de vez.",
+        UndoFinds::NotInTrash => "Não há o que desfazer: o item já saiu da Lixeira, restaurado aqui ou em outro aparelho.",
+        UndoFinds::LaterStay => "Não foi possível desfazer: o item saiu da Lixeira e voltou para ela depois. Se ainda for o caso, restaure-o em Ajustes ▸ Lixeira.",
+    }
 }
 /// What the "Desfazer" of a move by uid found ([`Store::undo_trash_by_uid`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1233,21 +1270,23 @@ impl Store {
     /// Deletes one trashed item for good: a document with everything it
     /// holds, a capture with its files, a task with its attachments, or one
     /// attachment. On a client computer the request goes to the main one.
-    /// [`Self::purge_trash_item`], with what lost the link (§6.1).
-    pub fn purge_trash_item_counted(&mut self, target: Target) -> Result<Purged> {
-        Ok(Purged {
-            document: self.purge_trash_item(target)?,
-            unlinked: None,
-        })
-    }
     pub fn purge_trash_item(&mut self, target: Target) -> Result<Option<i64>> {
+        self.purge_trash_item_counted(target)
+            .map(|done| done.document)
+    }
+    /// [`Self::purge_trash_item`], with what lost the link (§6.1); on a
+    /// client the main computer purges and the count is not known here.
+    pub fn purge_trash_item_counted(&mut self, target: Target) -> Result<Purged> {
         // An item no longer in this Lixeira is refused here, never queued
         // nor sent; it names the passage shown (RF9).
         let (passage, _) =
             stay(&self.conn, target.kind, target.id)?.context("O item não está na lixeira.")?;
         if let Some(cfg) = self.client_config()? {
             let mutation = mutation_of(&self.conn, &target, Step::Purge, passage)?;
-            return replied(self.remote_mutate(&cfg, mutation)?, "apagar o item");
+            return Ok(Purged {
+                document: replied(self.remote_mutate(&cfg, mutation)?, "apagar o item")?,
+                unlinked: None,
+            });
         }
         self.purge_trash_as(target, &passage)
     }
@@ -1255,7 +1294,9 @@ impl Store {
     /// the item is gone, never applied to an item out of the Lixeira.
     pub(crate) fn purge_found(&mut self, target: Target, expected: &str) -> Result<Option<i64>> {
         match purge_finds(&self.conn, target.kind, target.id)? {
-            PurgeFinds::InTrash => self.purge_trash_as(target, expected),
+            PurgeFinds::InTrash => self
+                .purge_trash_as(target, expected)
+                .map(|done| done.document),
             PurgeFinds::Gone => Ok(None),
             PurgeFinds::Live => anyhow::bail!("{PURGE_RESTORED}"),
             PurgeFinds::UnderTrashed => anyhow::bail!("{PURGE_UNDER_TRASHED}"),
@@ -1263,7 +1304,7 @@ impl Store {
     }
     /// The purge of the stay `expected` names, checked in the transaction of
     /// its effect: without a passage, or of another stay, nothing goes.
-    pub(crate) fn purge_trash_as(&mut self, target: Target, expected: &str) -> Result<Option<i64>> {
+    pub(crate) fn purge_trash_as(&mut self, target: Target, expected: &str) -> Result<Purged> {
         let actor = self.active_actor();
         let tx = crate::storage::write_tx(&self.conn)?;
         let (document, seen) =
@@ -1280,6 +1321,7 @@ impl Store {
         } else {
             String::new()
         };
+        let mut unlinked = Unlinked::default();
         // A marca sai com o item, nesta transação (F4c); o que for recusado
         // adiante desfaz as duas. Os tipos por uid, com o uid verdadeiro.
         if target.kind.by_uid() {
@@ -1334,10 +1376,13 @@ impl Store {
             Kind::Attachment => {
                 tx.execute("DELETE FROM attachments WHERE id=?1", [target.id])?;
             }
-            // The final effect (RF7), on every dependent.
-            Kind::Saiop => _ = Store::purge_attendance_tx(&tx, &actor, target.id)?,
-            Kind::Project => _ = crate::projects::purge_project_tx(&tx, &actor, &uid)?,
-            Kind::Category => _ = crate::categories::purge_category_tx(&tx, &actor, &uid)?,
+            // The final effect (RF7), on every dependent, counted (§6.2).
+            Kind::Saiop => unlinked.uses = Store::purge_attendance_tx(&tx, &actor, target.id)?,
+            Kind::Project => unlinked.tasks = crate::projects::purge_project_tx(&tx, &actor, &uid)?,
+            Kind::Category => {
+                (unlinked.tasks, unlinked.documents) =
+                    crate::categories::purge_category_tx(&tx, &actor, &uid)?
+            }
             Kind::ResourceUse => {
                 _ = tx.execute("DELETE FROM resource_uses WHERE uid=?1", [&uid])?
             }
@@ -1366,7 +1411,10 @@ impl Store {
         )?;
         crate::intranet::forget_orphan_versions(&tx)?;
         tx.commit()?;
-        Ok(document)
+        Ok(Purged {
+            document,
+            unlinked: Some(unlinked),
+        })
     }
     /// Moves an item to the trash (reversible), unless `deletion_plan` finds a
     /// blocker. Trashing the version in use promotes another one. Returns the
@@ -1464,7 +1512,15 @@ impl Store {
         if !same_stay(&seen, passage) {
             return Ok(UndoFinds::LaterStay);
         }
-        self.restore_item(Target { kind, id })?;
+        // The passage received, checked again in the transaction of the
+        // effect (here or on the main computer): never the stay of now.
+        let target = Target { kind, id };
+        if let Some(cfg) = self.client_config()? {
+            let mutation = mutation_of(&self.conn, &target, Step::Restore, passage.to_owned())?;
+            replied(self.remote_mutate(&cfg, mutation)?, "restaurar item")?;
+        } else {
+            self.restore_item_as(target, passage)?;
+        }
         Ok(UndoFinds::Restored)
     }
     /// The move with `passage` (none before 0.54: the passage of legacy). A
@@ -1670,6 +1726,10 @@ impl Store {
                 reference => reference.to_owned(),
             };
             return Some((name, att.subject.trim().to_owned()));
+        }
+        // The other kinds have no uid column: described by `describe`.
+        if !kind.by_uid() {
+            return None;
         }
         let uid = uid_of_row(&self.conn, kind, id).ok()??;
         Some(match kind {
@@ -2459,9 +2519,14 @@ impl Panel {
             }
             if confirm {
                 self.ask = None;
+                // One item says what lost the link with it (§6.1).
+                let mut told = None;
                 let done = match ask {
-                    Ask::One { target, .. } => {
-                        store.purge_trash_item(target).map(|_| (1, Vec::new()))
+                    Ask::One { target, name } => {
+                        store.purge_trash_item_counted(target.clone()).map(|done| {
+                            told = Some(purged_sentence(target.kind, &name, done.unlinked));
+                            (1, Vec::new())
+                        })
                     }
                     Ask::Expired { days, .. } => store
                         .purge_expired_trash(days)
@@ -2471,7 +2536,7 @@ impl Panel {
                 match done {
                     Ok((count, failures)) => {
                         self.purged = count > 0;
-                        self.message = purge_result(count, &failures);
+                        self.message = told.unwrap_or_else(|| purge_result(count, &failures));
                     }
                     Err(error) => {
                         // Part of the work may have been done before the failure.

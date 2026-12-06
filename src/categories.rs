@@ -204,10 +204,12 @@ pub(crate) fn name_of(conn: &Connection, uid: &str) -> Result<String> {
 
 /// The final effect of a category purged from the Lixeira (RF7): the row
 /// goes and every task and document that has it (in the Lixeira or not)
-/// loses it, with a new version each. Returns how many lost it.
-pub(crate) fn purge_category_tx(tx: &Connection, actor: &str, uid: &str) -> Result<usize> {
+/// loses it, with a new version each. Returns how many tasks and how many
+/// documents lost it.
+pub(crate) fn purge_category_tx(tx: &Connection, actor: &str, uid: &str) -> Result<(usize, usize)> {
     tx.execute("DELETE FROM categories WHERE uid=?1", [uid])?;
-    let mut count = crate::trash::rewrite_tasks(tx, actor, "unlink_category", |task| {
+    let mut documents = 0;
+    let tasks = crate::trash::rewrite_tasks(tx, actor, "unlink_category", |task| {
         let before = task.categories.len();
         task.categories.retain(|u| u != uid);
         task.categories.len() != before
@@ -235,10 +237,10 @@ pub(crate) fn purge_category_tx(tx: &Connection, actor: &str, uid: &str) -> Resu
                 Some(document_id),
                 "Tirou a categoria apagada de vez do documento",
             )?;
-            count += 1;
+            documents += 1;
         }
     }
-    Ok(count)
+    Ok((tasks, documents))
 }
 
 /// Every category with its uid, by name; read inside a transaction or not.

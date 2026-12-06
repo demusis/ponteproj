@@ -1309,7 +1309,9 @@ fn category_json(c: &ponteproj::categories::Category) -> Value {
 /// ones in the Lixeira (F6b).
 fn list_categories(store: &Store) -> Result<Value> {
     let list = store.list_categories_active()?.iter().map(category_json).collect::<Vec<_>>();
-    Ok(json!({ "categories": list }))
+    // The names in the Lixeira: the picker offers no "Criar" with one.
+    let in_trash = store.list_categories_in_trash()?.into_iter().map(|c| c.name).collect::<Vec<_>>();
+    Ok(json!({ "categories": list, "in_trash": in_trash }))
 }
 
 /// Creates a category (the colour is a palette index, 0 to 9); the core
@@ -1478,7 +1480,7 @@ fn timeline_json(rows: &[ponteproj::projects::TimelineRow]) -> Vec<Value> {
 /// What the phone says when the project is not there (the core's text is
 /// written for the computer).
 const PROJECT_GONE: &str =
-    "Projeto não encontrado. Ele pode ter sido excluído em outro aparelho.";
+    "Projeto não encontrado. Ele pode ter sido apagado de vez em outro aparelho.";
 
 /// What the phone says when the project is in the Lixeira (F6d): the phone
 /// has no Lixeira screen, the computer restores it.
@@ -1486,7 +1488,7 @@ const PROJECT_TRASHED: &str =
     "Este projeto está na Lixeira. Para trazê-lo de volta, restaure-o na Lixeira do Ponte no computador.";
 
 /// The "Desfazer" names a stay of the project in the Lixeira that is over.
-const PROJECT_LATER_STAY: &str = "Não foi possível desfazer: o projeto saiu da Lixeira e voltou para ela depois. Restaure-o pela Lixeira, no Ponte do computador.";
+const PROJECT_LATER_STAY: &str = "Não foi possível desfazer: o projeto saiu da Lixeira e voltou para ela depois. Restaure-o na Lixeira do Ponte no computador.";
 
 /// The "Desfazer" finds the project out of the Lixeira.
 const PROJECT_NOT_IN_TRASH: &str =

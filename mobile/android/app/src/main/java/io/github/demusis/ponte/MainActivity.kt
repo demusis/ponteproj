@@ -49,7 +49,10 @@ class MainActivity : ComponentActivity() {
         applySecure(Controller.secureScreen())
         setContent {
             PonteTheme {
-                CompositionLocalProvider(LocalCategories provides Controller.categories) { AppRoot() }
+                CompositionLocalProvider(
+                    LocalCategories provides Controller.categories,
+                    LocalCategoriesInTrash provides Controller.categoriesInTrash
+                ) { AppRoot() }
             }
         }
         // Only a fresh start looks at the intent: a recreated Activity (rotation, process restored

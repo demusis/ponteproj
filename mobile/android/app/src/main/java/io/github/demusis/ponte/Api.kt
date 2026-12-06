@@ -16,7 +16,10 @@ internal fun JSONArray?.objs(): List<JSONObject> {
 internal fun JSONObject.toTrashedPassage(): String = s("passage")
 
 /** The names of the categories in the Lixeira, in `listCategories`' answer (review B4). */
-internal fun JSONObject.trashedCategoryNames(): List<String> = emptyList()
+internal fun JSONObject.trashedCategoryNames(): List<String> {
+    val names = optJSONArray("in_trash") ?: return emptyList()
+    return (0 until names.length()).map { names.optString(it) }.filter { it.isNotBlank() }
+}
 
 /** Typed wrappers over the core. Blocking: call them from SyncRunner.background only. */
 internal object Api {
@@ -54,7 +57,13 @@ internal object Api {
     fun setHolidays(text: String): String = c(core.setHolidays(text)).optString("text")
 
     /** Every category (archived ones too), by name. */
-    fun categories(): List<Category> = c(core.listCategories()).optJSONArray("categories").objs().map { it.toCategory() }
+    fun categories(): List<Category> = categoryLists().first
+
+    /** The categories and the names of those in the Lixeira (the picker offers no "Criar" with one). */
+    fun categoryLists(): Pair<List<Category>, List<String>> {
+        val o = c(core.listCategories())
+        return o.optJSONArray("categories").objs().map { it.toCategory() } to o.trashedCategoryNames()
+    }
 
     /** Creates a category and answers it as stored. */
     fun createCategory(name: String, color: Int): Category =

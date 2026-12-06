@@ -63,7 +63,7 @@ internal object PhoneWords {
 
     /** The confirmation before deleting a task: there is no Lixeira screen on the phone. */
     const val DELETE_TASK_ASK =
-        "A tarefa vai para a Lixeira e sai das listas. Para trazê-la de volta mais tarde, restaure-a no Ponte do computador. " +
+        "A tarefa vai para a Lixeira e sai das listas. Para trazê-la de volta mais tarde, restaure-a na Lixeira do Ponte no computador. " +
             "Logo depois de excluir, o Desfazer também a traz de volta."
     const val TASK_DELETED = "Tarefa excluída."
     const val TASK_RESTORED = "Tarefa restaurada."
@@ -71,9 +71,9 @@ internal object PhoneWords {
     // A project goes to the Lixeira (F6d); the phone has no Lixeira screen, only the Desfazer.
     const val PROJECT_TRASHED =
         "Projeto movido para a Lixeira. Para restaurar, toque em Desfazer agora ou use a Lixeira no computador."
-    const val PROJECT_TRASHED_NO_UNDO = "Projeto movido para a Lixeira. Para restaurar, use a Lixeira no Ponte do computador."
+    const val PROJECT_TRASHED_NO_UNDO = "Projeto movido para a Lixeira. Ele pode ser restaurado na Lixeira do Ponte no computador."
     const val PROJECT_RESTORED = "Projeto restaurado."
-    const val PROJECT_UNDO_FAILED = "Não foi possível desfazer. Restaure o projeto pela Lixeira, no Ponte do computador."
+    const val PROJECT_UNDO_FAILED = "Não foi possível desfazer. Restaure o projeto na Lixeira do Ponte no computador."
     const val PROJECT_TRASH_TITLE = "Mover o projeto para a Lixeira?"
     const val PROJECT_TRASH_ACTION = "Mover para a Lixeira"
 
@@ -200,6 +200,8 @@ internal object PhoneWords {
         Regex("""\s*\(revisão \d+\)""") to "",
         // src/projects.rs, src/categories.rs (F6b): a name taken in the Lixeira, which is on the computer
         Regex("""(Restaure-[oa] ou apague-[oa] de vez na Lixeira)\.""") to "$1 do Ponte no computador.",
+        // src/categories.rs, src/projects.rs: the limit counts the Lixeira, which is on the computer
+        Regex("""(na Lixeira\)\. Apague (?:alguma|algum) de vez) (antes de criar)""") to "$1 na Lixeira do Ponte no computador $2",
         // src/trash.rs (CATEGORY_IN_TRASH): Ajustes ▸ Lixeira exists only on the computer
         Regex("""A categoria está na Lixeira\. Restaure-a em Ajustes ▸ Lixeira antes de alterá-la\.""") to
             "A categoria está na Lixeira. Para usá-la de novo, restaure-a na Lixeira do Ponte no computador."

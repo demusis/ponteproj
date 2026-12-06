@@ -108,11 +108,18 @@ internal object CategoryRules {
     fun filterOptions(all: List<Category>, chosen: Set<String>): List<Category> =
         all.filter { !it.archived || it.uid in chosen }
 
-    fun canCreate(query: String, all: List<Category>, inTrash: List<String>): Boolean = canCreate(query, all)
+    /** [canCreate], also refusing a name of the Lixeira; the ones there count toward the limit too. */
+    fun canCreate(query: String, all: List<Category>, inTrash: List<String>): Boolean =
+        canCreate(query, all) && trashedName(query, inTrash) == null && all.size + inTrash.size < MAX_CATEGORIES
 
-    fun trashedName(query: String, inTrash: List<String>): String? = null
+    /** The name in the Lixeira that is the typed one, ignoring case, accents and spaces. */
+    fun trashedName(query: String, inTrash: List<String>): String? {
+        val key = nameKey(query.trim().split(Regex("\\s+")).joinToString(" "))
+        return if (key.isEmpty()) null else inTrash.firstOrNull { nameKey(it) == key }
+    }
 
-    fun inTrashNotice(name: String): String = ""
+    fun inTrashNotice(name: String): String =
+        "“$name” está na Lixeira. Para usá-la de novo, restaure-a na Lixeira do Ponte no computador."
 
     /** "Criar" is offered only for a usable name that no category (archived ones too) already has. */
     fun canCreate(query: String, all: List<Category>): Boolean {

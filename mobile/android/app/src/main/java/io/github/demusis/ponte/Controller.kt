@@ -230,6 +230,9 @@ internal object Controller {
 
     /** Every category of the library; chips and pickers read it (archived ones included). */
     var categories by mutableStateOf<List<Category>>(emptyList())
+
+    /** The names of the categories in the Lixeira (the picker offers no "Criar" with one). */
+    var categoriesInTrash by mutableStateOf<List<String>>(emptyList())
         private set
 
     /** The category filters of Tarefas and Documentos: chosen uids, plus [CategoryRules.NONE]. */
@@ -1285,8 +1288,9 @@ internal object Controller {
 
     /** Reads the list of categories; a failure keeps the one already shown. */
     private fun refreshCategories() {
-        SyncRunner.background({ Api.categories() }, { list ->
+        SyncRunner.background({ Api.categoryLists() }, { (list, inTrash) ->
             categories = list
+            categoriesInTrash = inTrash
             taskCatFilter = CategoryRules.pruneFilter(taskCatFilter, list)
             docCatFilter = CategoryRules.pruneFilter(docCatFilter, list)
         })
@@ -1296,9 +1300,10 @@ internal object Controller {
     fun createCategory(name: String, color: Int, done: (Category?, String) -> Unit) {
         SyncRunner.background({
             val made = Api.createCategory(name.trim(), color)
-            made to Api.categories()
-        }, { (made, list) ->
-            categories = list
+            made to Api.categoryLists()
+        }, { (made, lists) ->
+            categories = lists.first
+            categoriesInTrash = lists.second
             done(made, "")
             requestSync(null, auto = true)
         }, { done(null, it) }, fail = "Não foi possível criar a categoria. Tente de novo.")
@@ -2212,7 +2217,7 @@ internal object Controller {
             reloadDocument()
             say(PhoneWords.TASK_RESTORED)
             requestSync(null, auto = true)
-        }, { status(it, true) }, fail = "Não foi possível desfazer a exclusão. Restaure a tarefa pela Lixeira, no Ponte do computador.")
+        }, { status(it, true) }, fail = "Não foi possível desfazer a exclusão. Restaure a tarefa na Lixeira do Ponte no computador.")
     }
 
     fun openTaskDocument() {

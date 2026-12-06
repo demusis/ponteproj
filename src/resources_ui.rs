@@ -2920,7 +2920,7 @@ impl ResourcesPanel {
                                 &store.active_actor(),
                                 "Use “Descartar alterações” para ver o uso como está salvo agora e decida de novo.",
                             ),
-                            "apagar o uso",
+                            "mover o uso para a Lixeira",
                         );
                         return;
                     }
@@ -2935,7 +2935,8 @@ impl ResourcesPanel {
                         );
                     }
                     Err(e) => {
-                        self.use_error = error_sentence(&e.to_string(), "apagar o uso");
+                        self.use_error =
+                            error_sentence(&e.to_string(), "mover o uso para a Lixeira");
                     }
                 }
             }
