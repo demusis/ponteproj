@@ -1290,6 +1290,21 @@ impl Store {
         Ok(out)
     }
 
+    /// The atendimentos the lists and choices show (F6c: none in the
+    /// Lixeira). Stub of the red step.
+    pub fn list_saiop_attendances_active(&self) -> Result<Vec<SaiopAttendance>> {
+        self.list_saiop_attendances()
+    }
+
+    /// The reference of every atendimento, by number (stub of the red step).
+    pub fn attendance_references(&self) -> Result<BTreeMap<i64, String>> {
+        Ok(self
+            .list_saiop_attendances()?
+            .into_iter()
+            .map(|a| (a.id, a.reference_raw.trim().to_owned()))
+            .collect())
+    }
+
     pub fn list_saiop_batches(&self) -> Result<Vec<SaiopImportBatch>> {
         let mut stmt = self
             .conn
@@ -2350,6 +2365,13 @@ impl Store {
         Ok(())
     }
 
+    /// [`Store::undo_saiop_batch`] with the uses that lost their link
+    /// (stub of the red step).
+    pub fn undo_saiop_batch_with_links(&mut self, batch_id: i64) -> Result<(usize, usize, usize)> {
+        let (removed, kept) = self.undo_saiop_batch(batch_id)?;
+        Ok((removed, kept, 0))
+    }
+
     /// What `undo_saiop_batch` would do, as (removed, kept), without doing it.
     pub fn undo_saiop_batch_plan(&self, batch_id: i64) -> Result<(usize, usize)> {
         let mut removed = 0;
@@ -2365,6 +2387,11 @@ impl Store {
         }
         Ok((removed, preserved))
     }
+}
+
+/// "2 reservas perderam o vínculo com o atendimento" (stub of the red step).
+pub fn unlinked_sentence(_count: usize) -> String {
+    String::new()
 }
 
 /// One atendimento as stored, read inside a transaction.
@@ -6411,11 +6438,11 @@ impl SaiopPanel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
         for &(name, data) in entries {

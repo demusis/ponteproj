@@ -254,9 +254,10 @@ pub(crate) fn every_variant(store: &mut Store, tag: &str) {
     store.delete_document(gone).unwrap();
 }
 
-/// An old deletion (`DeleteCategory`, `DeleteProject`) as a Ponte before
-/// 0.54 queued it, with the effect it had: since F6b "Excluir" moves to the
-/// Lixeira and no product path makes them.
+/// An old deletion (`DeleteCategory`, `DeleteProject`, and since F6c
+/// `DeleteSaiopAttendance`, `DeleteResourceUse`) as a Ponte before 0.54
+/// queued it, with the effect it had: "Excluir" now moves to the Lixeira and
+/// no product path makes them.
 pub(crate) fn old_delete(store: &mut Store, mutation: IntranetMutation) {
     let _old = crate::intranet::Flag::set(&crate::intranet::PASSAGES_UNKNOWN, true);
     let cfg = store.load_intranet_config().unwrap();
