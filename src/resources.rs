@@ -784,10 +784,33 @@ pub(crate) fn ensure_slot_free(tx: &Connection, id: i64) -> Result<()> {
     let Some(resource) = load_resource(tx, &item.resource_uid)? else {
         return Ok(());
     };
+    // Checked as a save that takes the resource again (F6c).
+    refuse_inactive(&resource)?;
+    refuse_over(&resource, item.quantity)?;
     let uses = uses_of(tx, &resource.uid)?;
     ensure!(
         clashes(&resource, &uses, &item, &now_moment()).is_empty(),
         "{RESTORE_SLOT_TAKEN}"
+    );
+    Ok(())
+}
+
+/// A resource Fora de uso takes no new reservation.
+fn refuse_inactive(resource: &Resource) -> Result<()> {
+    ensure!(
+        resource.status == ResourceStatus::Active,
+        "O recurso “{}” está Fora de uso e não aceita novas reservas. Marque-o como Ativo para reservar.",
+        resource.name
+    );
+    Ok(())
+}
+
+/// What a use takes never passes what the resource has.
+fn refuse_over(resource: &Resource, quantity: u32) -> Result<()> {
+    ensure!(
+        quantity <= resource.quantity,
+        "A quantidade passa do que o recurso tem ({}).",
+        resource.quantity
     );
     Ok(())
 }
@@ -1142,6 +1165,17 @@ impl Store {
             !use_in_trash(&tx, &uid)?,
             "Reserva na Lixeira. Restaure-a antes de editar."
         );
+        if previous.is_none() {
+            // A use deleted for good is never made again by an old ficha
+            // (F6c): neither one with its mark nor one saved over a version.
+            if let Some(told) = crate::purge_marks::told(&tx, "resource_use", &uid)? {
+                bail!("Este uso foi {told}; nada foi gravado.");
+            }
+            ensure!(
+                expected_version.is_none(),
+                "Este uso não existe mais (foi apagado em outro computador); nada foi gravado."
+            );
+        }
         let mut stored = item.clone();
         stored.updated_at = timestamp.clone();
         match &previous {
@@ -1181,21 +1215,13 @@ impl Store {
             });
             let reactivated = previous.as_ref().is_none_or(|b| !b.status.occupying());
             if reactivated {
-                ensure!(
-                    resource.status == ResourceStatus::Active,
-                    "O recurso “{}” está Fora de uso e não aceita novas reservas. Marque-o como Ativo para reservar.",
-                    resource.name
-                );
+                refuse_inactive(&resource)?;
             }
             if !unchanged {
                 // The cap is for what takes the resource now: a closed use,
                 // or one that keeps what it already took, keeps its quantity
                 // even when the resource was lowered after it.
-                ensure!(
-                    stored.quantity <= resource.quantity,
-                    "A quantidade passa do que o recurso tem ({}).",
-                    resource.quantity
-                );
+                refuse_over(&resource, stored.quantity)?;
                 let uses = uses_of(&tx, &resource.uid)?;
                 let clashing = clashes(&resource, &uses, &stored, &now);
                 if !clashing.is_empty() {
@@ -1443,19 +1469,25 @@ impl Store {
         }
         let id = crate::trash::row_of_uid(&self.conn, crate::trash::Kind::ResourceUse, uid)?
             .context("Uso não encontrado (já apagado?).")?;
-        if let Some(expected) = expected_version {
-            let current = self.resource_use_version(uid)?;
-            ensure!(
-                current == expected,
-                "{}: este uso já foi atualizado (versão #{current}). Atualize ou cancele antes de excluir.",
-                crate::intranet::EDIT_CONFLICT
-            );
-        }
-        self.trash_item(crate::trash::Target {
+        let target = crate::trash::Target {
             kind: crate::trash::Kind::ResourceUse,
             id,
-        })
-        .map(|_| ())
+        };
+        if self.client_config()?.is_some() {
+            if let Some(expected) = expected_version {
+                let current = self.resource_use_version(uid)?;
+                ensure!(
+                    current == expected,
+                    "{}: este uso já foi atualizado (versão #{current}). Atualize ou cancele antes de excluir.",
+                    crate::intranet::EDIT_CONFLICT
+                );
+            }
+            return self.trash_item(target).map(|_| ());
+        }
+        // The version is checked in the move's own transaction.
+        let passage = crate::trash::new_passage();
+        self.trash_item_as(target, &passage, expected_version, false)
+            .map(|_| ())
     }
 
     /// Permanent removal of a use, as before 0.54: an old change of a folder

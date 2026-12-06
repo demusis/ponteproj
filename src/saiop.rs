@@ -1092,10 +1092,13 @@ impl Store {
             }
             let now = Utc::now().to_rfc3339();
             let actor = self.active_actor();
-            if let Some(mut unlinked) = existing
-                .into_iter()
-                .find(|a| a.document_id.is_none() && a.reference_norm == reference_norm)
-            {
+            // One in the Lixeira is never linked (F6c): a new one is made.
+            let trashed = self.trashed_attendances()?;
+            if let Some(mut unlinked) = existing.into_iter().find(|a| {
+                a.document_id.is_none()
+                    && a.reference_norm == reference_norm
+                    && !trashed.contains(&a.id)
+            }) {
                 let version = self
                     .item_version("saiop", unlinked.id)
                     .ok()
@@ -2114,12 +2117,18 @@ impl Store {
     ) -> Result<(usize, usize, usize, usize)> {
         if let Some(cfg) = self.client_config()? {
             let unlinked = self.unlinked_on_undo(batch_id)?;
+            let trashed = self.trashed_attendances()?;
+            let in_trash = self
+                .list_saiop_attendances()?
+                .iter()
+                .filter(|a| a.batch_id == Some(batch_id) && trashed.contains(&a.id))
+                .count();
             return match self.remote_mutate(
                 &cfg,
                 crate::intranet::IntranetMutation::UndoSaiopBatch { batch_id },
             )? {
                 crate::intranet::MutationReply::Counts(removed, kept) => {
-                    Ok((removed, kept, 0, unlinked))
+                    Ok((removed, kept.saturating_sub(in_trash), in_trash, unlinked))
                 }
                 _ => bail!("O computador principal respondeu de forma inesperada ao desfazer a importação."),
             };
@@ -2142,11 +2151,16 @@ impl Store {
 
         let mut removed = 0usize;
         let mut preserved = 0usize;
+        let mut in_trash = 0usize;
         let mut unlinked = 0usize;
         for (id, blob) in rows {
             let att: SaiopAttendance = serde_json::from_slice(&unseal(&blob)?)?;
             if kept_on_undo(&tx, id, &att)? {
-                preserved += 1;
+                if crate::trash::contains(&tx, crate::trash::Kind::Saiop, id)? {
+                    in_trash += 1;
+                } else {
+                    preserved += 1;
+                }
                 tx.execute(
                     "UPDATE saiop_attendances SET batch_id = NULL WHERE id = ?1",
                     params![id],
@@ -2185,12 +2199,17 @@ impl Store {
             "undo_saiop_batch",
             None,
             &format!(
-                "Lote #{batch_id} revertido ({removed} removidos, {preserved} preservados por terem edição local)"
+                "Lote #{batch_id} revertido ({removed} removidos, {preserved} preservados por terem edição local{})",
+                if in_trash > 0 {
+                    format!(", {in_trash} na Lixeira")
+                } else {
+                    String::new()
+                }
             ),
         )?;
         crate::intranet::forget_orphan_versions(&tx)?;
         tx.commit()?;
-        Ok((removed, preserved, 0, unlinked))
+        Ok((removed, preserved, in_trash, unlinked))
     }
 
     /// The uses that undoing the batch would leave without their atendimento.
@@ -2453,8 +2472,12 @@ pub fn unlinked_sentence(count: usize) -> String {
 }
 
 /// How many atendimentos an undone batch left in the Lixeira (F6c).
-pub fn in_trash_sentence(_count: usize) -> String {
-    String::new()
+pub fn in_trash_sentence(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => "1 atendimento ficou na Lixeira.".to_owned(),
+        n => format!("{n} atendimentos ficaram na Lixeira."),
+    }
 }
 
 /// One atendimento as stored, read inside a transaction.
@@ -5574,11 +5597,12 @@ impl SaiopPanel {
                                     ui.horizontal(|ui| {
                                         if ui.add(widgets::danger("Desfazer importação")).clicked() {
                                             match store.undo_saiop_batch_with_links(pending.id) {
-                                                Ok((removed, kept, _, unlinked)) => self.set_notice(
+                                                Ok((removed, kept, in_trash, unlinked)) => self.set_notice(
                                                     format!(
-                                                        "Importação desfeita. Atendimentos removidos: {removed}. Mantidos, por terem sido editados ou terem tarefa: {kept}. {}",
+                                                        "Importação desfeita. Atendimentos removidos: {removed}. Mantidos, por terem sido editados ou terem tarefa: {kept}. {} {}",
+                                                        in_trash_sentence(in_trash),
                                                         unlinked_sentence(unlinked)
-                                                    ).trim_end().to_owned(),
+                                                    ).split_whitespace().collect::<Vec<_>>().join(" "),
                                                     false,
                                                 ),
                                                 Err(e) => self.set_notice(format!("Não foi possível desfazer: {e}"), true),

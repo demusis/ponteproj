@@ -566,6 +566,10 @@ impl Store {
                     )
                     .optional()?
                     .context("Atendimento não encontrado.")?;
+                ensure!(
+                    !crate::trash::contains(conn, crate::trash::Kind::Saiop, id)?,
+                    "{ATTENDANCE_IN_TRASH}"
+                );
                 if let Some(document) = document {
                     crate::trash::require_active_document(conn, document)?;
                 }
@@ -610,6 +614,11 @@ impl Store {
             .optional()?
             .context("Anexo não encontrado (já excluído?).")?;
         let meta: AttachmentMeta = serde_json::from_slice(&protection::unseal(&blob)?)?;
+        ensure!(
+            owner_kind != "saiop"
+                || !crate::trash::contains(&tx, crate::trash::Kind::Saiop, owner_id)?,
+            "{ATTENDANCE_IN_TRASH}"
+        );
         tx.execute(
             "DELETE FROM trash WHERE kind='attachment' AND item_id=?1",
             [id],
@@ -1822,6 +1831,9 @@ fn soft_note(
             });
         });
 }
+
+/// The files of an atendimento in the Lixeira stay as they are (F6c).
+const ATTENDANCE_IN_TRASH: &str = "Atendimento na Lixeira. Restaure-o antes de mexer nos anexos.";
 
 #[cfg(test)]
 mod tests {

@@ -2846,6 +2846,7 @@ fn resource_use_rows(store: &Store, now: &str) -> Result<Value> {
     let resources = store.list_resources()?;
     let documents = store.list_documents("")?;
     let attendances = store.list_saiop_attendances()?;
+    let trashed = store.trashed_attendances()?;
     let tasks = store.list_tasks()?;
     let rows = store
         .list_resource_uses()?
@@ -2875,7 +2876,12 @@ fn resource_use_rows(store: &Store, now: &str) -> Result<Value> {
                 "document_number": document.map(|d| d.document_number.as_str()).unwrap_or(""),
                 "document_title": document.map(|d| d.title.as_str()).unwrap_or(""),
                 "attendance_id": attendance.map(|a| a.id).unwrap_or(0),
-                "attendance_reference": attendance.map(attendance_reference).unwrap_or(""),
+                "attendance_reference": attendance
+                    .map(|a| match trashed.contains(&a.id) {
+                        true => format!("{} (na Lixeira)", attendance_reference(a)),
+                        false => attendance_reference(a).to_owned(),
+                    })
+                    .unwrap_or_default(),
                 "task_id": task.map(|t| t.id).unwrap_or(0),
                 "task_title": task.map(|t| t.title.as_str()).unwrap_or(""),
             })

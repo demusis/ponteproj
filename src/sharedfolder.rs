@@ -1039,7 +1039,7 @@ pub(crate) fn pack(payload: &Payload, blobs: &Blobs) -> Result<Vec<u8>> {
 
 /// What a copy of format 8 says to a library with atendimentos or uses in
 /// its Lixeira (F6c): that copy has no place for them.
-pub(crate) const FOLDER_8_ATTENDANCES_IN_TRASH: &str = "Este acervo tem atendimentos ou reservas na Lixeira, que a pasta compartilhada, ainda usada por uma versão anterior do Ponte, não guarda. Restaure esses itens ou apague-os de vez na Lixeira, ou atualize o Ponte nos outros computadores e sincronize; nada foi gravado.";
+pub(crate) const FOLDER_8_ATTENDANCES_IN_TRASH: &str = "Este acervo tem atendimentos ou reservas na Lixeira, que a pasta compartilhada, ainda usada por uma versão anterior do Ponte, não guarda. Atualize o Ponte nos outros computadores e sincronize; nada foi gravado.";
 
 /// [`pack`] of a copy of format 8, the one of 0.51: the passages of the
 /// Lixeira (F6a, level 3 only) stay out of it, and what only level 3 knows

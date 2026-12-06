@@ -63,13 +63,16 @@ impl ProposalView {
         let uses = store.list_resource_uses_all().unwrap_or_default();
         let ids: BTreeSet<&str> = analysis.proposals.iter().flat_map(proposal_ids).collect();
         let used = used_records(&tasks, &attendances, &uses, &ids);
+        // What is completed or checked now leaves the Lixeira out (F6c).
+        let trashed = store.trashed_attendances().unwrap_or_default();
+        let uses = store.list_resource_uses().unwrap_or_default();
         let document_tasks: Vec<Task> = tasks
             .into_iter()
             .filter(|task| task.document_id == Some(document_id))
             .collect();
         let mine: Vec<SaiopAttendance> = attendances
             .into_iter()
-            .filter(|a| a.document_id == Some(document_id))
+            .filter(|a| a.document_id == Some(document_id) && !trashed.contains(&a.id))
             .collect();
         let attendance = pick_attendance(&mine, |id| {
             crate::idents::ident_of(&store.conn, "saiop", id)
