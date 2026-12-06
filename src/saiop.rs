@@ -2102,13 +2102,16 @@ impl Store {
     /// (removed, kept). On a client computer it is sent to the main one.
     pub fn undo_saiop_batch(&mut self, batch_id: i64) -> Result<(usize, usize)> {
         self.undo_saiop_batch_with_links(batch_id)
-            .map(|(removed, kept, _)| (removed, kept))
+            .map(|(removed, kept, in_trash, _)| (removed, kept + in_trash))
     }
 
     /// [`Store::undo_saiop_batch`], with how many uses lost the link to an
     /// atendimento removed (in the same commit). On a client computer that
     /// count is what this copy foresaw.
-    pub fn undo_saiop_batch_with_links(&mut self, batch_id: i64) -> Result<(usize, usize, usize)> {
+    pub fn undo_saiop_batch_with_links(
+        &mut self,
+        batch_id: i64,
+    ) -> Result<(usize, usize, usize, usize)> {
         if let Some(cfg) = self.client_config()? {
             let unlinked = self.unlinked_on_undo(batch_id)?;
             return match self.remote_mutate(
@@ -2116,7 +2119,7 @@ impl Store {
                 crate::intranet::IntranetMutation::UndoSaiopBatch { batch_id },
             )? {
                 crate::intranet::MutationReply::Counts(removed, kept) => {
-                    Ok((removed, kept, unlinked))
+                    Ok((removed, kept, 0, unlinked))
                 }
                 _ => bail!("O computador principal respondeu de forma inesperada ao desfazer a importação."),
             };
@@ -2187,7 +2190,7 @@ impl Store {
         )?;
         crate::intranet::forget_orphan_versions(&tx)?;
         tx.commit()?;
-        Ok((removed, preserved, unlinked))
+        Ok((removed, preserved, 0, unlinked))
     }
 
     /// The uses that undoing the batch would leave without their atendimento.
@@ -2447,6 +2450,11 @@ pub fn unlinked_sentence(count: usize) -> String {
         1 => "1 reserva perdeu o vínculo com o atendimento".to_owned(),
         n => format!("{n} reservas perderam o vínculo com o atendimento"),
     }
+}
+
+/// How many atendimentos an undone batch left in the Lixeira (F6c).
+pub fn in_trash_sentence(_count: usize) -> String {
+    String::new()
 }
 
 /// One atendimento as stored, read inside a transaction.
@@ -5566,7 +5574,7 @@ impl SaiopPanel {
                                     ui.horizontal(|ui| {
                                         if ui.add(widgets::danger("Desfazer importação")).clicked() {
                                             match store.undo_saiop_batch_with_links(pending.id) {
-                                                Ok((removed, kept, unlinked)) => self.set_notice(
+                                                Ok((removed, kept, _, unlinked)) => self.set_notice(
                                                     format!(
                                                         "Importação desfeita. Atendimentos removidos: {removed}. Mantidos, por terem sido editados ou terem tarefa: {kept}. {}",
                                                         unlinked_sentence(unlinked)

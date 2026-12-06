@@ -1252,6 +1252,33 @@ mod tests {
         );
     }
 
+    /// F6c: the block never completes an atendimento in the Lixeira.
+    #[test]
+    fn f6c_an_attendance_in_the_lixeira_is_not_the_one_completed() {
+        let (_dir, mut store) = seeded();
+        let id = store
+            .list_documents("")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.document_number == "ORG-OFI-2026/00431")
+            .unwrap()
+            .id;
+        let mut att = SaiopAttendance::new_manual();
+        att.reference_raw = "ORG-ATD-0077".into();
+        att.document_id = Some(id);
+        let mine = store.save_saiop_attendance(&att, None).unwrap();
+        let detail = store.load_document(id).unwrap();
+        let picked = |store: &Store| {
+            ProposalView::build(store, &detail)
+                .unwrap()
+                .attendance
+                .map(|a| a.id)
+        };
+        assert_eq!(picked(&store), Some(mine));
+        store.delete_saiop_attendance(mine).unwrap();
+        assert_ne!(picked(&store), Some(mine));
+    }
+
     #[test]
     fn the_warning_counts_in_plain_words() {
         assert_eq!(cleared_text(1), "1 dado desta análise não confere mais com o documento e foi retirado. Analise de novo para atualizar.");

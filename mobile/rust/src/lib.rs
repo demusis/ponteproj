@@ -4548,6 +4548,44 @@ mod tests {
         assert!(ids(&store).contains(&id));
     }
 
+    /// F6c: a use linked to an atendimento in the Lixeira names it so.
+    #[test]
+    fn a_use_names_its_attendance_in_the_lixeira() {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new();
+        std::env::set_var("PONTEPROJ_DATA_DIR", &dir.0);
+        let mut store = Store::open(&dir.0.join("solo.sqlite3")).unwrap();
+        let id = add_attendance(&mut store, "ORG-ATD-0043", "Pedido", "em_analise", "2026-11-05", "");
+        let room = store
+            .save_resource(
+                &ponteproj::resources::Resource { name: "Sala A".into(), quantity: 1, ..Default::default() },
+                None,
+            )
+            .unwrap();
+        store
+            .save_resource_use(
+                &ponteproj::resources::ResourceUse {
+                    resource_uid: room,
+                    who: "Servidor A".into(),
+                    start: "2099-01-05T09:00".into(),
+                    end: "2099-01-05T10:00".into(),
+                    saiop_id: Some(id),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let reference = |store: &Store| {
+            resource_use_rows(store, "2026-11-10T10:00").unwrap()["uses"][0]["attendance_reference"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(reference(&store), "ORG-ATD-0043");
+        store.trash_item(ponteproj::trash::Target { kind: ponteproj::trash::Kind::Saiop, id }).unwrap();
+        assert_eq!(reference(&store), "ORG-ATD-0043 (na Lixeira)");
+    }
+
     /// An atendimento with a follow-up marked for `next` (`dd/mm/aaaa`) and an official deadline.
     fn add_chase(store: &mut Store, reference: &str, status: &str, next: &str) -> i64 {
         let mut a = ponteproj::saiop::SaiopAttendance::new_manual();

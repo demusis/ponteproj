@@ -594,8 +594,18 @@ fn f6c_undo_batch_clears_use_links() {
     }
     c.delete_saiop_attendance(trashed).unwrap();
     let before = c.resource_use_version(&uses[0]).unwrap();
-    let (removed, _, unlinked) = c.undo_saiop_batch_with_links(batch.id).unwrap();
-    assert_eq!((removed, unlinked), (1, 2));
+    let (removed, kept, trashed_n, unlinked) = c.undo_saiop_batch_with_links(batch.id).unwrap();
+    // O da Lixeira é contado à parte, não entre os mantidos.
+    assert_eq!((removed, kept, trashed_n, unlinked), (1, 0, 1, 2));
+    assert_eq!(
+        crate::saiop::in_trash_sentence(1),
+        "1 atendimento ficou na Lixeira."
+    );
+    assert_eq!(
+        crate::saiop::in_trash_sentence(2),
+        "2 atendimentos ficaram na Lixeira."
+    );
+    assert_eq!(crate::saiop::in_trash_sentence(0), "");
     assert_eq!(
         crate::saiop::unlinked_sentence(unlinked),
         "2 reservas perderam o vínculo com o atendimento"
@@ -872,6 +882,12 @@ fn f6c_format_8_copy_with_attendance_in_the_lixeira_says_what_to_do() {
     .to_string();
     assert!(error.contains("atendimentos ou reservas"), "{error}");
     assert!(error.contains("Lixeira"), "{error}");
+    // Abaixo do nível 3 não se restaura nem se apaga de vez: só atualizar.
+    assert!(!error.contains("Restaure"), "{error}");
+    assert!(
+        error.contains("Atualize o Ponte nos outros computadores"),
+        "{error}"
+    );
     assert!(!path.exists(), "nada gravado");
 }
 
@@ -922,4 +938,116 @@ fn f6c_team_deletes_move_to_the_lixeira() {
     );
     assert!(use_trashed(&t.client, &v));
     assert!(cards(&t.client).is_empty(), "{:?}", reasons(&t.client));
+}
+
+// ------------------------------------------------------------ revisão --
+
+/// A ficha de B, aberta com a versão do uso, salva depois que A o pôs na
+/// Lixeira e o apagou de vez: nada é recriado. Sem versão, o uso apagado de
+/// vez também não volta, e as palavras dizem por quê.
+#[test]
+fn f6c_purged_use_is_not_created_again() {
+    let mut w = world();
+    let r = resource(&mut w.a, "Projetor", 1);
+    let u =
+        w.a.save_resource_use(
+            &booking(&r, "Servidor A", "2099-09-05T09:00", "2099-09-05T10:00"),
+            None,
+        )
+        .unwrap();
+    w.sa();
+    w.sb();
+    let mut ficha = stored_use(&w.b, &u).unwrap();
+    ficha.uid = u.clone();
+    let version = w.b.resource_use_version(&u).unwrap();
+    w.a.delete_resource_use(&u, None).unwrap();
+    w.a.purge_trash_item(use_target(&w.a, &u)).unwrap();
+    w.sa();
+    w.sb();
+    assert!(stored_use(&w.b, &u).is_none(), "apagado em B");
+    ficha.notes = "Editado na ficha antiga".into();
+    assert!(w.b.save_resource_use(&ficha, Some(version)).is_err());
+    let error = w.b.save_resource_use(&ficha, None).unwrap_err().to_string();
+    assert!(error.starts_with("Este uso foi apagado de vez"), "{error}");
+    assert!(stored_use(&w.b, &u).is_none(), "nada recriado");
+    w.sb();
+    w.sa();
+    assert!(stored_use(&w.a, &u).is_none(), "nada recriado em A");
+}
+
+/// Uma importação do SIGADOC não liga o documento a um atendimento avulso
+/// que está na Lixeira com a mesma referência: cria outro, e a importação
+/// não falha.
+#[test]
+fn f6c_import_skips_unlinked_attendance_in_the_lixeira() {
+    let (_dir, mut c) = local();
+    let capture = crate::model::sample_capture();
+    let id = attendance(&mut c, &capture.document_number);
+    c.delete_saiop_attendance(id).unwrap();
+    let document = c.import_capture(&capture).unwrap().document_id;
+    let active = c.list_saiop_attendances_active().unwrap();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].document_id, Some(document));
+    assert_ne!(active[0].id, id);
+    let trashed = c
+        .list_saiop_attendances()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap();
+    assert_eq!(trashed.document_id, None, "o da Lixeira não é tocado");
+    assert!(in_trash(&c, Kind::Saiop, id));
+}
+
+/// Restaurar um uso confere o recurso como quem grava: a quantidade de hoje
+/// e o recurso Fora de uso recusam, e o uso continua na Lixeira.
+#[test]
+fn f6c_use_restore_checks_the_resource_as_a_save() {
+    let (_dir, mut c) = local();
+    let r = resource(&mut c, "Cadeiras", 2);
+    let mut item = booking(&r, "Servidor A", "2099-10-05T09:00", "2099-10-05T10:00");
+    item.quantity = 2;
+    let u = c.save_resource_use(&item, None).unwrap();
+    c.delete_resource_use(&u, None).unwrap();
+    let mut res = c
+        .list_resources()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.uid == r)
+        .unwrap();
+    res.quantity = 1;
+    c.save_resource(&res, None).unwrap();
+    let error = c.restore_item(use_target(&c, &u)).unwrap_err().to_string();
+    assert!(error.contains("quantidade"), "{error}");
+    assert!(use_trashed(&c, &u));
+    res.quantity = 2;
+    res.status = crate::resources::ResourceStatus::Inactive;
+    c.save_resource(&res, None).unwrap();
+    let error = c.restore_item(use_target(&c, &u)).unwrap_err().to_string();
+    assert!(error.contains("Fora de uso"), "{error}");
+    assert!(use_trashed(&c, &u));
+}
+
+/// Os anexos de um atendimento na Lixeira não são acrescentados, renomeados
+/// nem excluídos.
+#[test]
+fn f6c_attachments_of_a_trashed_attendance_stay_as_they_are() {
+    let (_dir, mut c) = local();
+    let id = attendance(&mut c, "ORG-ATD-0031");
+    let owner = crate::attachments::Owner::Attendance(id);
+    let file = c
+        .add_attachment(owner, "oficio.txt", "", b"Texto do anexo.")
+        .unwrap();
+    c.delete_saiop_attendance(id).unwrap();
+    let words = |e: anyhow::Error| e.to_string();
+    let error = words(
+        c.add_attachment(owner, "outro.txt", "", b"Outro texto.")
+            .unwrap_err(),
+    );
+    assert!(error.contains("Lixeira"), "{error}");
+    let error = words(c.update_attachment_description(file, "Nova").unwrap_err());
+    assert!(error.contains("Lixeira"), "{error}");
+    let error = words(c.delete_attachment(file).unwrap_err());
+    assert!(error.contains("Lixeira"), "{error}");
+    assert_eq!(c.list_attachments(owner).unwrap().len(), 1);
 }
