@@ -1,14 +1,24 @@
 # Ponte de bolso (protótipo)
 
-Aplicativo de celular (Android) que acompanha o Ponte do computador no modo **pasta compartilhada**: o celular é mais um participante do arquivo da pasta guardado no Google Drive (desde a 0.28.0, `ponte-sync-formato9.ponte`; antes, `ponte-sync.ponte`).
+Aplicativo de celular (Android) que acompanha o Ponte do computador no modo **pasta compartilhada**: o celular é mais um participante do arquivo da pasta guardado no Google Drive (desde a 0.30.0, `ponte-sync-g3.ponte`, ou `-g4`, `-g5`… depois de uma troca de senha; na 0.28 e na 0.29, `ponte-sync-formato9.ponte`; antes, `ponte-sync.ponte`).
 
-## O que faz (versão 0.28.0)
+## O que faz (versão 0.30.0)
 
 Cada item abaixo traz a versão em que entrou; vale o que está aqui, e a versão instalada aparece no aplicativo.
 
+- **Arquivo novo da pasta (0.30.0):** o Ponte 0.54.0 do computador passa o acervo para mais um arquivo novo na mesma pasta do Drive, `ponte-sync-g3.ponte`. Uma vez só, o celular pede: *O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo ponte-sync-g3.ponte, na mesma pasta do Drive.* Em **Ajustes**, toque em **Trocar arquivo** e escolha esse arquivo. Antes de algum computador 0.54 atualizar a pasta, o celular 0.30 espera e guarda o trabalho: *O arquivo da pasta ainda é da versão anterior. Sincronize primeiro um computador com o Ponte atualizado; até lá o trabalho fica guardado aqui.* O celular não cria pasta: num arquivo vazio, ele pede para criar a pasta num computador. O Ponte de bolso 0.29 ou anterior recusa o arquivo novo, sem gravar nada, com *… Atualize o Ponte de bolso.*
+
+- **Senha da pasta trocada no computador (0.30.0):** depois de uma troca de senha feita no computador, o celular pede a **Senha nova da pasta** e o arquivo novo (terminado em *-g* e um número), com **Escolher**. O celular não troca a senha. Se ele precisar da senha anterior para ler o que ainda não tinha enviado e não a tiver mais, pede a **Senha anterior da pasta**; com **Continuar sem ela**, esse trabalho fica guardado à parte no celular e não entra.
+
+- **Entrar na pasta com trabalho próprio (0.30.0):** um celular que nunca sincronizou e já tem registros ou fotos esperando envio pode entrar numa pasta: a pergunta **Entrar na pasta** diz o que vai entrar, e **Entrar e substituir** guarda antes uma cópia do acervo do celular. Os registros, as tarefas e os anexos criados no celular entram na pasta; as outras alterações aparecem na mensagem da sincronização. Se o arquivo mudar entre a pergunta e a confirmação, o celular pergunta de novo.
+
+- **Projeto para a Lixeira, com Desfazer (0.30.0):** no menu do projeto, **Mover para a Lixeira** pergunta antes; as tarefas continuam com o projeto. O aviso traz **Desfazer**: *Projeto movido para a Lixeira. Para restaurar, toque em Desfazer agora ou use a Lixeira no computador.* O celular não tem tela de Lixeira: passado o aviso, restaure no computador. Uma categoria que está na Lixeira não é oferecida para criar de novo, e o celular diz onde restaurá-la.
+
+- **Alterações recentes (0.30.0):** em **Ajustes ▸ Sincronização**, a lista do que chegou de outros aparelhos nas últimas sincronizações, com quem fez e quando, e **Ver todas**.
+
 - **Arquivo novo da pasta (0.28.0):** o Ponte 0.52.0 do computador passa o acervo para um arquivo novo na mesma pasta do Drive, `ponte-sync-formato9.ponte`, ao lado de `ponte-sync.ponte`. Uma vez só, o celular pede: *O arquivo da pasta foi atualizado. Escolha em Ajustes o arquivo ponte-sync-formato9.ponte, na mesma pasta do Drive.* Em **Ajustes**, toque em **Trocar arquivo** e escolha esse arquivo; nada muda no celular. O celular não passa sozinho para o arquivo novo, porque só tem permissão para o arquivo escolhido. Todos os aparelhos precisam estar na versão nova: o Ponte de bolso 0.27 ou anterior recusa o arquivo novo, sem gravar nada, com *… Atualize o Ponte de bolso.*
 
-- **Cada registro com a sua identidade (0.28.0):** uma edição feita no celular num registro ou na nota dele leva a identidade do registro e vai para ele no computador, mesmo que lá o número interno seja outro. Quando essa alteração não pode ser ligada ao registro com certeza, ela não é gravada em lugar nenhum. Vira um cartão, e o texto dele aparece na mensagem da sincronização. Uma tarefa editada no celular ainda é reconhecida pelo número interno, como na 0.27: a identidade passa a valer para tarefas, anexos e atendimentos numa versão seguinte.
+- **Cada registro com a sua identidade (0.28.0):** uma edição feita no celular num registro ou na nota dele leva a identidade do registro e vai para ele no computador, mesmo que lá o número interno seja outro. Quando essa alteração não pode ser ligada ao registro com certeza, ela não é gravada em lugar nenhum. Vira um cartão, e o texto dele aparece na mensagem da sincronização. Desde a 0.29.0, tarefas, anexos e atendimentos também são reconhecidos pela identidade.
 
 - **Foto de um registro apagado em outro aparelho (0.28.0):** se o registro a que você ia anexar uma foto (ou um arquivo) foi apagado em outro aparelho, ou não está mais disponível neste, a foto **não é perdida**. Ela fica guardada no celular, e **Hoje** mostra o cartão *N arquivos do celular não foram anexados*, com três opções:
   - **Criar registro com esta foto**: cria um registro novo com ela;
