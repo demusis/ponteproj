@@ -171,3 +171,34 @@ fn renumber_copia_com_aviso_e_nota_de_outra_conta_nao_conta_como_boa() {
     let error = recovery::verify_sealed(&conn).unwrap_err().to_string();
     assert!(error.contains("tabela notes"), "{error}");
 }
+
+/// A folga é só para um valor selado que não abre nesta conta: um aviso
+/// gravado sem selo (em claro) continua recusando a cópia.
+#[test]
+fn renumber_aviso_sem_selo_nao_conta_como_copia_boa() {
+    let local = tempfile::tempdir().unwrap();
+    let home = local.path().join("PonteProj");
+    std::fs::create_dir_all(&home).unwrap();
+    let db = crate::paths::db_path_in(&home);
+    let mut store = Store::open(&db).unwrap();
+    store.ensure_renumber_notices().unwrap();
+    let plain = notice_json("Servidor A");
+    store
+        .conn
+        .execute(
+            "INSERT INTO renumber_notices(dedup,dismissed,payload) VALUES(?1,0,?2)",
+            rusqlite::params![Sha256::digest(b"aviso-em-claro").to_vec(), plain.clone()],
+        )
+        .unwrap();
+    drop(store);
+    let entry = recovery::content_type("renumber_notices", "payload");
+    assert!(matches!(
+        recovery::judge(entry, ValueRef::Blob(&plain), None),
+        recovery::Verdict::NotSealed
+    ));
+    let copy = local.path().join("copia.sqlite3");
+    Store::open(&db).unwrap().backup(&copy).unwrap();
+    let conn = recovery::open_raw(&copy).unwrap();
+    let problem = recovery::verify_sealed_strict(&conn).unwrap().unwrap_err();
+    assert_eq!(problem.table, "renumber_notices");
+}
