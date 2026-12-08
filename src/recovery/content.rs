@@ -10,9 +10,10 @@
 //!   columns the program itself reads with tolerance. The check accepts
 //!   exactly what the reader accepts, no more and no less: a copy is never
 //!   refused for content the program would open and use;
-//! - [`ContentType::SkippedWhenUnreadable`]: a column that only informs (the
-//!   renumbering notices), whose reader skips a value that does not open
-//!   with this Windows account: the check skips it too (0.54.1);
+//! - [`ContentType::SkippedWhenUnreadable`]: the renumbering notices, whose
+//!   reader skips a sealed value that does not open with this Windows
+//!   account: the check skips it too, and still refuses one without the
+//!   seal (0.54.1);
 //! - [`ContentType::Text`]: sealed text (the library settings);
 //! - [`ContentType::Bytes`]: sealed free bytes, the file of an attachment or
 //!   of a PDF. They are NOT JSON. When the metadata of the row says the
@@ -59,13 +60,14 @@ pub enum ContentType {
     /// trashed by itself is listed by the Lixeira, which fails on it, and
     /// outside the Recycle Bin it is an error there: here too.
     JsonUnlessTrashedWithDocument(JsonCheck),
-    /// Sealed JSON that only informs (the renumbering notices): its reader
-    /// SKIPS a value that does not open with this Windows account (or does
-    /// not decode), and nothing else depends on it. The check accepts any
-    /// value, as the reader does: a notice sealed by another account never
-    /// keeps a copy from counting as good. Only for what is purely
-    /// informational; never for documents, tasks, attachments or the
-    /// records of the synchronization.
+    /// Sealed JSON whose only reader (`all_renumber_notices`, the
+    /// renumbering notices) already SKIPS a value that does not open with
+    /// this Windows account or does not decode. What it feeds (the notices,
+    /// "Número anterior" and the search by an old number) only loses that
+    /// one notice. The check skips the same values: a SEALED value that
+    /// does not open, or opens into another shape. A value without the mark
+    /// of a seal is still refused. Never for documents, tasks, attachments
+    /// or the records of the synchronization.
     SkippedWhenUnreadable,
     /// Sealed UTF-8 text.
     Text,
@@ -432,8 +434,12 @@ pub fn judge(
     };
     if let Some(ContentType::SkippedWhenUnreadable) = entry.map(|entry| entry.kind) {
         // What the reader skips (another account's seal, damage, another
-        // shape) is skipped here too.
-        return Verdict::Good;
+        // shape) is skipped here too; a value without the seal is not.
+        return if crate::protection::looks_sealed(stored) {
+            Verdict::Good
+        } else {
+            Verdict::NotSealed
+        };
     }
     if let Some(ContentType::Digest(size)) = entry.map(|entry| entry.kind) {
         return if stored.len() == size {

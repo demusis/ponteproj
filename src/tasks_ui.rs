@@ -191,9 +191,10 @@ fn two_columns(
     });
 }
 
-/// Orders of the list inside each group. "Mais recentes" is the order the
-/// tasks entered this library (the local row id, newest first): a task that
-/// came by synchronization counts from its arrival here.
+/// Orders of the list inside each group. "Mais recentes" is the local row
+/// id, newest first: the order the tasks were recorded in this library. A
+/// task received by synchronization may keep the order of the library it came
+/// from (adopting a copy keeps its ids).
 const SORTS: [&str; 4] = ["Prazo", "Prioridade", "Documento", "Mais recentes"];
 
 type DocumentIndex<'a> = std::collections::HashMap<i64, &'a crate::model::DocumentSummary>;
@@ -498,7 +499,7 @@ fn sort_tasks<'a>(
                     .unwrap_or_default(),
             )
         }),
-        // Newest first: the local row id is the order of arrival here.
+        // Newest first, by the local row id.
         3 => tasks.sort_by_key(|t| std::cmp::Reverse(t.id)),
         _ => {}
     }
@@ -3447,7 +3448,7 @@ impl TaskPanel {
                         })
                         .response
                         .on_hover_text(
-                            "Ordem das tarefas dentro de cada grupo. “Mais recentes” segue a ordem em que a tarefa entrou no acervo deste computador.",
+                            "Ordem das tarefas dentro de cada grupo. “Mais recentes”: as registradas por último no acervo primeiro; as recebidas pela sincronização podem seguir a ordem do acervo de onde vieram.",
                         );
                 };
                 ui.horizontal_top(|ui| {
@@ -7547,8 +7548,8 @@ mod f541_sort_tests {
 
     #[test]
     fn tasks_ui_mais_recentes_poe_primeiro_a_que_entrou_por_ultimo_no_acervo() {
-        // O número da linha local é a ordem de entrada neste acervo, seja a
-        // tarefa criada aqui ou chegada pela sincronização; o prazo não conta.
+        // O número da linha local, do maior para o menor: a ordem em que as
+        // tarefas foram registradas no acervo; o prazo não conta.
         let tasks = [
             numbered(5, "2026-12-01"),
             numbered(9, ""),

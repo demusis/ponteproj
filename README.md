@@ -18,7 +18,7 @@ Ele tem duas partes, que funcionam juntas:
 | **Guia rápido** | [`GUIA_DO_USUARIO.md`](GUIA_DO_USUARIO.md), em onze seções curtas. Dentro do programa: **Ajuda**, na barra lateral |
 | **Celular (Android)** | **Ponte de bolso**, que acompanha o Ponte pela pasta compartilhada: [`mobile/README.md`](mobile/README.md) |
 | **Para quem mexe no código** | [`CONTRIBUINDO.md`](CONTRIBUINDO.md): módulos, build, testes e publicação |
-| **Versão** | 0.54.0 (extensão 0.4.1; Ponte de bolso 0.30.0) — notas de cada versão em [Releases](https://github.com/demusis/ponteproj/releases) |
+| **Versão** | 0.54.1 (extensão 0.4.1; Ponte de bolso 0.30.0) — notas de cada versão em [Releases](https://github.com/demusis/ponteproj/releases) |
 | **Requisitos** | Windows 10 ou 11, Chrome ou Edge, acesso ao SIGADOC. Não precisa de administrador |
 | **Autoria** | Carlo Ralph De Musis e João Gabriel Bezerra Estrela — ver [Autoria e licença](#14-autoria-e-licença) |
 | **Licença** | [MIT](LICENSE) |
@@ -65,7 +65,7 @@ Tudo é instalado na sua conta do Windows. Não é preciso senha de administrado
 | Onde olhar | O que deve aparecer |
 |---|---|
 | Tela inicial do Ponte, card **Primeiros passos** | **Ponte ligado ao navegador** marcado, com *Registrado para o Chrome e Edge.* |
-| Ícone da extensão, na barra do navegador | *✓ Ligado ao Ponte 0.54.0.* (a versão instalada) |
+| Ícone da extensão, na barra do navegador | *✓ Ligado ao Ponte 0.54.1.* (a versão instalada) |
 | Uma ficha de documento no SIGADOC | o painel **Importar para o assistente**, no canto inferior direito |
 
 O passo **Extensão instalada no Chrome ou no Edge** só é marcado depois que o primeiro documento chega pela extensão; **Primeiro documento importado**, quando o acervo já tem documentos do SIGADOC. Se algum dos três itens da tabela não aparecer, vá para [Solução de problemas](#11-solução-de-problemas).
@@ -447,7 +447,7 @@ Cada documento importado recebe uma tarefa de triagem. Você cria outras no Resu
 O alto traz a busca e o botão **Nova tarefa**. A lista fica à esquerda, agrupada em ATRASADAS, PARA HOJE, PRÓXIMAS, SEM PRAZO e CONCLUÍDAS. O círculo à esquerda de cada tarefa a conclui (ou a reabre, se já concluída). Clicar na tarefa abre os dados num painel à direita, com **Salvar**, **Concluir**, **Cancelar** e **Excluir…** embaixo.
 
 - **A área abre com todas as tarefas**, qualquer que seja o documento selecionado em Documentos. Para ver só as de um documento, use **Ver todas** no card Tarefas da ficha dele, ou **Só as de ORG-OFI-2026/00042** no fim da fileira de visões. Enquanto a lista está restrita, uma faixa diz *Mostrando só as tarefas de ORG-OFI-2026/00042 — Pedido de revisão de materiais de treinamento*, com **Ver todas** para voltar a tudo.
-- **Ordenar:** à direita das visões, *Prazo*, *Prioridade*, *Documento* ou *Mais recentes* (na ordem em que a tarefa entrou no acervo deste computador, as mais novas primeiro).
+- **Ordenar:** à direita das visões, *Prazo*, *Prioridade*, *Documento* ou *Mais recentes* (dentro de cada grupo, as registradas por último no acervo primeiro; as recebidas pela sincronização podem seguir a ordem do acervo de onde vieram).
 - **Lista vazia:** a área diz por quê (por exemplo, nenhuma tarefa na visão escolhida ou na busca).
 - **Visões:** *Todas*, *Hoje*, *Próximos 7 dias*, *Atrasadas* e, em **Mais ▾**, *Prontas para fazer* (pendentes sem nenhuma tarefa anterior em aberto), *A triar*, *Aguardando*, *Para começar* (abertas cujo início planejado já chegou, ou com lembrete antigo vencido) e *Sem prazo*. A caixa **Ainda não planejadas**, junto das visões, mostra só as tarefas sem horário de trabalho ([6.8](#68-planejar-o-trabalho)).
 - **Filtros.** Ao lado de **Categorias** e **Projeto**, escolha o **Responsável**, a **Prioridade** e a **Situação** (*Pendente*, *Em análise* ou *Aguardando*). Os filtros se combinam entre si e com os demais. **Minhas tarefas** aparece quando o seu nome (o de **Ajustes**) é o responsável de alguma tarefa e mostra só essas. **Limpar filtros** tira todos de uma vez.
@@ -628,7 +628,7 @@ Um **projeto** reúne as tarefas de um mesmo objetivo (a organização de uma re
 
 ### 6.11 Atualizar entre versões: formato do acervo
 
-Algumas versões mudam o formato do acervo (o arquivo do Ponte no computador) e o do arquivo da pasta compartilhada. Desde a **0.54.0** o acervo está no formato **23** e o arquivo da pasta, no **9 nível 3**, num arquivo de nome novo terminado em `-g3` (`ponte-sync-g3.ponte`). Na 0.52.0 e na 0.53.0 eram **22** e **9** (arquivo `-formato9`, que já levava a identidade de cada item, [8.9](#89-identidade-dos-itens-e-cartões-0520)); de 0.48.0 a 0.51.0, **21** e **8**. O que fazer:
+Algumas versões mudam o formato do acervo (o arquivo do Ponte no computador) e o do arquivo da pasta compartilhada. Desde a **0.54.0** o acervo está no formato **23** e o arquivo da pasta, no **9 nível 3**, num arquivo de nome novo terminado em `-g3` (`ponte-sync-g3.ponte`). A 0.54.1 não muda o formato. Na 0.52.0 e na 0.53.0 eram **22** e **9** (arquivo `-formato9`, que já levava a identidade de cada item, [8.9](#89-identidade-dos-itens-e-cartões-0520)); de 0.48.0 a 0.51.0, **21** e **8**. O que fazer:
 
 1. **Atualize primeiro o computador principal**, depois os outros computadores e o celular. Com a pasta compartilhada, atualize todos os aparelhos que usam a pasta.
 2. Uma versão mais antiga **recusa o acervo e o arquivo novos e não muda nada neles**: o Ponte 0.47.x e o Ponte de bolso 0.20.x dizem para atualizar (*Este acervo foi criado por uma versão mais nova do Ponte; atualize o Ponte antes de abri-lo.*, ou *O arquivo de sincronização foi gravado por uma versão mais nova do Ponte. Atualize o Ponte.*). Nada se perde: instale a versão nova e abra de novo.
