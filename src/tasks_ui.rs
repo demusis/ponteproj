@@ -191,8 +191,10 @@ fn two_columns(
     });
 }
 
-/// Orders of the list inside each group.
-const SORTS: [&str; 3] = ["Prazo", "Prioridade", "Documento"];
+/// Orders of the list inside each group. "Mais recentes" is the order the
+/// tasks entered this library (the local row id, newest first): a task that
+/// came by synchronization counts from its arrival here.
+const SORTS: [&str; 4] = ["Prazo", "Prioridade", "Documento", "Mais recentes"];
 
 type DocumentIndex<'a> = std::collections::HashMap<i64, &'a crate::model::DocumentSummary>;
 type Contexts = std::collections::BTreeMap<i64, crate::work_context::WorkContext>;
@@ -496,6 +498,8 @@ fn sort_tasks<'a>(
                     .unwrap_or_default(),
             )
         }),
+        // Newest first: the local row id is the order of arrival here.
+        3 => tasks.sort_by_key(|t| std::cmp::Reverse(t.id)),
         _ => {}
     }
     tasks
@@ -3435,14 +3439,16 @@ impl TaskPanel {
                     ui.add_space(S1);
                     ui.checkbox(show_done, "Mostrar concluídas");
                     egui::ComboBox::from_id_salt("task-sort")
-                        .selected_text(format!("Ordenar: {}", SORTS[(*sort).min(2)]))
+                        .selected_text(format!("Ordenar: {}", SORTS[(*sort).min(SORTS.len() - 1)]))
                         .show_ui(ui, |ui| {
                             for (index, name) in SORTS.iter().enumerate() {
                                 ui.selectable_value(sort, index, *name);
                             }
                         })
                         .response
-                        .on_hover_text("Ordem das tarefas dentro de cada grupo.");
+                        .on_hover_text(
+                            "Ordem das tarefas dentro de cada grupo. “Mais recentes” segue a ordem em que a tarefa entrou no acervo deste computador.",
+                        );
                 };
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(

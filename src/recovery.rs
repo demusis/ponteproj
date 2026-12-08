@@ -581,7 +581,8 @@ fn columns_of(conn: &Connection, table: &str) -> Result<Vec<(String, String)>> {
 /// Opens every sealed payload of every table (every row, every column, not a
 /// sample) with this Windows account, wherever a value carries the mark of a
 /// sealed payload. Used on a copy before it is migrated (its schema may be
-/// older). Answers how many were opened.
+/// older). Answers how many were opened. A value of a column the program
+/// skips when unreadable (`ContentType::SkippedWhenUnreadable`) is skipped.
 pub fn verify_sealed(conn: &Connection) -> Result<usize> {
     let mut opened = 0usize;
     for table in tables(conn)? {
@@ -601,6 +602,15 @@ pub fn verify_sealed(conn: &Connection) -> Result<usize> {
                     continue;
                 }
                 if crate::protection::unseal(&bytes).is_err() {
+                    // A purely informational value the program skips when
+                    // it does not open (a renumbering notice of another
+                    // account) does not refuse the copy.
+                    if matches!(
+                        content_type(&table, &column).map(|e| e.kind),
+                        Some(ContentType::SkippedWhenUnreadable)
+                    ) {
+                        continue;
+                    }
                     bail!(foreign_message(&SealProblem {
                         table: table.clone(),
                         rowid,

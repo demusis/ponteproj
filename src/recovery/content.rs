@@ -10,6 +10,9 @@
 //!   columns the program itself reads with tolerance. The check accepts
 //!   exactly what the reader accepts, no more and no less: a copy is never
 //!   refused for content the program would open and use;
+//! - [`ContentType::SkippedWhenUnreadable`]: a column that only informs (the
+//!   renumbering notices), whose reader skips a value that does not open
+//!   with this Windows account: the check skips it too (0.54.1);
 //! - [`ContentType::Text`]: sealed text (the library settings);
 //! - [`ContentType::Bytes`]: sealed free bytes, the file of an attachment or
 //!   of a PDF. They are NOT JSON. When the metadata of the row says the
@@ -56,6 +59,14 @@ pub enum ContentType {
     /// trashed by itself is listed by the Lixeira, which fails on it, and
     /// outside the Recycle Bin it is an error there: here too.
     JsonUnlessTrashedWithDocument(JsonCheck),
+    /// Sealed JSON that only informs (the renumbering notices): its reader
+    /// SKIPS a value that does not open with this Windows account (or does
+    /// not decode), and nothing else depends on it. The check accepts any
+    /// value, as the reader does: a notice sealed by another account never
+    /// keeps a copy from counting as good. Only for what is purely
+    /// informational; never for documents, tasks, attachments or the
+    /// records of the synchronization.
+    SkippedWhenUnreadable,
     /// Sealed UTF-8 text.
     Text,
     /// Sealed free bytes, proved by the metadata of the row when there is one.
@@ -358,7 +369,11 @@ pub const CONTENT_TYPES: &[ContentEntry] = &[
         ContentType::Json(json::<Vec<crate::idmap::CreatedId>>),
     ),
     entry("renumber_notices", "dedup", ContentType::Digest(SHA256)),
-    entry("renumber_notices", "payload", ContentType::Lenient),
+    entry(
+        "renumber_notices",
+        "payload",
+        ContentType::SkippedWhenUnreadable,
+    ),
     // The receipts of the command line. The command line is the desktop's:
     // the phone's library has the tables (schema 23 makes them) but never a
     // row, and the types of their contents are not in its build.
@@ -415,6 +430,11 @@ pub fn judge(
             _ => Verdict::NotSealed,
         };
     };
+    if let Some(ContentType::SkippedWhenUnreadable) = entry.map(|entry| entry.kind) {
+        // What the reader skips (another account's seal, damage, another
+        // shape) is skipped here too.
+        return Verdict::Good;
+    }
     if let Some(ContentType::Digest(size)) = entry.map(|entry| entry.kind) {
         return if stored.len() == size {
             Verdict::Good
@@ -435,7 +455,7 @@ pub fn judge(
     match entry.map(|entry| entry.kind) {
         // Not registered: the seal is all that can be said.
         None => Verdict::Good,
-        Some(ContentType::Lenient) => Verdict::Good,
+        Some(ContentType::Lenient | ContentType::SkippedWhenUnreadable) => Verdict::Good,
         Some(ContentType::Json(check) | ContentType::JsonUnlessTrashedWithDocument(check)) => {
             match check(&plain) {
                 Ok(()) => Verdict::Good,
