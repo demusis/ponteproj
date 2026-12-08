@@ -234,6 +234,10 @@ mod f4b_tests;
 /// F4c: as marcas de exclusão definitiva (tests only).
 #[cfg(test)]
 mod f4c_tests;
+/// 0.54.1: an unreadable renumber notice does not fail the copy check
+/// (tests only).
+#[cfg(test)]
+mod f541_tests;
 /// F6a: a passagem pela Lixeira, os tipos por uid e o vínculo (tests only).
 #[cfg(test)]
 mod f6a_tests;

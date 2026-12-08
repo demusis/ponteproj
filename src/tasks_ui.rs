@@ -7519,3 +7519,38 @@ mod f6d_tests {
         assert!(!text.contains("Projeto na Lixeira"), "{text}");
     }
 }
+
+/// 0.54.1: "Ordenar: Mais recentes" (tests only).
+#[cfg(test)]
+mod f541_sort_tests {
+    use super::*;
+
+    fn numbered(id: i64, due: &str) -> Task {
+        let mut t = Task::standalone();
+        t.id = id;
+        t.title = format!("Tarefa {id}");
+        t.due_date = due.into();
+        t
+    }
+
+    #[test]
+    fn tasks_ui_mais_recentes_e_uma_opcao_de_ordem() {
+        assert_eq!(SORTS.get(3), Some(&"Mais recentes"));
+        assert_eq!(SORTS.len(), 4);
+    }
+
+    #[test]
+    fn tasks_ui_mais_recentes_poe_primeiro_a_que_entrou_por_ultimo_no_acervo() {
+        // O número da linha local é a ordem de entrada neste acervo, seja a
+        // tarefa criada aqui ou chegada pela sincronização; o prazo não conta.
+        let tasks = [
+            numbered(5, "2026-12-01"),
+            numbered(9, ""),
+            numbered(7, "2026-11-01"),
+        ];
+        let list: Vec<&Task> = tasks.iter().collect();
+        let sorted = sort_tasks(list, 3, &DocumentIndex::new());
+        let ids: Vec<i64> = sorted.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [9, 7, 5]);
+    }
+}
